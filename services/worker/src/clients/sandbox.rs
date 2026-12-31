@@ -1101,7 +1101,7 @@ fn record_key(what: &str, source_key: &str, checks_cmd: &str) -> Option<String> 
     if !folder.starts_with("sandbox/") || !file.starts_with("src-") {
         return None;
     }
-    let cmd = common::sha256_hex(&[checks_cmd]);
+    let cmd = common::sha256_hex(&[&common::whose_failure::READING.to_string(), checks_cmd]);
     Some(format!("{folder}/{what}-{}.json", &cmd[..16]))
 }
 
@@ -2259,6 +2259,8 @@ impl<'a> SandboxClient<'a> {
     /// build a round started for it before its step ([`Self::start_warm`]),
     /// waited for instead of a new one. A step used to rebuild the sandbox
     /// for every check, minutes each, on a tree an earlier step had checked.
+    /// `anew`: neither is used, the checks run. `true` beside the outcome: it
+    /// is the kept one, nothing ran now.
     #[allow(clippy::too_many_arguments)]
     pub async fn run_checks_at(
         &self,
@@ -2269,9 +2271,10 @@ impl<'a> SandboxClient<'a> {
         node_version: Option<&str>,
         terraform_version: Option<&str>,
         deadline: Instant,
-    ) -> Result<CheckOutcome, Box<dyn std::error::Error + Send + Sync>> {
+        anew: bool,
+    ) -> Result<(CheckOutcome, bool), Box<dyn std::error::Error + Send + Sync>> {
         if !self.is_enabled() {
-            return Ok(CheckOutcome::not_run("sandbox not configured"));
+            return Ok((CheckOutcome::not_run("sandbox not configured"), false));
         }
         if tree.is_empty() {
             return self
@@ -2282,16 +2285,27 @@ impl<'a> SandboxClient<'a> {
                     terraform_version,
                     deadline,
                 )
-                .await;
+                .await
+                .map(|o| (o, false));
         }
         let (result, warm) = check_keys(run_id, tree, checks_cmd);
-        if let Some(o) = self.read_json::<CheckOutcome>(&result).await {
+        let kept = if anew {
+            None
+        } else {
+            self.read_json::<CheckOutcome>(&result).await
+        };
+        if let Some(o) = kept {
             info!(key = %result, "sandbox: this tree was checked already, its result stands");
-            return Ok(o);
+            return Ok((o, true));
         }
         // A build started before a step that was stopped (the step before
         // ran out of time) has no result to wait for: start fresh.
-        let started = match self.read_json::<WarmBuild>(&warm).await {
+        let warmed = if anew {
+            None
+        } else {
+            self.read_json::<WarmBuild>(&warm).await
+        };
+        let started = match warmed {
             Some(w) if self.was_stopped(&w.build_id).await => {
                 info!(build_id = %w.build_id, "sandbox: the build started before the step was stopped, starting a fresh one");
                 let _ = self
@@ -2308,7 +2322,7 @@ impl<'a> SandboxClient<'a> {
         let outcome = match started {
             Some(w) => {
                 if let Some(o) = self.blocked(source_key, checks_cmd).await {
-                    return Ok(o);
+                    return Ok((o, false));
                 }
                 info!(build_id = %w.build_id, "sandbox: waiting for the build started before the step");
                 let o = self.poll_build(&w.build_id, checks_cmd, deadline).await?;
@@ -2328,7 +2342,7 @@ impl<'a> SandboxClient<'a> {
         if outcome.ran {
             self.write_json(&result, &outcome).await;
         }
-        Ok(outcome)
+        Ok((outcome, false))
     }
 
     /// Starts the check build for the tree `tree` before a round's step, so
@@ -2669,7 +2683,8 @@ struct WarmBuild {
 
 /// The S3 keys of a check run's result and of the build started before a
 /// step, for one tree and one command: a check of the same tree with the
-/// same command is the same result.
+/// same command is the same result, as long as CoderHelm reads checks the
+/// same way (`whose_failure::READING`).
 pub fn check_keys(run_id: &str, tree: &str, checks_cmd: &str) -> (String, String) {
     let safe = |s: &str| {
         s.chars()
@@ -2682,7 +2697,7 @@ pub fn check_keys(run_id: &str, tree: &str, checks_cmd: &str) -> (String, String
             })
             .collect::<String>()
     };
-    let cmd = common::sha256_hex(&[checks_cmd]);
+    let cmd = common::sha256_hex(&[&common::whose_failure::READING.to_string(), checks_cmd]);
     let cmd = &cmd[..16];
     let base = format!("sandbox/{}/checks-{}-{cmd}", safe(run_id), safe(tree));
     (format!("{base}.json"), format!("{base}.warm.json"))

@@ -358,7 +358,13 @@ impl Follow {
         let mut out: Vec<(String, String)> = Vec::new();
         for n in &c.notes {
             if n.at.as_str() > self.cursor.as_str() {
-                out.push((n.at.clone(), format!("{}  {}", hhmm(&n.at), n.text)));
+                let text = match crate::work::elsewhere(&n.text, &n.at, 0).map(|i| i.what) {
+                    // A command in words needs none before them.
+                    Some(crate::work::What::Tool { on, full, .. }) if !full.is_empty() => on,
+                    Some(crate::work::What::Tool { verb, on, .. }) => format!("{verb} {on}"),
+                    _ => n.text.clone(),
+                };
+                out.push((n.at.clone(), format!("{}  {text}", hhmm(&n.at))));
             }
         }
         for m in &c.messages {
@@ -1630,5 +1636,30 @@ mod tests {
         assert_eq!(v["team_error"], "Try again in a minute.");
         let v = runs_json(&none, Some(Ok(vec![])));
         assert!(v["team"].is_array() && v.get("team_error").is_none());
+    }
+
+    #[test]
+    fn a_followed_run_tells_its_cloud_steps_in_words() {
+        let note = |s: u32, t: &str| Note {
+            at: format!("2026-12-18T15:00:{s:02}.000Z"),
+            text: t.into(),
+        };
+        let c = Conversation {
+            notes: vec![
+                note(1, "Tool: read_file — path: src/cart.ts"),
+                note(2, "Tool: bash — command: cd shop && git status"),
+                note(3, "Plan check: 3 of 3 planned tasks done"),
+            ],
+            ..Default::default()
+        };
+        let got: Vec<String> = Follow::default()
+            .lines(&c)
+            .iter()
+            .map(|l| l.split_once("  ").unwrap().1.to_string())
+            .collect();
+        let status = crate::plain::command("git status").unwrap().does;
+        assert_eq!(got[0], "Read src/cart.ts");
+        assert_eq!(got[1], status);
+        assert_eq!(got[2], "Plan check: 3 of 3 planned tasks done");
     }
 }

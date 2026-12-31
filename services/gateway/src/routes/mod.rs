@@ -88,6 +88,9 @@ pub mod hybrid_support;
 pub mod infra_security;
 pub mod infrastructure;
 pub mod install_progress;
+pub mod installation_link;
+#[cfg(test)]
+mod installation_link_flows;
 pub mod installation_owner;
 pub mod integration_status;
 pub mod integrations;
@@ -161,6 +164,9 @@ pub mod run_waits;
 pub mod run_wake;
 pub mod scorecard;
 pub mod search;
+pub mod second_team;
+#[cfg(test)]
+mod second_team_flows;
 pub mod security;
 pub mod setup;
 pub mod setup_checks;

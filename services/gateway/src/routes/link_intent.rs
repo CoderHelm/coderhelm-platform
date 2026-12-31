@@ -10,7 +10,10 @@
 //! - `purpose=user_link`: the callback stores the GitHub id and login on the
 //!   signed-in person and nothing else. It never links an installation, never
 //!   signs anyone in, and never changes who the session belongs to.
-//! - anything else: the flows as they were.
+//! - `purpose=team_link`: an admin connects the team's GitHub installation.
+//!   It finishes for the person who started it or not at all: it never signs
+//!   anyone in and never starts a team.
+//! - anything else: a sign-in.
 //!
 //! The return path is a path on this dashboard, never another site
 //! ([`safe_return_to`]); a value that fails the check is dropped, never
@@ -45,20 +48,40 @@ pub fn safe_return_to(raw: &str) -> Option<String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Purpose {
-    /// The way it always was: sign in, or an admin's installation link.
+    /// A sign-in.
     Default,
     /// A person linking their own GitHub account.
     UserLink,
+    /// An owner or admin connecting the team's GitHub installation.
+    TeamLink,
     /// A person linking their own Jira account by signing in to Atlassian
     /// (`routes::atlassian_link`). Its own kind, so no GitHub trip can be
     /// finished as one and no Atlassian trip as a GitHub link.
     AtlassianLink,
 }
 
+/// Where a team's GitHub connection is shown.
+pub const GITHUB_PAGE: &str = "/settings/integrations/github/";
+
 impl Purpose {
+    /// A trip a signed-in person makes on GitHub: it carries their session
+    /// and always comes back to a page, whatever happened.
+    pub fn needs_session(self) -> bool {
+        matches!(self, Purpose::UserLink | Purpose::TeamLink)
+    }
+
+    /// The page it comes back to when it names none.
+    pub fn page(self) -> &'static str {
+        match self {
+            Purpose::TeamLink => GITHUB_PAGE,
+            _ => "/foryou/",
+        }
+    }
+
     pub fn parse(raw: Option<&str>) -> Purpose {
         match raw {
             Some("user_link") => Purpose::UserLink,
+            Some("team_link") => Purpose::TeamLink,
             Some("atlassian_link") => Purpose::AtlassianLink,
             _ => Purpose::Default,
         }
@@ -72,13 +95,21 @@ pub struct Intent {
     pub purpose: Purpose,
     pub return_to: Option<String>,
     /// The person's own session token as it stood when they pressed Link, for
-    /// a `user_link` trip. The session cookie is `SameSite=Strict`, so the
+    /// a `user_link` or `team_link` trip. The session cookie is `SameSite=Strict`, so the
     /// browser does not send it on the callback (a navigation back from
     /// GitHub, a different site); the start, a click from the dashboard,
     /// does carry it. It rides in this sealed, state-bound cookie and every
     /// check on a session still runs on it at the end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// The installation a `team_link` trip is for, when GitHub just named it.
+    /// Only ever a choice among those GitHub lists for the person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installation: Option<u64>,
+    /// A `team_link` trip for an account other than the team's own
+    /// (`routes::second_team`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub another: bool,
     pub exp: i64,
 }
 
@@ -125,6 +156,8 @@ pub fn start(
         purpose,
         return_to,
         session: None,
+        installation: None,
+        another: false,
         exp: now + TTL_SECS,
     })
 }

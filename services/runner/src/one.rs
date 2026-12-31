@@ -229,7 +229,8 @@ fn asked_here(
             });
         }
     }
-    // Enter ends an answer, also inside a paste: a look before it goes out.
+    // Not every terminal marks a paste, and then a line break in one ends an
+    // answer: a look before it goes out.
     if !answers.is_empty() {
         let mut ui = form::Ui::new(keys, out, look);
         for a in &answers {

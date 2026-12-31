@@ -160,8 +160,9 @@ The causes were in the loop, not only in prompt wording:
    to give that access.
 
    **An Expo app, on a hosted simulator.** An app has no preview address, so
-   its UI proof opens EAS Updates instead: the pull request's and the base
-   branch's, one after the other, on the same finished development build, on
+   its UI proof opens EAS Updates instead: the pull request's and, when the
+   team turns `before` on (off by default: it takes half the simulator time),
+   the base branch's after it, on the same finished development build, on
    an iOS simulator Expo hosts (`ui_proof::expo`, `passes::ui_proof_expo`).
    A team connects it per repository (`/repos/:owner/:name/expo-proof`): the
    EAS project, its build profile, how its update branches are named (`{pr}`
@@ -180,7 +181,9 @@ The causes were in the loop, not only in prompt wording:
    account are fetched. A pull request
    a person opened gets one too, only while it carries the label: what to
    show comes from its description, its Jira ticket or its title, the frames
-   go on the "CoderHelm UI proof" check, and one comment says how it went.
+   go on the "CoderHelm UI proof" check, and one comment says how it went,
+   with the pull request's own frames and a link to the session's video on
+   Expo.
 
    **Two ways, end to end.** Before the pull request is called done, once
    its preview is up and its own end-to-end checks passed, the pull request
