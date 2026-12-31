@@ -823,8 +823,13 @@ async fn place_round(
         Step::AssigneeRule(RouteReason::AssigneeRunner) => assignee == person_id,
         _ => true,
     };
-    if theirs && team_work.is_none() {
-        if let Some(why) = common::local_runs::route::closed_by(&settings, input.repo) {
+    if theirs {
+        use common::local_runs::route;
+        let closed = match &team_work {
+            Some(_) => route::team_work_closed_by(&settings),
+            None => route::closed_by(&settings, input.repo),
+        };
+        if let Some(why) = closed {
             use common::local_runs::api::machines::WhereWhy;
             let person = first_name(&rec.person_name);
             let why = match why {

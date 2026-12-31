@@ -549,6 +549,16 @@ pub fn closed_by(
     (!picked).then_some(W::RepoNotPicked)
 }
 
+/// [`closed_by`] for a round of the team's work on their machine. Their consent
+/// for that work stands beside runs switched off and the repositories they
+/// picked; a pause holds everything.
+pub fn team_work_closed_by(
+    s: &runner_api::machines::PersonSettings,
+) -> Option<runner_api::machines::WhereWhy> {
+    s.paused
+        .then_some(runner_api::machines::WhereWhy::SwitchedOff)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -556,6 +566,24 @@ mod tests {
     use runner_api::policy::{Fallback, Mode};
 
     const NOW: i64 = 1_800_000_000;
+
+    #[test]
+    fn a_pause_holds_team_work_too() {
+        let repo = "larkspur/other";
+        for (on, paused, own, team) in [
+            (true, false, Some(W::RepoNotPicked), None),
+            (false, false, Some(W::SwitchedOff), None),
+            (true, true, Some(W::SwitchedOff), Some(W::SwitchedOff)),
+        ] {
+            let s = PersonSettings {
+                on,
+                paused,
+                ..settings()
+            };
+            assert_eq!(closed_by(&s, repo), own);
+            assert_eq!(team_work_closed_by(&s), team);
+        }
+    }
 
     fn policy() -> LocalRunsPolicy {
         LocalRunsPolicy {

@@ -396,10 +396,12 @@ pub async fn run_follow_up(
                 Ok(s) => s,
                 Err(e) => return unavailable("Settings not read", e),
             };
-            // Team work goes by their consent for the machine, not by these.
-            let own = rec.team_kind.is_none();
-            let closed = common::local_runs::route::closed_by(&settings, &rec.repo);
-            if let Some(why) = closed.filter(|_| own) {
+            use common::local_runs::route;
+            let closed = match rec.team_kind {
+                Some(_) => route::team_work_closed_by(&settings),
+                None => route::closed_by(&settings, &rec.repo),
+            };
+            if let Some(why) = closed {
                 return fail(
                     StatusCode::CONFLICT,
                     ErrorCode::Invalid,
