@@ -797,6 +797,8 @@ mod tests {
             "node -pe x",
             "./gradlew test",
             "npm run 'a b'",
+            "sh -c 'docker ps'",
+            "bash <<'EOF' [new line] docker ps [new line] EOF",
         ] {
             assert!(!can_always(AskKind::Command, c), "{c}");
         }

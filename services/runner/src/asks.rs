@@ -94,7 +94,7 @@ pub fn decide(args: &Value) -> Prompt {
             .or_else(|| runner_api::commands::never_in(runs));
         if let Some(w) = never {
             return Prompt::Deny(format!(
-                "Runs never run `{w}` on this machine; do the work another way."
+                "This command starts `{w}`, which runs never do; do the work another way."
             ));
         }
         if reaches_outside(&cmd) {
@@ -560,6 +560,17 @@ mod tests {
             "npm test # quick check\ngcloud info",
         ] {
             assert!(matches!(ask(c), Prompt::Deny(_)), "{c} was asked about");
+        }
+        let Prompt::Deny(why) = ask("npm test && open x.html") else {
+            panic!("asked about");
+        };
+        assert!(why.contains("starts `open`, which runs never do"), "{why}");
+        // Text that is only fed to a shell is the person's to judge, whole.
+        for c in ["bash <<'EOF'\ndocker ps\nEOF", "sh -c 'docker ps'"] {
+            let Prompt::Ask(AskKind::Command, said) = ask(c) else {
+                panic!("{c} wasn't asked about");
+            };
+            assert!(said.contains("docker ps"), "{said}");
         }
         // A script of the repository that starts one itself is its own.
         for c in ["FOO=1 npm run docker:up", "node a.js && rm -r dist"] {

@@ -52,6 +52,7 @@ pub const HARD_DENY_FIRST_WORDS: &[&str] = &[
     "mkfs",
     "mount",
     "docker",
+    "docker-compose",
     "podman",
     "kubectl",
     "aws",
@@ -98,6 +99,7 @@ pub const NEVER_PROGRAMS: &[&str] = &[
     "open",
     "xdg-open",
     "docker",
+    "docker-compose",
     "podman",
     "kubectl",
     "aws",
@@ -120,21 +122,287 @@ fn sets_a_variable(word: &str) -> bool {
     })
 }
 
+/// The one of [`NEVER_PROGRAMS`] that `word` names, with or without a path.
+fn never_named(word: &str) -> Option<&'static str> {
+    let name = word.rsplit('/').next()?.to_ascii_lowercase();
+    NEVER_PROGRAMS.iter().find(|w| **w == name).copied()
+}
+
+/// The program a part of a command starts.
+fn started(part: &str) -> Option<&str> {
+    part.split_whitespace()
+        .find(|w| !sets_a_variable(w) && !SHELL_WORDS.contains(w))
+}
+
 /// The one of [`NEVER_PROGRAMS`] that some part of `cmd` starts: one after
 /// a line break, `;`, `&`, `|`, a bracket or a backtick, with or without its
-/// path. The text isn't read as a shell reads it: a quoted one counts too,
-/// and a program started some other way isn't found here.
+/// path. Text in quotes and in a here document isn't a part, but what the
+/// shell itself runs inside it (`$(...)`, backticks) is. Quotes that can't
+/// be read to their end count as nothing: then every part is looked at. A
+/// program started some other way isn't found here; the person is asked.
 pub fn never_in(cmd: &str) -> Option<&'static str> {
+    let mut parts = Parts::default();
+    let text: Vec<char> = cmd.chars().collect();
+    if parts.commands(&text, 0, false, 0).is_some() {
+        return parts
+            .done
+            .iter()
+            .find_map(|p| started(p).and_then(never_named));
+    }
     // A line that goes on in the next one is one line.
     let cmd = cmd.replace("\\\r\n", "").replace("\\\n", "");
     cmd.split(['\n', ';', '&', '|', '(', '`']).find_map(|part| {
-        let word = part
-            .split_whitespace()
-            .find(|w| !sets_a_variable(w) && !SHELL_WORDS.contains(w))?;
-        let word = word.replace(['"', '\'', '\\', ')'], "");
-        let name = word.rsplit('/').next()?.to_ascii_lowercase();
-        NEVER_PROGRAMS.iter().find(|w| **w == name).copied()
+        let word = started(part)?.replace(['"', '\'', '\\', ')'], "");
+        never_named(&word)
     })
+}
+
+/// How deep `$(...)` may be nested to be read.
+const NESTED_MAX: usize = 40;
+
+/// The parts of a command that a shell starts, each with its quotes taken
+/// off and its quoted blanks and signs as `_`. Every reader returns where it
+/// stopped, or `None` when it found no end.
+#[derive(Default)]
+struct Parts {
+    done: Vec<String>,
+}
+
+/// One here document that is still to come: its end word, whether the word
+/// was quoted, and whether tabs in front of it are left out (`<<-`).
+struct Here {
+    end: String,
+    quoted: bool,
+    tabs: bool,
+}
+
+impl Parts {
+    /// Reads commands from `i`, up to the closing bracket when `inside` one.
+    fn commands(&mut self, t: &[char], i: usize, inside: bool, deep: usize) -> Option<usize> {
+        if deep > NESTED_MAX {
+            return None;
+        }
+        let mut i = i;
+        let mut part = String::new();
+        let mut heres: Vec<Here> = Vec::new();
+        // Whether a `#` here starts a comment.
+        let mut fresh = true;
+        while let Some(&c) = t.get(i) {
+            let was_fresh = std::mem::replace(&mut fresh, false);
+            match (c, t.get(i + 1)) {
+                ('\\', Some('\n')) => {
+                    fresh = was_fresh;
+                    i += 2;
+                }
+                ('\\', Some(&n)) => {
+                    part.push(plain(n));
+                    i += 2;
+                }
+                ('\'', _) => i = quoted(t, i + 1, false, &mut part)?,
+                ('$', Some('\'')) => i = quoted(t, i + 2, true, &mut part)?,
+                ('"', _) => i = self.double(t, i + 1, deep, &mut part)?,
+                ('$', Some('"')) => i = self.double(t, i + 2, deep, &mut part)?,
+                ('$', Some('(')) => {
+                    i = self.commands(t, i + 2, true, deep + 1)?;
+                    part.push('_');
+                }
+                ('`', _) => {
+                    i = self.backticks(t, i + 1, deep)?;
+                    part.push('_');
+                }
+                ('#', _) if was_fresh => {
+                    while t.get(i).is_some_and(|c| *c != '\n') {
+                        i += 1;
+                    }
+                }
+                ('<', Some('<')) if t.get(i + 2) == Some(&'<') => {
+                    part.push(' ');
+                    i += 3;
+                }
+                ('<', Some('<')) => {
+                    let (here, next) = here(t, i + 2)?;
+                    heres.push(here);
+                    part.push(' ');
+                    i = next;
+                }
+                (')', _) if inside => {
+                    self.done.push(part);
+                    // One without its text can't be read.
+                    return heres.is_empty().then_some(i + 1);
+                }
+                ('\n' | ';' | '&' | '|' | '(' | ')', _) => {
+                    self.done.push(std::mem::take(&mut part));
+                    fresh = true;
+                    i += 1;
+                    if c == '(' {
+                        i = self.commands(t, i, true, deep + 1)?;
+                    }
+                    if c == '\n' {
+                        for h in heres.drain(..) {
+                            i = self.here_text(t, i, &h, deep)?;
+                        }
+                    }
+                }
+                _ => {
+                    fresh = c.is_whitespace();
+                    part.push(c);
+                    i += 1;
+                }
+            }
+        }
+        self.done.push(part);
+        (!inside && heres.is_empty()).then_some(i)
+    }
+
+    /// Double quotes: only `$(...)` and backticks run in them.
+    fn double(&mut self, t: &[char], i: usize, deep: usize, part: &mut String) -> Option<usize> {
+        let mut i = i;
+        loop {
+            match (*t.get(i)?, t.get(i + 1)) {
+                ('"', _) => return Some(i + 1),
+                ('\\', Some('\n')) => i += 2,
+                ('\\', Some(&n)) => {
+                    part.push(plain(n));
+                    i += 2;
+                }
+                ('$', Some('(')) => {
+                    i = self.commands(t, i + 2, true, deep + 1)?;
+                    part.push('_');
+                }
+                ('`', _) => {
+                    i = self.backticks(t, i + 1, deep)?;
+                    part.push('_');
+                }
+                (c, _) => {
+                    part.push(plain(c));
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    /// The commands between two backticks.
+    fn backticks(&mut self, t: &[char], i: usize, deep: usize) -> Option<usize> {
+        let mut i = i;
+        let mut text = Vec::new();
+        loop {
+            match (*t.get(i)?, t.get(i + 1)) {
+                ('`', _) => break,
+                ('\\', Some(&n @ ('`' | '\\' | '$'))) => {
+                    text.push(n);
+                    i += 2;
+                }
+                (c, _) => {
+                    text.push(c);
+                    i += 1;
+                }
+            }
+        }
+        self.commands(&text, 0, false, deep + 1)?;
+        Some(i + 1)
+    }
+
+    /// The text of a here document, up to the line after its end word. What
+    /// the shell runs in it counts, unless the end word was quoted.
+    fn here_text(&mut self, t: &[char], i: usize, h: &Here, deep: usize) -> Option<usize> {
+        let mut at = i;
+        let end = loop {
+            if at >= t.len() {
+                return None;
+            }
+            let rest = &t[at..];
+            let len = rest.iter().position(|c| *c == '\n').unwrap_or(rest.len());
+            let line: String = rest[..len].iter().collect();
+            let line = line.trim_end_matches('\r');
+            let line = match h.tabs {
+                true => line.trim_start_matches('\t'),
+                false => line,
+            };
+            if line == h.end {
+                break at;
+            }
+            at += len + 1;
+        };
+        let after = t[end..].iter().position(|c| *c == '\n');
+        let after = after.map_or(t.len(), |n| end + n + 1);
+        let text = &t[i..end];
+        let mut k = 0;
+        while !h.quoted && k < text.len() {
+            k = match (text[k], text.get(k + 1)) {
+                ('\\', _) => k + 2,
+                ('$', Some('(')) => self.commands(text, k + 2, true, deep + 1)?,
+                ('`', _) => self.backticks(text, k + 1, deep)?,
+                _ => k + 1,
+            };
+        }
+        Some(after)
+    }
+}
+
+/// A quoted character: one that would part a command or a word is `_`.
+fn plain(c: char) -> char {
+    let parts = matches!(c, ';' | '&' | '|' | '(' | ')' | '`' | '\'' | '"');
+    if parts || c.is_whitespace() {
+        '_'
+    } else {
+        c
+    }
+}
+
+/// Single quotes, with `\'` in them when `escapes` (`$'...'`).
+fn quoted(t: &[char], i: usize, escapes: bool, part: &mut String) -> Option<usize> {
+    let mut i = i;
+    loop {
+        match *t.get(i)? {
+            '\'' => return Some(i + 1),
+            '\\' if escapes => {
+                part.push(plain(*t.get(i + 1)?));
+                i += 2;
+            }
+            c => {
+                part.push(plain(c));
+                i += 1;
+            }
+        }
+    }
+}
+
+/// The end word of a here document, from after its `<<`.
+fn here(t: &[char], i: usize) -> Option<(Here, usize)> {
+    let mut i = i;
+    let tabs = t.get(i) == Some(&'-');
+    i += usize::from(tabs);
+    while matches!(t.get(i), Some(' ' | '\t')) {
+        i += 1;
+    }
+    let (mut end, mut is_quoted) = (String::new(), false);
+    while let Some(&c) = t.get(i) {
+        match c {
+            '\'' | '"' => {
+                let len = t[i + 1..].iter().position(|x| *x == c)?;
+                end.extend(&t[i + 1..i + 1 + len]);
+                is_quoted = true;
+                i += len + 2;
+            }
+            '\\' => {
+                end.push(*t.get(i + 1)?);
+                is_quoted = true;
+                i += 2;
+            }
+            ';' | '&' | '|' | '(' | ')' | '<' | '>' | '`' => break,
+            c if c.is_whitespace() => break,
+            _ => {
+                end.push(c);
+                i += 1;
+            }
+        }
+    }
+    let here = Here {
+        quoted: is_quoted,
+        tabs,
+        end,
+    };
+    (is_quoted || !here.end.is_empty()).then_some((here, i))
 }
 
 /// Interpreters and runners that take arbitrary code: allowed only with a
@@ -164,25 +432,81 @@ const GIT_DENY: &[&str] = &[
     "--exec-path",
 ];
 
+/// The letters an interpreter takes in one flag (`-pe`, `-Itest`).
+struct Letters {
+    /// The code to run comes with it.
+    code: &'static str,
+    /// The rest of the flag, or the next word, is its value.
+    value: &'static str,
+    /// The rest of the flag is its value.
+    joined: &'static str,
+    /// What follows belongs to a program of its own (`python -m`).
+    program: &'static str,
+}
+
+fn letters(program: &str) -> Option<Letters> {
+    let (code, value, joined, program) = match program {
+        "bash" | "sh" | "zsh" => ("c", "", "", ""),
+        "fish" => ("cC", "dfop", "", ""),
+        "python" | "python3" => ("c", "WX", "", "m"),
+        "node" => ("ep", "rC", "", ""),
+        "bun" => ("ep", "r", "", ""),
+        "perl" => ("eE", "I", "MmFxCD", ""),
+        "ruby" => ("e", "IrCE", "FKWx", ""),
+        "php" => ("rRBE", "dcfzSt", "", ""),
+        _ => return None,
+    };
+    Some(Letters {
+        code,
+        value,
+        joined,
+        program,
+    })
+}
+
 /// Whether an interpreter gets its code in the command: `bash -c`, and the
-/// same with other letters beside it (`bash -lc`, `node -pe`).
+/// same with other letters beside it (`bash -lc`, `node -pe`). A flag is
+/// read from the left, up to the letter that takes the rest as its value.
 fn inline_code(program: &str, args: &[&str]) -> bool {
     let alone = |w: &str| matches!(w, "-c" | "-e" | "--eval" | "-p" | "--print" | "-r");
     if args.first().is_some_and(|w| alone(w)) {
         return true;
     }
-    let letters: &[char] = match program {
-        "bash" | "sh" | "zsh" | "fish" | "python" | "python3" => &['c'],
-        "node" | "bun" => &['e', 'p'],
-        "perl" | "ruby" => &['e'],
-        "php" => &['r'],
-        _ => &[],
+    let Some(l) = letters(program) else {
+        return false;
     };
-    let flags = args.iter().take_while(|w| w.starts_with('-'));
-    flags.into_iter().any(|w| {
-        let together = w[1..].chars().all(|c| c.is_ascii_alphabetic());
-        (together && w.contains(letters)) || w.starts_with("--eval") || w.starts_with("--print")
-    })
+    let shell = matches!(program, "bash" | "sh" | "zsh");
+    let mut args = args.iter().peekable();
+    while let Some(flag) = args.next_if(|w| w.starts_with('-') && w.len() > 1) {
+        if flag.starts_with("--eval") || flag.starts_with("--print") {
+            return true;
+        }
+        if flag.starts_with("--") {
+            continue;
+        }
+        let mut next_is_value = false;
+        for (at, c) in flag.char_indices().skip(1) {
+            if l.code.contains(c) {
+                return true;
+            }
+            if l.program.contains(c) {
+                return false;
+            }
+            if l.value.contains(c) {
+                next_is_value = at + 1 == flag.len();
+                break;
+            }
+            if l.joined.contains(c) || !c.is_ascii_alphanumeric() {
+                break;
+            }
+            // A shell's `-o name` leaves the letters behind it as they are.
+            next_is_value |= shell && matches!(c, 'o' | 'O');
+        }
+        if next_is_value {
+            args.next_if(|w| !w.starts_with('-'));
+        }
+    }
+    false
 }
 
 /// Why a server command was dropped, or `None` when it may become a rule.
@@ -275,7 +599,7 @@ pub fn team_allows_only(team: &[String]) -> String {
 /// Why a shape can't be saved, naming the word, or `None`.
 pub fn shape_refusal(shape: &str) -> Option<String> {
     denied_first_word(shape).map(|w| {
-        if matches!(w, "docker" | "podman" | "kubectl") {
+        if matches!(w, "docker" | "docker-compose" | "podman" | "kubectl") {
             format!(
                 "`{}` starts with `{w}`, which runs never get: Claude is kept away from containers. Local services will be started by the runner itself.",
                 shape.trim()
@@ -356,6 +680,26 @@ mod tests {
             ("if true; then \"ssh\" x.example; fi", "ssh"),
             ("npm test & cu\\\nrl x.example", "curl"),
             ("echo $(claude)", "claude"),
+            ("docker-compose up", "docker-compose"),
+            ("npm test\ndocker ps", "docker"),
+            ("X=1 docker ps", "docker"),
+            ("X=\"a b\" docker ps", "docker"),
+            ("X=$(date) docker ps", "docker"),
+            ("echo \"$(docker ps)\"", "docker"),
+            ("echo \"it's `docker ps`\"", "docker"),
+            ("echo \"a $(echo \"b $(docker ps)\")\"", "docker"),
+            ("npm test # don't\ndocker ps\n# won't", "docker"),
+            ("echo 'a'\\''b'; docker ps", "docker"),
+            ("echo $'a\\'b'; docker ps; echo ''", "docker"),
+            ("cat <<EOF\nsays $(docker ps)\nEOF", "docker"),
+            ("cat <<'EOF'\ntext\nEOF\ndocker ps", "docker"),
+            ("cat <<'EOF' && docker ps\ntext\nEOF", "docker"),
+            ("cat <<-'EOF'\n\ttext\n\tEOF\ndocker ps", "docker"),
+            ("up() { docker ps; }", "docker"),
+            // Quotes without an end hide nothing.
+            ("echo 'a\ndocker ps", "docker"),
+            ("echo \"a; docker ps", "docker"),
+            ("cat <<'EOF'\ndocker ps", "docker"),
         ] {
             assert_eq!(never_in(cmd), Some(w), "{cmd}");
         }
@@ -365,11 +709,43 @@ mod tests {
             "node scripts/open.mjs --all",
             "eslint src \\\n  docker",
             "FOO=docker npm test",
+            "npx jest -t \"close|open\"",
+            "npx jest -t 'close|open'",
+            "git commit -m \"Fix button (open state)\"",
+            "git commit -m \"Say what is new\n\nOpen the page; docker stays\"",
+            "git commit -m \"$(cat <<'EOF'\nShow the state\n\nOpen it's page\nDocker is as before\nEOF\n)\"",
+            "git commit -F - <<'EOF'\nShow the state\n\nOpen `docker ps` $(docker ps)\nEOF",
+            "git commit -F - <<EOF\nShow the state\n\nOpen the page\nEOF",
+            "grep docker <<< 'a; docker'",
+            "npm test # then docker; open it",
+            "rg a\\|open src",
             "rm -rf dist && cp -r build dist",
             "",
         ] {
             assert_eq!(never_in(cmd), None, "{cmd}");
         }
+    }
+
+    /// What is fed to a shell isn't read, so it may never be a rule.
+    #[test]
+    fn code_fed_to_a_shell_is_never_a_rule() {
+        for c in [
+            "bash <<'EOF'\ndocker ps\nEOF",
+            "sh -c 'docker ps'",
+            "python3 - <<'EOF'\nprint(1)\nEOF",
+            "bash <<< 'docker ps'",
+        ] {
+            assert_eq!(never_in(c), None, "{c}");
+            assert!(hard_denied(c).is_some(), "{c}");
+            assert!(hard_denied(&crate::asks::subject(c)).is_some(), "{c}");
+        }
+    }
+
+    /// However deep it goes, it is read or looked at part by part.
+    #[test]
+    fn deep_brackets_end() {
+        let deep = format!("{}docker ps", "echo $(".repeat(50_000));
+        assert_eq!(never_in(&deep), Some("docker"));
     }
 
     #[test]
@@ -385,6 +761,12 @@ mod tests {
             "node --eval=x",
             "python3 -Ic x",
             "perl -ne print",
+            "perl -Mstrict -E x",
+            "perl -0777ne x",
+            "ruby -ne x",
+            "ruby -I lib -e x",
+            "python3 -W ignore -c x",
+            "bash -eo pipefail -c ls",
             "php -r x",
         ] {
             assert_eq!(hard_denied(c), code, "{c}");
@@ -393,6 +775,12 @@ mod tests {
             "bash scripts/check.sh -c fast",
             "bash -x scripts/check.sh",
             "python -m pytest -c setup.cfg",
+            "python -mcompileall src",
+            "python -mpytest -c setup.cfg",
+            "ruby -Itest test/unit_test.rb",
+            "ruby -I test test/unit_test.rb",
+            "perl -Itest x.t",
+            "bash -eo pipefail scripts/check.sh",
             "node --test",
             "node --version",
             "java -version",

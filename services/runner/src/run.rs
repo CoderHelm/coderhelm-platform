@@ -381,6 +381,31 @@ pub fn clean_session(session_id: &str) {
     home::remove(&dir.join("shell-snapshots"));
 }
 
+/// The words for the commands a round can't take as its checks, with why.
+/// They fit in a note: many or long ones are counted, not named, and so is
+/// one that looks like it holds a secret.
+fn left_out_note(left_out: &[(String, &str)]) -> Option<String> {
+    let mut named = Vec::new();
+    for (cmd, why) in left_out {
+        let cmd = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+        let one = format!("\"{cmd}\" ({why})");
+        let len: usize = named.iter().map(|n: &String| n.len() + 2).sum();
+        let fits = len + one.len() <= 200 && !one.chars().any(char::is_control);
+        if fits && runner_api::scan::text_hit(&one).is_none() {
+            named.push(one);
+        }
+    }
+    let more = left_out.len() - named.len();
+    let list = match (named.len(), more) {
+        (0, 0) => return None,
+        (0, 1) => "1 command".to_string(),
+        (0, n) => format!("{n} commands"),
+        (_, 0) => named.join(", "),
+        (_, n) => format!("{} and {n} more", named.join(", ")),
+    };
+    Some(format!("Left out of this run's checks: {list}."))
+}
+
 /// The round's own tools, when it has any: `ci_reproduce` for a CI fix
 /// round with a repro brief, `run_check` for its commands.
 fn local_tools(
@@ -1207,6 +1232,15 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         // A plan runs no repository commands.
         limits.commands.clear();
     }
+    // What can't be a rule is taken out here, and the person hears of it.
+    let mut left_out = Vec::new();
+    limits.commands.retain(|c| match profile::hard_denied(c) {
+        None => true,
+        Some(why) => {
+            left_out.push((c.clone(), why));
+            false
+        }
+    });
     for a in ctx
         .allowed
         .iter()
@@ -1216,11 +1250,19 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         match profile::hard_denied(shape) {
             None => limits.commands.push(shape.to_string()),
             // Said in the log, never dropped without a word.
-            Some(why) => log::event(
-                "allowed_command_dropped",
-                &[("run", &c.run_id), ("shape", shape), ("why", why)],
-            ),
+            Some(why) => {
+                log::event(
+                    "allowed_command_dropped",
+                    &[("run", &c.run_id), ("shape", shape), ("why", why)],
+                );
+                left_out.push((shape.to_string(), why));
+            }
         }
+    }
+    if let Some(note) = left_out_note(&left_out) {
+        crate::runlog::write(&c.run_id, "guard", &note);
+        // Before the others: only so many are taken.
+        ready.used.notes.insert(0, note);
     }
     if let (Some(p), false) = (&choice, plan_round) {
         ready.used.base = b.base_sha.chars().take(12).collect();
@@ -1489,6 +1531,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         }
     }
     // The run page says where the round works from the start.
+    ready.used.notes.truncate(10);
     ob.push(
         Summary::Project {
             used: Box::new(ready.used.clone()),
@@ -3005,6 +3048,38 @@ mod rounds;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commands_a_round_leaves_out_are_named_with_their_reason() {
+        assert_eq!(left_out_note(&[]), None);
+        let one = |c: &str, why: &'static str| (c.to_string(), why);
+        let two = [
+            one("npm test  && npm run lint", "shell syntax"),
+            one("./gradlew test", "a path or an assignment as the program"),
+        ];
+        assert_eq!(
+            left_out_note(&two).unwrap(),
+            "Left out of this run's checks: \"npm test && npm run lint\" (shell syntax), \"./gradlew test\" (a path or an assignment as the program)."
+        );
+        // Long ones and secrets are counted, so that the note is always taken.
+        let secret = format!("deploy --key {}{}", "AKIA", "Z7Q2M4X8R5T1W3Y6");
+        let many = [
+            one("npm test && npm run lint", "shell syntax"),
+            one(&"x ".repeat(300), "empty or too long"),
+            one(&secret, "shell syntax"),
+        ];
+        let note = left_out_note(&many).unwrap();
+        assert!(note.ends_with("(shell syntax) and 2 more."), "{note}");
+        let used = runner_api::project::ProjectUsed {
+            notes: vec![note],
+            ..Default::default()
+        };
+        assert!(runner_api::project::check_used(&used).is_ok());
+        assert_eq!(
+            left_out_note(&many[1..2]).unwrap(),
+            "Left out of this run's checks: 1 command."
+        );
+    }
 
     /// Starts `script` in its own group and waits until it said its line.
     fn group(script: &str) -> (Child, i32) {

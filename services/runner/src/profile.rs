@@ -248,6 +248,7 @@ impl RunProfile {
     /// loaded: `--setting-sources user` points at the CoderHelm folder,
     /// whose own settings.json is this same template without run rules).
     pub fn settings(&self) -> Value {
+        // The round took out and told what can't be a rule before this.
         let (cmd_rules, _) = command_rules(&self.limits.commands);
         let mut allow: Vec<String> = vec![
             abs_rule("Read", &self.worktree, "/**"),
