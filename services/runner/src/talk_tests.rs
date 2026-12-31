@@ -270,8 +270,13 @@ fn a_question_asked_again_is_told_again() {
 /// How a step went that was told while it went on.
 #[test]
 fn a_step_that_fails_later_is_said_once() {
-    let mut w = World::default();
-    w.h.session = true;
+    let mut w = World {
+        h: Here {
+            session: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
     let run = |id: &str, what: &str| {
         json!({"type": "tool_use", "id": id, "name": "Bash",
             "input": {"command": format!("npm {what}"), "description": what}})
@@ -320,10 +325,12 @@ fn a_long_talk_comes_in_pages_without_a_gap() {
 
 #[test]
 fn a_run_here_has_its_commands_and_files_once() {
-    let mut w = World::default();
-    w.h = Here {
-        session: true,
-        own: ["I keep it.".to_string()].into(),
+    let w = World {
+        h: Here {
+            session: true,
+            own: ["I keep it.".to_string()].into(),
+        },
+        ..Default::default()
     };
     w.does(
         2,

@@ -207,7 +207,7 @@ impl Mark {
     }
 
     /// The first line of the run's stream here that says something new.
-    fn from_line(&self) -> u64 {
+    fn first_line(&self) -> u64 {
         let steps = self.steps.iter().map(|s| s.0);
         steps.min().unwrap_or(self.here.0).min(self.here.0)
     }
@@ -537,7 +537,7 @@ fn page(
         let since = since.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
         let c = ask(&since.unwrap_or_default())?;
         if !notes_lost(at, &c, ask)? {
-            if let Some(w) = stream(Part::From(m.from_line())) {
+            if let Some(w) = stream(Part::From(m.first_line())) {
                 let all = All::of(&c, &w, h);
                 let mut m = m.clone();
                 let changed = ended_since(&mut m, &all.here);
