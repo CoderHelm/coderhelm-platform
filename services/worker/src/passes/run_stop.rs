@@ -114,7 +114,7 @@ pub(crate) async fn watched<F: std::future::Future<Output = ()>>(
         stopped(state, &team, &run_id, &stop.held()).await;
         settle(state, &team, &run_id).await;
     }
-    say_left_out(state, &team, &run_id, &stop).await;
+    Box::pin(say_left_out(state, &team, &run_id, &stop)).await;
 }
 
 /// The run's page says, once, that something was left out of a text because

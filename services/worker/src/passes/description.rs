@@ -1404,7 +1404,10 @@ pub async fn reconcile_moved(state: &WorkerState, team_id: Option<&str>) {
             )),
         )
         .await;
-        super::run_stop::say_left_out(state, team_id, &run_id, &stop).await;
+        Box::pin(super::run_stop::say_left_out(
+            state, team_id, &run_id, &stop,
+        ))
+        .await;
         if let Reconciled::Failed(why) = written {
             warn!(pr_number = number, why, "The description could not be rebuilt after a push; the next step that reads it rebuilds it");
         }
