@@ -85,12 +85,8 @@ pub fn decide(args: &Value) -> Prompt {
     let input = &args["input"];
     if tool == "Bash" {
         // Checked whole; what the person reads says when it is cut.
-        let words: Vec<&str> = input["command"]
-            .as_str()
-            .unwrap_or("")
-            .split_whitespace()
-            .collect();
-        let cmd = words.join(" ");
+        let runs = input["command"].as_str().unwrap_or("");
+        let cmd = runs.split_whitespace().collect::<Vec<_>>().join(" ");
         if cmd.is_empty() {
             return Prompt::Deny("There was no command to ask about.".into());
         }
@@ -104,12 +100,14 @@ pub fn decide(args: &Value) -> Prompt {
                 "Runs work inside their own copy: that command names your home folder or a path outside it.".into(),
             );
         }
-        if runner_api::scan::text_hit(&cmd).is_some() {
+        let subject = runner_api::asks::subject(runs);
+        let hit = |s: &str| runner_api::scan::text_hit(s).is_some();
+        if hit(&cmd) || hit(&subject) {
             return Prompt::Deny(
                 "That command carries what looks like a secret; it isn't asked about. Run it without the value.".into(),
             );
         }
-        return Prompt::Ask(AskKind::Command, runner_api::asks::subject(&cmd));
+        return Prompt::Ask(AskKind::Command, subject);
     }
     // A tool of the person's own MCP servers the rules didn't allow: one
     // not marked read only (or marked destructive). Never silently.
@@ -222,6 +220,19 @@ impl Asker {
         self.ask_person(kind, subject, waiting)
     }
 
+    /// Sends CoderHelm one ask, a few times when it can't be reached.
+    fn put(&self, post: &AskPost) -> Result<Ask, ApiError> {
+        let mut asked: Result<Ask, ApiError> = Err(ApiError::Net("not tried".into()));
+        for i in 0..3 {
+            asked = self.api.call(&self.device_id, &self.path(""), post);
+            match &asked {
+                Err(e) if e.transient() => std::thread::sleep(Duration::from_secs(2 * (i + 1))),
+                _ => break,
+            }
+        }
+        asked
+    }
+
     /// Puts one ask to the person and waits: `(allow, words for Claude)`.
     pub fn ask_person(
         &self,
@@ -242,15 +253,7 @@ impl Asker {
             subject: subject.clone(),
             learned: false,
         };
-        let mut asked: Result<Ask, ApiError> = Err(ApiError::Net("not tried".into()));
-        for i in 0..3 {
-            asked = self.api.call(&self.device_id, &self.path(""), &post);
-            match &asked {
-                Err(e) if e.transient() => std::thread::sleep(Duration::from_secs(2 * (i + 1))),
-                _ => break,
-            }
-        }
-        let ask = match asked {
+        let mut ask = match self.put(&post) {
             Ok(a) => a,
             Err(e) => {
                 crate::log::event("ask_failed", &[("run", &self.run_id), ("error", &e.code())]);
@@ -268,7 +271,8 @@ impl Asker {
             &format!("{line}: waiting for an answer"),
         );
         waiting(Waiting::Asked(line.clone()));
-        let until = Instant::now() + self.wait;
+        let mut until = Instant::now() + self.wait;
+        let mut posted_again = false;
         let mut answer = AskAnswer::Pending;
         while Instant::now() < until {
             if self
@@ -281,15 +285,22 @@ impl Asker {
                 break;
             }
             std::thread::sleep(self.every);
-            if let Ok(a) = self.api.call::<_, Ask>(
-                &self.device_id,
-                &self.path(&format!("/{}", seg(&ask.ask_id))),
-                &json!({}),
-            ) {
-                if a.answer.settled() {
+            let path = self.path(&format!("/{}", seg(&ask.ask_id)));
+            match self.api.call::<_, Ask>(&self.device_id, &path, &json!({})) {
+                Ok(a) if a.answer.settled() => {
                     answer = a.answer;
                     break;
                 }
+                // CoderHelm doesn't have it, so nobody can answer it: it is
+                // asked once more, and not a third time.
+                Err(ApiError::Refused { status: 404, .. } | ApiError::Bad(404)) => {
+                    let again = (!posted_again).then(|| self.put(&post));
+                    let Some(Ok(a)) = again else { break };
+                    crate::log::event("ask_again", &[("run", &self.run_id)]);
+                    (ask, posted_again) = (a, true);
+                    until = Instant::now() + self.wait;
+                }
+                _ => {}
             }
         }
         let said = match answer {
@@ -579,6 +590,103 @@ mod tests {
         assert!(said.ends_with(" more characters)"), "{said}");
         let p = ask(&format!("{long} /etc/hosts"));
         assert!(matches!(p, Prompt::Deny(_)), "{p:?}");
+    }
+
+    /// The second line runs, whatever the comment before it says.
+    #[test]
+    fn a_command_of_two_lines_is_asked_about_as_it_runs() {
+        let ask = |c: &str| decide(&json!({"tool_name": "Bash", "input": {"command": c}}));
+        assert_eq!(
+            ask("pnpm test # quick check\nnode clean.js --all"),
+            Prompt::Ask(
+                AskKind::Command,
+                "pnpm test # quick check [new line] node clean.js --all".into()
+            )
+        );
+        assert_eq!(
+            ask("pnpm \u{202e}test"),
+            Prompt::Ask(AskKind::Command, "pnpm test (1 character left out)".into())
+        );
+        // A secret isn't put on a page because a hidden mark splits it.
+        let key = format!("AKIA\u{200b}{}", "QWERTYUIOPASDFGH");
+        assert!(matches!(ask(&format!("deploy {key}")), Prompt::Deny(_)));
+    }
+
+    /// CoderHelm lost the ask: it is asked once more, and that answer counts.
+    #[test]
+    fn a_lost_ask_is_asked_once_more() {
+        use std::io::{Read as _, Write as _};
+        let _h = crate::home::testenv::home("asks-lost");
+        crate::home::ensure().unwrap();
+        for (second, allowed) in [("once", true), ("lost", false)] {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let at = format!("http://{}", l.local_addr().unwrap());
+            let posts = Arc::new(AtomicUsize::new(0));
+            let counted = posts.clone();
+            std::thread::spawn(move || {
+                for mut s in l.incoming().flatten() {
+                    let mut got = Vec::new();
+                    let mut b = [0u8; 4096];
+                    // The head, and the body its length names.
+                    let path = loop {
+                        let n = s.read(&mut b).unwrap_or(0);
+                        got.extend(&b[..n]);
+                        let t = String::from_utf8_lossy(&got).to_ascii_lowercase();
+                        if let Some((head, body)) = t.split_once("\r\n\r\n") {
+                            let len = head.lines().find_map(|l| {
+                                l.strip_prefix("content-length:")?.trim().parse().ok()
+                            });
+                            if body.len() >= len.unwrap_or(0) {
+                                break head.split_whitespace().nth(1).unwrap_or("").to_string();
+                            }
+                        }
+                        if n == 0 {
+                            break String::new();
+                        }
+                    };
+                    let ask = |id: usize, answer: &str| {
+                        json!({"ask_id": format!("a{id}"), "run_id": "run_1",
+                            "repo": "larkspur/checkout", "device_id": "dev_maple", "round": 1,
+                            "kind": "command", "subject": "pnpm test:e2e", "can_always": false,
+                            "asked_at": "2026-12-22T15:00:00Z",
+                            "deadline": "2026-12-22T15:10:00Z", "answer": answer})
+                    };
+                    let (status, a) = if path.ends_with("/asks") {
+                        (
+                            200,
+                            ask(counted.fetch_add(1, Ordering::SeqCst) + 1, "pending"),
+                        )
+                    } else if path.ends_with("/a2") && second != "lost" {
+                        (200, ask(2, second))
+                    } else {
+                        (
+                            404,
+                            json!({"code": "invalid", "message": "There's no such ask."}),
+                        )
+                    };
+                    let a = a.to_string();
+                    let _ = write!(s, "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{a}", a.len());
+                }
+            });
+            let shared = Arc::new(crate::run::shared_for_tests("run_1"));
+            let mut asker = Asker::new(
+                Arc::new(Api::signed_in(&at)),
+                "dev_maple",
+                "run_1",
+                1,
+                shared,
+            );
+            asker.every = Duration::from_millis(10);
+            asker.wait = Duration::from_secs(60);
+            let from = Instant::now();
+            let (yes, why) = asker.ask_person(AskKind::Command, "pnpm test:e2e".into(), &|_| {});
+            assert_eq!(yes, allowed, "{why}");
+            assert_eq!(posts.load(Ordering::SeqCst), 2);
+            assert!(
+                from.elapsed() < Duration::from_secs(30),
+                "it doesn't wait it out"
+            );
+        }
     }
 
     #[test]

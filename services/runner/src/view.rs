@@ -274,7 +274,7 @@ pub fn keys_for(r: Option<&Row>, asks: &[Ask]) -> Vec<Hint> {
         (Group::NeedsYou, "asking") => {
             if let Some(a) = ask_of(r, asks) {
                 v.push(("y", "allow once"));
-                if a.can_always {
+                if a.may_always() {
                     v.push(("w", "always allow"));
                 }
                 v.push(("n", "deny"));

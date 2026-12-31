@@ -142,26 +142,36 @@ impl Ask {
         }
     }
 
+    /// Its subject as the person reads it, also when an older version sent
+    /// it as it was.
+    pub fn shown(&self) -> String {
+        subject(&self.subject)
+    }
+
+    /// Whether "Always in this repo" may be offered: never for a command
+    /// that isn't shown whole.
+    pub fn may_always(&self) -> bool {
+        self.can_always && (self.kind != AskKind::Command || shown_whole(&self.shown()))
+    }
+
     /// What the person reads.
     pub fn line(&self) -> String {
+        let subject = self.shown();
         match (self.kind, self.learned) {
-            (AskKind::Command, _) => format!("Claude wants to run `{}`", self.subject),
-            (AskKind::Domain, false) => format!("Claude wants to reach {}", self.subject),
-            (AskKind::Domain, true) => format!("Claude couldn't reach {}", self.subject),
+            (AskKind::Command, _) => format!("Claude wants to run `{subject}`"),
+            (AskKind::Domain, false) => format!("Claude wants to reach {subject}"),
+            (AskKind::Domain, true) => format!("Claude couldn't reach {subject}"),
             (AskKind::Setup, _) => {
-                format!(
-                    "Your setup command would run outside the sandbox: {}",
-                    self.subject
-                )
+                format!("Your setup command would run outside the sandbox: {subject}")
             }
-            (AskKind::Tool, _) => match crate::own_mcp::split_subject(&self.subject) {
+            (AskKind::Tool, _) => match crate::own_mcp::split_subject(&subject) {
                 Some((server, tool, "")) => {
                     format!("Claude wants to use {tool} from your {server} MCP")
                 }
                 Some((server, tool, args)) => {
                     format!("Claude wants to use {tool} from your {server} MCP: {args}")
                 }
-                None => format!("Claude wants to use {}", self.subject),
+                None => format!("Claude wants to use {subject}"),
             },
         }
     }
@@ -292,19 +302,97 @@ pub fn domain_can_always(host: &str) -> bool {
     domain_refusal(host).is_none() && host_looks_production(host).is_none()
 }
 
-/// A subject in one line of at most [`SUBJECT_MAX`] characters. One that is
-/// cut ends by saying how much of it isn't shown.
-pub fn subject(s: &str) -> String {
-    let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    let all = one.chars().count();
-    if all <= SUBJECT_MAX {
-        return one;
+/// Where a line of a command ends and the next one runs, in a subject.
+const NEW_LINE: &str = "[new line]";
+
+/// A character that a page or a terminal doesn't show, or that changes how
+/// the ones around it are shown.
+fn unseen(c: char) -> bool {
+    c.is_control()
+        || (c.is_whitespace() && c != ' ')
+        || matches!(c,
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+            | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
+            | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
+}
+
+/// `s` in one line, with a sign where it had another one, and how many
+/// characters were left out because nobody would see them.
+fn one_line(s: &str) -> (String, usize) {
+    let (mut out, mut left_out, mut gap) = (String::new(), 0, "");
+    let s = s.replace("\r\n", "\n");
+    for c in s.trim_matches([' ', '\t', '\n']).chars() {
+        match c {
+            '\n' => gap = NEW_LINE,
+            ' ' | '\t' if gap.is_empty() => gap = " ",
+            ' ' | '\t' => {}
+            c if unseen(c) => left_out += 1,
+            c => {
+                if gap == NEW_LINE {
+                    out.push(' ');
+                    out.push_str(NEW_LINE);
+                }
+                if !gap.is_empty() {
+                    out.push(' ');
+                }
+                gap = "";
+                out.push(c);
+            }
+        }
     }
-    let tail = |left: usize| format!("... ({left} more characters)");
+    (out, left_out)
+}
+
+/// A subject in one line of at most [`SUBJECT_MAX`] characters, as the
+/// person reads it before they say yes. A line break is a visible sign. One
+/// that is cut ends by saying how much of it isn't shown, and one with
+/// characters nobody would see says how many were left out. A subject made
+/// here stays as it is.
+pub fn subject(s: &str) -> String {
+    let (one, left_out) = one_line(s);
+    let note = match left_out {
+        0 => String::new(),
+        1 => " (1 character left out)".to_string(),
+        n => format!(" ({n} characters left out)"),
+    };
+    let all = one.chars().count();
+    if all + note.len() <= SUBJECT_MAX {
+        return one + &note;
+    }
+    let tail = |left: usize| format!("... ({left} more characters){note}");
     let kept = SUBJECT_MAX - tail(all).len();
     let mut out: String = one.chars().take(kept).collect();
     out.push_str(&tail(all - kept));
     out
+}
+
+/// Whether `subject` ends with `(<number> <words>)`.
+fn says(subject: &str, words: &[&str]) -> bool {
+    let of = |s: &str| {
+        let (n, rest) = s.strip_suffix(')')?.rsplit_once('(')?.1.split_once(' ')?;
+        Some(n.parse::<usize>().is_ok() && words.contains(&rest))
+    };
+    of(subject).unwrap_or_default()
+}
+
+fn leaves_out(subject: &str) -> bool {
+    says(subject, &["character left out", "characters left out"])
+}
+
+/// Whether [`subject`] cut it.
+pub fn is_cut(subject: &str) -> bool {
+    let whole = match leaves_out(subject) {
+        true => subject.rsplit_once(" (").map_or(subject, |(s, _)| s),
+        false => subject,
+    };
+    says(whole, &["more characters"])
+}
+
+/// Whether a subject shows all of a command, in the one line it runs as.
+/// Only such a command may be allowed for good.
+pub fn shown_whole(subject: &str) -> bool {
+    !is_cut(subject) && !leaves_out(subject) && !subject.contains(NEW_LINE)
 }
 
 #[cfg(test)]
@@ -326,6 +414,33 @@ mod tests {
         assert!(domain_refusal("api.coderhelm.com").is_some());
         assert!(domain_refusal("localhost").is_some());
         assert!(domain_refusal("intranet").is_some());
+    }
+
+    #[test]
+    fn a_command_is_shown_as_it_runs() {
+        // The second line runs, whatever the comment before it says.
+        let two = subject("npm test # quick check\n  node clean.js --all\n");
+        assert_eq!(two, "npm test # quick check [new line] node clean.js --all");
+        assert!(!shown_whole(&two) && !is_cut(&two));
+        assert_eq!(subject("a \r\n\r\n b"), "a [new line] b");
+        // What nobody would see is said.
+        let marks = subject("npm run \u{202e}tset\u{202c} x\u{7}");
+        assert_eq!(marks, "npm run tset x (3 characters left out)");
+        assert_eq!(subject("npm\u{a0}test"), "npmtest (1 character left out)");
+        assert!(!shown_whole(&marks) && !is_cut(&marks));
+        let long = subject(&format!("npm test {}\u{200b}", "word ".repeat(200)));
+        assert!(long.ends_with(" more characters) (1 character left out)"));
+        assert!(is_cut(&long) && !shown_whole(&long));
+        let cut = subject(&format!("npm test {}", "word ".repeat(200)));
+        assert!(is_cut(&cut) && !shown_whole(&cut));
+        for s in [&two, &marks, &long, &cut] {
+            assert!(s.chars().count() <= SUBJECT_MAX);
+            assert_eq!(subject(s), **s, "read again it stays the same");
+        }
+        for s in ["pnpm  test:e2e", "echo '(3 of 4)'", "make test (all)"] {
+            assert!(shown_whole(&subject(s)), "{s}");
+        }
+        assert_eq!(subject(" pnpm \t test:e2e "), "pnpm test:e2e");
     }
 
     #[test]
@@ -365,6 +480,17 @@ mod tests {
         assert_eq!(a.answer_at("2026-12-16T10:05:00Z"), AskAnswer::Pending);
         assert_eq!(a.answer_at("2026-12-16T10:10:01Z"), AskAnswer::Expired);
         assert_eq!(a.line(), "Claude wants to reach registry.larkspur.example");
+        // One an older version kept as it was.
+        let old = Ask {
+            kind: AskKind::Command,
+            subject: "npm test # quick\nnode clean.js".into(),
+            ..a.clone()
+        };
+        assert_eq!(
+            old.line(),
+            "Claude wants to run `npm test # quick [new line] node clean.js`"
+        );
+        assert!(a.may_always() && !old.may_always());
         let t = Ask {
             kind: AskKind::Tool,
             subject: "aws-admin/delete_stack {\"StackName\":\"web-dev\"}".into(),
