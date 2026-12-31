@@ -1820,6 +1820,67 @@ mod move_tests {
         assert_eq!(r.worker_moves_it().await.what, "nothing");
     }
 
+    /// One person on two teams, each with a repository of the same name: a
+    /// team's memories are read, changed and deleted from that team alone,
+    /// even by someone who knows their ids.
+    #[tokio::test]
+    async fn a_team_never_reaches_another_teams_memories() {
+        let r = Repo::new().await;
+        let ids = r.older_release(&["Dana's team ships on Fridays.", "Stays."]);
+        r.worker_moves_it().await;
+        let before = r.listed().await;
+        assert_eq!(before.len(), 2);
+        let kept = || {
+            r.fake
+                .store
+                .object("bucket", &r.place().key())
+                .unwrap()
+                .body
+        };
+        let file = kept();
+
+        let repo = format!("acme/{}", r.repo);
+        let as_team = |team: &str| Claims {
+            team_id: team.into(),
+            ..claims()
+        };
+        let list = |team: &str| {
+            let q = serde_json::from_value(serde_json::json!({ "repo": repo })).unwrap();
+            let asked = list_memories(
+                State(r.state.clone()),
+                Extension(as_team(team)),
+                Query::<ListQuery>(q),
+            );
+            async move {
+                let res = asked.await.unwrap().into_response();
+                let body = axum::body::to_bytes(res.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                String::from_utf8(body.to_vec()).unwrap()
+            }
+        };
+        assert!(list("t1").await.contains("ships on Fridays"));
+        assert!(!list("t2").await.contains("ships on Fridays"));
+
+        for id in &ids {
+            let q = Query(DeleteQuery { repo: repo.clone() });
+            let state = State(r.state.clone());
+            let _ = delete_memory(state, Extension(as_team("t2")), Path(id.clone()), q).await;
+            let body = Json(UpdateBody {
+                repo: repo.clone(),
+                content: None,
+                topic: None,
+                pinned: Some(true),
+            });
+            let state = State(r.state.clone());
+            let r = update_memory(state, Extension(as_team("t2")), Path(id.clone()), body).await;
+            assert!(r.is_err(), "nothing of that id on this team");
+        }
+        assert_eq!(r.listed().await, before);
+        assert!(file == kept(), "the other team's file wasn't written");
+        assert!(!list("t2").await.contains("ships on Fridays"));
+    }
+
     #[tokio::test]
     async fn a_store_that_waits_for_its_daily_try_is_told_as_it_is() {
         let r = Repo::new().await;

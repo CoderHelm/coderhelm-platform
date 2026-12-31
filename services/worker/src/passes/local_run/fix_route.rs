@@ -999,6 +999,9 @@ async fn brief_for(
     // The fixer reads the plan and the rules the first round and the
     // reviewer read, and may run the repository's own check commands.
     let (plan_summary, plan) = fix_brief::plan_for_fix(state, t, ticket, run_id).await;
+    let asked = crate::passes::words::asked_since(state, &ticket.team_id, run_id).await;
+    let plan_summary =
+        common::steer::plan_summary(&common::steer::asked_since(&asked), &plan_summary);
     let (commands, recheck) = fix_brief::commands(github, ticket, head, &scope).await;
     Some(Brief {
         run_id: run_id.to_string(),
@@ -1955,31 +1958,33 @@ pub(crate) async fn record_pr_line(
 }
 
 /// The merge-status comment's item while a follow-up of the run behind
-/// pull request `number` is on, or waits for, the person's machine.
+/// pull request `number` is on, or waits for, the person's machine. What
+/// can't be read is an error, never "no follow-up".
 pub(crate) async fn merge_status_line(
     state: &WorkerState,
     team: &str,
     owner: &str,
     repo: &str,
     number: u64,
-) -> Option<String> {
-    let run_id =
-        crate::passes::review_pr::lookup_run_by_pr(state, team, owner, repo, number).await?;
+) -> Result<Option<String>, String> {
+    let unread = |e: String| {
+        tracing::warn!(team, number, error = %e, "The follow-up of a pull request couldn't be read");
+        "couldn't read whether a follow-up works on this pull request".to_string()
+    };
+    let run = crate::passes::review_pr::run_by_pr(state, team, owner, repo, number).await;
+    let Some(run_id) = run.map_err(unread)? else {
+        return Ok(None);
+    };
     let t = tables(state);
-    let rec = t.run_local(team, &run_id).await.ok().flatten()?;
-    if rec.person.is_empty() {
-        return None;
-    }
-    let w = t.work(team, &rec.person, &run_id).await.ok().flatten()?;
-    if !w.follow_up {
-        return None;
-    }
-    let working = matches!(w.state.as_str(), "claimed" | "offered");
-    Some(follow::merge_status_line(
-        w.kind(),
-        &first_name(&rec.person_name),
-        working,
-    ))
+    let rec = t.run_local(team, &run_id).await.map_err(unread)?;
+    let Some(rec) = rec.filter(|r| !r.person.is_empty()) else {
+        return Ok(None);
+    };
+    let w = t.work(team, &rec.person, &run_id).await.map_err(unread)?;
+    Ok(w.filter(|w| w.follow_up).map(|w| {
+        let working = matches!(w.state.as_str(), "claimed" | "offered");
+        follow::merge_status_line(w.kind(), &first_name(&rec.person_name), working)
+    }))
 }
 
 /// A follow-up of a run that started on the person's machine goes to the
@@ -2208,6 +2213,8 @@ pub(crate) async fn landed(
     commit: &str,
     headline: &str,
 ) {
+    let ids = asked_in(state, team, run_id, round).await;
+    crate::passes::words::answered(state, team, run_id, &ids).await;
     let what = super::land::rec_text(state, team, run_id, WHAT_FIELD).await;
     if !commit.is_empty() {
         let line = follow::round_line(round, Place::Machine, &first_name(person), &what);
@@ -2217,6 +2224,25 @@ pub(crate) async fn landed(
         record_pr_line(state, team, run_id, commit, headline, &line).await;
     }
     release_after_fix(state, team, run_id, round).await;
+}
+
+/// The requests round `round` was started with, one round for all of them.
+async fn asked_in(state: &WorkerState, team: &str, run_id: &str, round: u32) -> Vec<String> {
+    let key = Tables::blob_key(team, run_id, round, "parts");
+    let parts: Parts = match tables(state).blob(&key).await {
+        Ok(parts) => parts.unwrap_or_default(),
+        Err(e) => {
+            warn!(run_id, error = %e, "Local runs: what the round was asked couldn't be read");
+            return Vec::new();
+        }
+    };
+    let mut ids = Vec::new();
+    for m in parts.messages {
+        if let Ok(WorkerMessage::Feedback(m)) = serde_json::from_value(m) {
+            ids.extend(m.asked);
+        }
+    }
+    ids
 }
 
 /// What waited for a fix round comes right after it: those rounds take the

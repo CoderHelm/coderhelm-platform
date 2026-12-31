@@ -76,6 +76,8 @@ fn step_of(system: &str) -> &'static str {
         "code map"
     } else if first("You are a repo-selection agent") {
         "repository"
+    } else if first("A person approved an implementation plan") {
+        "words"
     } else {
         "other"
     }
@@ -142,14 +144,18 @@ pub(crate) fn streamed(text: &str) -> String {
 const UNREAD: &str = "(can't be read)";
 /// In a comment that the model's stand-in reads as asking for a change.
 const CHANGE: &str = "(a change)";
+/// In a message the model's stand-in reads as saying only how to build it.
+const HOW: &str = "(only how)";
 
 /// The model's stand-in: answers each step, and keeps every call. The plan it
 /// answers can be changed.
-async fn model(key: &str) -> (Arc<Mutex<Vec<Call>>>, Arc<Mutex<String>>) {
+async fn model(key: &str) -> (Arc<Mutex<Vec<Call>>>, Arc<Mutex<String>>, Coder) {
     let calls: Arc<Mutex<Vec<Call>>> = Default::default();
     let kept = calls.clone();
     let plan = Arc::new(Mutex::new(good_plan()));
     let planned = plan.clone();
+    let coder = Coder::default();
+    let codes = coder.clone();
     let reply = move |req: &Value| {
         let step = step_of(&req["system"].to_string());
         kept.lock().unwrap().push(Call {
@@ -157,12 +163,25 @@ async fn model(key: &str) -> (Arc<Mutex<Vec<Call>>>, Arc<Mutex<String>>) {
             model: req["model"].as_str().unwrap_or("").to_string(),
             asked: req["messages"].to_string(),
         });
+        let writes = codes.lock().unwrap().clone();
+        if !writes.is_empty() && can_write(req) {
+            let file = |(path, text, message): &(&str, String, String)| {
+                let file = json!({"path": path, "content": text, "message": message,
+                    "reason": "The ticket asks for it."});
+                ("write_file", file)
+            };
+            return asks_for_tools(&writes.iter().map(file).collect::<Vec<_>>());
+        }
         streamed(&match step {
             "plan" => planned.lock().unwrap().clone(),
             "triage" => json!({"complexity": "simple", "summary": "Show the gift note.",
                 "branch_slug": "gift-note", "clarity": "clear", "questions": [],
                 "intent": "feature"})
             .to_string(),
+            "words" => {
+                let how = req["messages"].to_string().contains(HOW);
+                json!({"changes": if how { "how" } else { "what" }}).to_string()
+            }
             // A model that answers nothing anyone can read.
             _ if req["messages"].to_string().contains(UNREAD) => "nothing".to_string(),
             _ if req["messages"].to_string().contains(CHANGE) => {
@@ -172,7 +191,39 @@ async fn model(key: &str) -> (Arc<Mutex<Vec<Call>>>, Arc<Mutex<String>>) {
         })
     };
     serve_model(key, Arc::new(reply)).await;
-    (calls, plan)
+    (calls, plan, coder)
+}
+
+/// What the cloud's coder writes: each file's path, its text and its commit's
+/// message; nothing at first.
+type Coder = Arc<Mutex<Vec<(&'static str, String, String)>>>;
+
+/// A coder's first turn.
+fn can_write(req: &Value) -> bool {
+    let tools = req["tools"].as_array();
+    tools.is_some_and(|t| t.iter().any(|t| t["name"] == "write_file"))
+        && !req["messages"].to_string().contains("tool_result")
+}
+
+/// What a model streams back when it uses these tools.
+pub(crate) fn asks_for_tools(calls: &[(&str, Value)]) -> String {
+    let mut events = vec![
+        json!({"type":"message_start","message":{"id":"m","type":"message","role":"assistant","model":"x",
+        "content":[],"stop_reason":null,"usage":{"input_tokens":10,"output_tokens":1}}}),
+    ];
+    for (i, (name, input)) in calls.iter().enumerate() {
+        events.push(json!({"type":"content_block_start","index":i,
+            "content_block":{"type":"tool_use","id":format!("t{i}"),"name":name,"input":{}}}));
+        events.push(json!({"type":"content_block_delta","index":i,
+            "delta":{"type":"input_json_delta","partial_json":input.to_string()}}));
+        events.push(json!({"type":"content_block_stop","index":i}));
+    }
+    events.push(json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}));
+    events.push(json!({"type":"message_stop"}));
+    events
+        .iter()
+        .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
+        .collect()
 }
 
 /// What a model's stand-in streams back for a request.
@@ -272,7 +323,12 @@ pub(crate) async fn github(answers: GitHubAnswer) -> reqwest::Client {
                 };
                 if let Some((method, path, sent)) = read_request(&mut s).await {
                     let (status, body) = answers(&method, &path, &sent);
-                    answer(&mut s, status, "application/json", &body.to_string()).await;
+                    // A job's log is text, not JSON.
+                    let text = match &body {
+                        Value::String(log) if path.ends_with("/logs") => log.clone(),
+                        v => v.to_string(),
+                    };
+                    answer(&mut s, status, "application/json", &text).await;
                 }
             });
         }
@@ -397,6 +453,8 @@ struct Replay {
     calls: Arc<Mutex<Vec<Call>>>,
     /// What the cloud's planner answers.
     plan: Arc<Mutex<String>>,
+    /// What its coder writes.
+    coder: Coder,
     run: String,
     /// Queue messages already taken.
     taken: usize,
@@ -408,7 +466,7 @@ impl Replay {
         let aws = crate::fake_aws::start().await;
         let git = Arc::new(Mutex::new(Git::new()));
         let key = format!("replay-{}", ulid::Ulid::new());
-        let (calls, plan) = model(&key).await;
+        let (calls, plan, coder) = model(&key).await;
         let state = crate::fake_aws_state::state_with(
             &aws.url,
             github({
@@ -462,6 +520,7 @@ impl Replay {
             git,
             calls,
             plan,
+            coder,
             run: ulid::Ulid::new().to_string(),
             taken: 0,
         }
@@ -793,15 +852,24 @@ impl Replay {
     /// The team merges approved pull requests by itself and its Reviewer
     /// approved the head; the merge gate reads it.
     async fn merge_gate(&self) {
+        // Even turned off, CoderHelm's own pull request waits for a person.
+        self.merge_gate_with(false).await;
+    }
+
+    /// `approval`: the team's setting that a person approves every merge.
+    async fn merge_gate_with(&self, approval: bool) {
+        self.merge_gate_looks(approval, true, 0).await;
+    }
+
+    /// `again`: how often in a row it couldn't be read before.
+    async fn merge_gate_looks(&self, approval: bool, auto_merge: bool, again: u32) {
         self.aws.store.put(
             "settings",
             &[
                 ("pk", json!(TEAM)),
                 ("sk", json!("REVIEW_CONFIG#REPO#fernway/shop")),
-                ("auto_merge", json!(true)),
-                // Even turned off, CoderHelm's own pull request waits for a
-                // person.
-                ("require_human_approval", json!(false)),
+                ("auto_merge", json!(auto_merge)),
+                ("require_human_approval", json!(approval)),
             ],
         );
         let head = self.git.lock().unwrap().head();
@@ -822,7 +890,8 @@ impl Replay {
             pr_number: 1,
             head_sha: head,
             base_branch: "main".into(),
-            self_authored: true,
+            self_authored: self.git.lock().unwrap().opened_by.is_none(),
+            error_retries: again,
             ..Default::default()
         };
         crate::passes::await_merge::run(&self.state, msg)
@@ -924,6 +993,7 @@ fn a_ready_machine_plans_and_the_cloud_calls_no_model() {
         assert!(p
             .system
             .contains("You are the planning engineer for the fernway/shop"));
+        assert!(p.system.contains(common::steer::STAYS_HERE));
         assert!(p.ask.contains("Add the gift note to the cart summary"));
         assert!(p.ask.contains("shows the gift note under"));
         assert!(p.ask.contains(BEFORE_PLANNING));
@@ -1292,12 +1362,12 @@ fn a_whole_run_on_a_machine_uses_no_model_and_no_sandbox_in_the_cloud() {
         let head = r.git.lock().unwrap().head();
         let gh = r.github();
         let direct = gh
-            .merge_pull_request("fernway", "shop", 1, &head, "squash", None)
+            .merge_pull_request("fernway", "shop", 1, &head, "squash", None, &[])
             .await
             .unwrap();
         assert!(matches!(direct, MergeOutcome::NeedsPerson), "{direct:?}");
         let queued = gh
-            .enqueue_pull_request("fernway", "shop", 1, &head)
+            .enqueue_pull_request("fernway", "shop", 1, &head, &[])
             .await
             .unwrap();
         assert!(matches!(queued, MergeOutcome::NeedsPerson), "{queued:?}");
@@ -2149,6 +2219,11 @@ impl Replay {
     /// and gave the run back; the run's branch.
     async fn given_back_by_branch(&mut self, text: &str) -> String {
         self.reach_the_code().await;
+        self.gives_the_code_back(text).await
+    }
+
+    /// The same, once the round waits for the machine.
+    async fn gives_the_code_back(&mut self, text: &str) -> String {
         let branch = self.row()["local_branch"].as_str().unwrap().to_string();
         assert!(!branch.is_empty(), "{}", self.story());
         let summary = "src/cart/summary.ts";
@@ -8101,14 +8176,9 @@ fn a_comment_that_cannot_be_handled_comes_again() {
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Fails {
         TheRunsOfTheTicket,
-        WhatTheRunAsked,
         KeepingIt,
     }
-    for fails in [
-        Fails::TheRunsOfTheTicket,
-        Fails::WhatTheRunAsked,
-        Fails::KeepingIt,
-    ] {
+    for fails in [Fails::TheRunsOfTheTicket, Fails::KeepingIt] {
         deep(move || async move {
             let r = Replay::new().await;
             let wrote = jira_app(&r).await;
@@ -8120,7 +8190,6 @@ fn a_comment_that_cannot_be_handled_comes_again() {
             let store = r.aws.store.clone();
             match fails {
                 Fails::TheRunsOfTheTicket => store.fail_index("runs", "ticket-index"),
-                Fails::WhatTheRunAsked => store.fail_field_reads("runs", TEAM, "questions"),
                 Fails::KeepingIt => store.fail_items("settings"),
             }
             let (sent, told) = (store.sent().len(), wrote.lock().unwrap().len());
@@ -8136,8 +8205,7 @@ fn a_comment_that_cannot_be_handled_comes_again() {
                     comment_id: "20001".into(),
                     action: Some(Box::new(WorkerMessage::Ticket(r.ticket(None)))),
                     resumes: Some(false),
-                    // The first time it comes, or sent again.
-                    model_retries: u32::from(fails != Fails::WhatTheRunAsked),
+                    model_retries: 1,
                     ..Default::default()
                 };
                 let read = crate::passes::jira_comment::run(&r.state, comment);
@@ -8152,6 +8220,48 @@ fn a_comment_that_cannot_be_handled_comes_again() {
             assert!(!comes().await, "{fails:?}: it comes for ever");
         });
     }
+}
+
+/// What the run asked can't be read when a comment first comes: it is sent
+/// again, to be read for the run as it is then. Once its tries are used up
+/// the queue keeps it.
+#[test]
+fn a_comment_is_sent_again_when_its_run_cannot_be_read() {
+    use crate::passes::comes_back;
+    deep(|| async {
+        let r = Replay::waits_for_a_yes().await;
+        let store = r.aws.store.clone();
+        let spent = common::model_retry::REQUEUE_DELAYS_SECS.len() as u32;
+        for tries in [0, spent] {
+            store.fail_field_reads("runs", TEAM, "questions");
+            let before = store.sent().len();
+            let comment = common::messages::JiraCommentMessage {
+                team_id: TEAM.into(),
+                installation_id: 7,
+                ticket_id: "SHOP-42".into(),
+                run_id: r.run.clone(),
+                run_status: "needs_input".into(),
+                author: "Ana Moreau".into(),
+                comment: format!("Show it above the price {CHANGE}"),
+                comment_id: "20002".into(),
+                action: Some(Box::new(WorkerMessage::Ticket(r.ticket(None)))),
+                resumes: Some(false),
+                model_retries: tries,
+                ..Default::default()
+            };
+            let read = crate::passes::jira_comment::run(&r.state, comment);
+            let (_, again) = comes_back::watched(Box::pin(read)).await;
+            store.works_again();
+            let sent = store.sent().split_off(before);
+            assert_eq!(again, tries == spent, "{tries}: {sent:?}");
+            if tries == 0 {
+                let m: Value = serde_json::from_str(&sent[0]).unwrap();
+                assert_eq!(m["model_retries"], json!(1), "{m}");
+            } else {
+                assert!(sent.is_empty(), "{sent:?}");
+            }
+        }
+    });
 }
 
 /// Changes a person asks to the plan of a voyage's item: the new plan is made
@@ -8178,6 +8288,8 @@ fn changes_asked_to_a_voyages_plan_reach_the_planner() {
         let asks = Effect::NewApproach {
             item_id: "a".into(),
             note: "Show it above the price".into(),
+            by: ANA.into(),
+            by_name: "Ana Moreau".into(),
         };
         live.effect(TEAM, &v, &asks).await.unwrap();
         drop(live);
@@ -8197,7 +8309,1388 @@ fn changes_asked_to_a_voyages_plan_reach_the_planner() {
         assert!(r.plans() > plans, "it planned nothing\n{}", r.story());
         let asked = r.planner_asked();
         assert!(asked.contains("Show it above the price"), "{asked}");
+        assert!(
+            asked.contains("What was asked for the next plan"),
+            "{asked}"
+        );
         r.asks_for_a_yes();
+    });
+}
+
+/// What Ana wrote to a run, as the run that goes on gets it.
+fn wrote(text: &str) -> common::steer::Message {
+    use common::steer::{Message, Route, Source};
+    Message::new(ANA, "Ana Moreau", Source::Page, text, Route::Carried)
+}
+
+impl Replay {
+    /// The cloud's coder writes `text` into the cart's summary and commits it
+    /// as `message`.
+    fn codes(&self, text: &str, message: &str) {
+        *self.coder.lock().unwrap() = vec![("src/cart/summary.ts", text.into(), message.into())];
+    }
+
+    /// It writes the plan's test too, so that nothing of the plan is left.
+    fn codes_the_plan(&self, text: &str, message: &str) {
+        self.codes(text, message);
+        let test = "it('shows a note', () => {});\n".to_string();
+        let test = (
+            "src/cart/summary.test.ts",
+            test,
+            "Cover the note".to_string(),
+        );
+        self.coder.lock().unwrap().push(test);
+    }
+
+    /// What the cloud's coder was asked in this run, its later calls last.
+    fn coder_asked(&self, from: usize) -> Vec<String> {
+        let calls = self.calls.lock().unwrap();
+        let coder = |c: &&Call| c.step == "other" && c.asked.contains("Implement");
+        let asked = calls.iter().skip(from).filter(coder);
+        asked.map(|c| c.asked.clone()).collect()
+    }
+
+    fn called(&self) -> usize {
+        self.calls.lock().unwrap().len()
+    }
+
+    /// The messages on this run's record.
+    fn messages(&self) -> Vec<common::steer::Message> {
+        let kept = self.row()["steer"].as_str().unwrap_or("[]").to_string();
+        serde_json::from_str(&kept).unwrap()
+    }
+
+    /// The machine took round 1, as the gateway's claim notes it.
+    async fn machine_reads_the_brief(&self) {
+        let runs = self.state.config.runs_table_name.as_str();
+        let db = (&self.state.dynamo, runs);
+        let run = (TEAM, self.run.as_str());
+        let given = common::steer::mark_given(db, run, "local:mbp").await;
+        assert!(given.unwrap(), "{}", self.story());
+    }
+}
+
+const FOLLOW: &str = "Written after the plan was made: follow it";
+
+/// A message to a run that failed while it coded: the plan is kept, and the
+/// coder reads the message before it. A Retry after that gives it once more
+/// and says so, and two messages keep their order.
+#[test]
+fn a_message_reaches_the_coder_of_a_finished_plan() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.step(r.ticket(None)).await;
+        let (plans, from) = (r.plans(), r.called());
+        assert!(plans > 0, "{}", r.story());
+        r.retries_in("failed", |m| {
+            m.words = vec![wrote("Use the Note component"), wrote("Keep the old label")];
+        })
+        .await;
+        assert_eq!(r.plans(), plans, "it planned again\n{}", r.story());
+        let asked = r.coder_asked(from);
+        let first = asked.first().expect("the coder was asked");
+        let at = |t: &str| {
+            first
+                .find(t)
+                .unwrap_or_else(|| panic!("no {t:?} in {first}"))
+        };
+        assert!(at(FOLLOW) < at("Use the Note component"));
+        assert!(at("Use the Note component") < at("Keep the old label"));
+        assert!(at("Keep the old label") < at("## Tasks"), "{first}");
+        assert!(
+            !first.contains("An earlier round was given it too"),
+            "{first}"
+        );
+        let kept = r.messages();
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert!(kept
+            .iter()
+            .all(|m| m.picked_by == "cloud" && m.done_at.is_empty()));
+
+        let from = r.called();
+        r.retries("failed").await;
+        let asked = r.coder_asked(from);
+        let first = asked.first().expect("the coder was asked");
+        assert!(first.contains("Use the Note component"), "{first}");
+        assert!(
+            first.contains("An earlier round was given it too"),
+            "{first}"
+        );
+    });
+}
+
+/// What people answered on the ticket stays with the coder beside a message,
+/// each in its own place, and the pull request's writer reads the message.
+#[test]
+fn a_message_stands_beside_the_answers_and_in_the_writers_words() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.step(r.ticket(None)).await;
+        r.codes_the_plan(NOTED, "Show the note");
+        let from = r.called();
+        r.retries_in("failed", |m| {
+            m.words = vec![wrote("Show it in italics")];
+            m.answers = vec![common::run_questions::Answer {
+                question_id: "q1".into(),
+                question: "Which label does the note get?".into(),
+                answer: "Gift message".into(),
+                author: "Bo Lindqvist".into(),
+                ..Default::default()
+            }];
+        })
+        .await;
+        let asked = r.coder_asked(from);
+        let first = asked.first().expect("the coder was asked");
+        assert!(first.contains("Which label does the note get?"), "{first}");
+        assert!(first.contains("Gift message"), "{first}");
+        assert_eq!(first.matches("Show it in italics").count(), 1, "{first}");
+        let writes = |c: &&Call| c.asked.contains("Write a concise pull request description");
+        let writer = r.calls.lock().unwrap()[from..].iter().find(writes).cloned();
+        let told = writer.unwrap_or_else(|| panic!("no writer: {}", r.whole_story()));
+        let told = told.asked;
+        assert!(told.contains("Show it in italics"), "{told}");
+        assert!(told.contains("does differently from the plan"), "{told}");
+    });
+}
+
+/// A message that was kept while a person had the run: the coder of the run
+/// that goes on gets it, once.
+#[test]
+fn a_message_that_started_nothing_reaches_the_next_coder() {
+    use common::steer::{Message, Route, Source};
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.step(r.ticket(None)).await;
+        let said = "Show it in italics";
+        let m = Message::new(ANA, "Ana Moreau", Source::Page, said, Route::Retry);
+        let runs = r.state.config.runs_table_name.as_str();
+        let kept = common::steer::append(&r.state.dynamo, runs, TEAM, &r.run, &m);
+        kept.await.unwrap();
+        let from = r.called();
+        r.retries("failed").await;
+        let asked = r.coder_asked(from);
+        let first = asked.first().expect("the coder was asked");
+        assert_eq!(first.matches(said).count(), 1, "{first}");
+        assert!(!first.contains("An earlier round was given it too"));
+        let all = r.messages();
+        assert!(all.len() == 1 && all[0].is_carried(), "{all:?}");
+    });
+}
+
+/// The run's message as it is before a coder's work with it was taken.
+async fn nobody_coded_it(r: &Replay) {
+    let mut word = r.messages().remove(0);
+    word.coded = false;
+    word.done_at.clear();
+    let left = serde_json::to_string(&[word]).unwrap();
+    let set = [("steer", text(&left))];
+    r.tables().set_run(TEAM, &r.run, &set).await.unwrap();
+}
+
+/// One of the plan's two repositories has its pull request and the limit
+/// stopped the step of the other: the message isn't followed yet, and the
+/// coder of what is left gets it as something to do.
+#[test]
+fn a_message_stays_open_while_a_repository_is_owed() {
+    use crate::passes::words;
+    use common::plan_repos::{Part, PlanRepos};
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.step(r.ticket(None)).await;
+        r.retries_in("failed", |m| m.words = vec![wrote("Show it in italics")])
+            .await;
+        let part = |repo: &str, pr: u64| Part {
+            repo: repo.into(),
+            pr,
+            ..Default::default()
+        };
+        let mut plan = PlanRepos {
+            plan_repo: "fernway/shop".into(),
+            parts: vec![part("fernway/shop", 1), part("fernway/mail", 0)],
+        };
+        // As a plan across repositories leaves it: each has a coder of its own,
+        // and none of them says it for the others.
+        nobody_coded_it(&r).await;
+        words::followed_in_all(&r.state, (TEAM, &r.run), &plan, 1, &[]).await;
+        let word = r.messages().remove(0);
+        assert!(word.unread() && word.done_at.is_empty(), "{word:?}");
+
+        let from = r.called();
+        r.retries("failed").await;
+        let asked = r.coder_asked(from);
+        let first = asked.first().expect("the coder was asked");
+        assert!(first.contains("Do what it asks"), "{first}");
+        assert!(!first.contains("The pull request has it already"));
+
+        // Each has its pull request, and only one coder had the message yet.
+        plan.parts[1].pr = 2;
+        nobody_coded_it(&r).await;
+        for (repo, open) in [("fernway/shop", true), ("fernway/mail", false)] {
+            words::had_in(&r.state, TEAM, &r.run, repo).await;
+            words::followed_in_all(&r.state, (TEAM, &r.run), &plan, 1, &[]).await;
+            let word = r.messages().remove(0);
+            assert_eq!(word.unread() && word.done_at.is_empty(), open, "{word:?}");
+        }
+        let word = r.messages().remove(0);
+        assert!(!word.unread() && !word.done_at.is_empty(), "{word:?}");
+    });
+}
+
+/// Finished code is taken up again when nobody coded it with the message.
+#[test]
+fn a_message_after_the_code_was_done_is_coded_too() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.step(r.ticket(None)).await;
+        let branch = r.branches().first().cloned().expect("a branch");
+        r.git.lock().unwrap().coderhelm_writes(
+            &branch,
+            ("src/cart/summary.ts", NOTED),
+            "Show the gift note",
+        );
+        let usage = crate::models::TokenUsage::default();
+        let done =
+            crate::passes::save_checkpoint(&r.state, TEAM, &r.run, "implement", &branch, 0, &usage);
+        done.await;
+        let (plans, from) = (r.plans(), r.called());
+        r.retries_in("failed", |m| m.words = vec![wrote("Show it in italics")])
+            .await;
+        let asked = r.coder_asked(from).join("\n");
+        assert!(asked.contains("Show it in italics"), "{}", r.story());
+        assert_eq!(r.plans(), plans, "{}", r.story());
+        let kept = r.git.lock().unwrap().read(&branch, "src/cart/summary.ts");
+        assert_eq!(kept.as_deref(), Some(NOTED), "the code is gone");
+    });
+}
+
+/// A message that only says how to build an approved plan goes to its coder:
+/// nobody is asked again.
+#[test]
+fn a_message_on_how_keeps_the_approved_plan() {
+    deep(|| async {
+        let mut r = Replay::waits_for_a_yes().await;
+        r.says_yes().await;
+        let (plans, from) = (r.plans(), r.called());
+        let text = format!("Use the Note component {HOW}");
+        r.retries_in("failed", |m| m.words = vec![wrote(&text)])
+            .await;
+        assert_eq!(r.row()["plan_yes"], json!("given"), "{}", r.story());
+        assert_eq!(r.plans(), plans, "{}", r.story());
+        let asked = r.coder_asked(from).join("\n");
+        assert!(asked.contains("Use the Note component"), "{}", r.story());
+    });
+}
+
+/// A message that changes what an approved plan builds: a new plan is made
+/// on top of the code there is, says why, and waits for its own yes. Then the
+/// code goes on from what was there.
+#[test]
+fn a_message_that_changes_an_approved_plan_asks_again() {
+    deep(|| async {
+        let mut r = Replay::waits_for_a_yes().await;
+        r.says_yes().await;
+        let branch = r.branches().first().cloned().expect("a branch");
+        r.git.lock().unwrap().coderhelm_writes(
+            &branch,
+            ("src/cart/summary.ts", NOTED),
+            "Show the gift note",
+        );
+        let usage = crate::models::TokenUsage::default();
+        let (at_code, started) = (at(&r, &branch), "implement_started");
+        crate::passes::save_checkpoint(&r.state, TEAM, &r.run, started, &branch, 0, &usage).await;
+        let (plans, from) = (r.plans(), r.called());
+        r.retries_in("failed", |m| {
+            m.words = vec![wrote("Show it above the price")]
+        })
+        .await;
+        assert_eq!(r.row()["status"], json!("needs_input"), "{}", r.story());
+        let asked: Value = serde_json::from_str(r.row()["questions"].as_str().unwrap()).unwrap();
+        let why = &asked["questions"][0]["why"];
+        assert_eq!(why, common::foryou::PLAN_CHANGED, "{asked}");
+        assert!(r.plans() > plans, "{}", r.story());
+        let read = r.planner_asked();
+        assert!(read.contains("Show it above the price"), "{read}");
+        assert!(read.contains(ON_BRANCH), "{read}");
+        assert!(read.contains("src/cart/summary.ts"), "{read}");
+        assert!(r.coder_asked(from).is_empty(), "coded before the yes");
+        assert_eq!(at(&r, &branch), at_code, "the code moved before the yes");
+
+        // Retry keeps the new plan and still asks for its yes.
+        let plans = r.plans();
+        r.retries("retried").await;
+        assert_eq!(r.row()["status"], json!("needs_input"), "{}", r.story());
+        assert_eq!(r.plans(), plans, "{}", r.story());
+        // Ready to take the work: but it would start from the base.
+        r.ready_machine().await;
+        let from = r.called();
+        r.says_yes_in(|m| m.assignee_id = Some(ANA.into())).await;
+        assert_eq!(r.plans(), plans, "{}", r.story());
+        assert!(r.brief(1).await.is_none(), "{}", r.whole_story());
+        assert!(!r.coder_asked(from).is_empty(), "{}", r.story());
+        still_on(&r, &branch, &at_code);
+    });
+}
+
+/// The first step ended before it settled the message: the next one does.
+#[test]
+fn a_message_a_step_ended_before_is_settled_by_the_next() {
+    deep(|| async {
+        let mut r = Replay::waits_for_a_yes().await;
+        r.says_yes().await;
+        let (from, store) = (r.called(), r.aws.store.clone());
+        let text = format!("Use the Note component {HOW}");
+        r.retries_in("failed", |m| {
+            m.words = vec![wrote(&text)];
+            let run = m.new_run_id.clone().unwrap();
+            store.put(
+                "runs",
+                &[
+                    ("team_id", json!(TEAM)),
+                    ("run_id", json!(run)),
+                    ("ticket_id", json!("SHOP-42")),
+                    ("status", json!("running")),
+                    ("plan_yes", json!("given")),
+                ],
+            );
+            m.continuation_run_id = Some(run);
+            m.model_retries = 1;
+        })
+        .await;
+        let asked = r.coder_asked(from).join("\n");
+        assert!(asked.contains("Use the Note component"), "{}", r.story());
+        assert_eq!(r.row()["plan_yes"], json!("given"), "{}", r.story());
+    });
+}
+
+/// On a person's machine: the message is in the round's brief, its plan says
+/// that it counts, the pull request says it was followed, and no later run
+/// gets it again.
+#[test]
+fn a_message_reaches_a_machines_coder_and_the_pull_request() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.reach_the_code_with("Show it in italics").await;
+        let brief = r.brief(1).await.unwrap_or_else(|| panic!("{}", r.story()));
+        let word = brief
+            .answers
+            .iter()
+            .find(|a| a.answer == "Show it in italics");
+        let word = word.unwrap_or_else(|| panic!("{:?}", brief.answers));
+        assert!(word.question.contains("it counts and the plan doesn't"));
+        let told = &brief.plan_summary;
+        assert!(told.contains("Do what it says"), "{told}");
+        assert!(told.contains("- Ana Moreau: Show it in italics"), "{told}");
+        assert!(!r.messages()[0].waiting(), "a lease would give it again");
+
+        r.machine_reads_the_brief().await;
+        assert!(r.messages()[0].unread(), "taking the round is no work yet");
+        // The machine's text quotes it all the same.
+        let quoted = "Ana Moreau asked for \"Show it in italics\".";
+        let mut found = all_passed();
+        found.description = format!("{}\n\n{quoted}", found.description);
+        let landing = r.machine_uploads(1, NOTED, Some(found), None).await;
+        let t = r.tables();
+        let work: Option<Accepted> = t.blob(&landing.upload_key).await.unwrap();
+        let mut work = work.unwrap();
+        work.commits[0].message = format!("Show the note\n\n{quoted}");
+        t.put_blob(&landing.upload_key, &work).await.unwrap();
+        crate::passes::local_run::land::run(&r.state, landing)
+            .await
+            .unwrap();
+        assert!(!r.messages()[0].unread(), "{}", r.story());
+        r.go_on().await;
+        let on_github = {
+            let git = r.git.lock().unwrap();
+            let body = &git.pull.as_ref().expect("a pull request").body;
+            assert!(body.contains("gift note under its name"), "{body}");
+            [body.clone(), git.message(&git.head())]
+        };
+        for text in on_github {
+            assert!(!text.contains("italics"), "{text}");
+            assert!(!text.contains("Ana Moreau asked"), "{text}");
+        }
+        let m = r.messages().remove(0);
+        assert!(!m.done_at.is_empty(), "{}", r.story());
+        assert_eq!(m.reply, "Pull request #1 was written with it.");
+        let left = common::steer::left_over_of(
+            &r.state.dynamo,
+            &r.state.config.runs_table_name,
+            (TEAM, &r.run),
+            false,
+        );
+        assert_eq!(left.await.unwrap(), Vec::new());
+    });
+}
+
+impl Replay {
+    /// A run stopped while a machine had its code: Ana wrote `words` to it,
+    /// and the next run waits for her machine with the same plan.
+    async fn reach_the_code_with(&mut self, words: &str) {
+        self.reach_the_code().await;
+        let earlier = std::mem::replace(&mut self.run, ulid::Ulid::new().to_string());
+        let failed = [("status", text("failed")), ("local_state", text(""))];
+        let t = self.tables();
+        t.set_run(TEAM, &earlier, &failed).await.unwrap();
+        self.taken = self.aws.store.sent().len();
+        let mut again = self.ticket(Some(ANA));
+        again.resume_from = Some(earlier);
+        again.words = vec![wrote(words)];
+        self.step(again).await;
+        assert!(self.brief(1).await.is_some(), "{}", self.story());
+    }
+}
+
+/// The machine had the message, and its person gave the run back: the cloud's
+/// coder gets it too, told that an earlier round did.
+#[test]
+fn a_message_goes_along_when_a_run_is_given_back() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.reach_the_code_with("Show it in italics").await;
+        r.machine_reads_the_brief().await;
+        let branch = r.gives_the_code_back(NOTED).await;
+        tick::run(&r.state, r.given()).await.unwrap();
+        let (next, from) = (r.next(), r.called());
+        r.step(next).await;
+        let asked = r.coder_asked(from).join("\n");
+        assert!(asked.contains("Show it in italics"), "{}", r.whole_story());
+        assert!(
+            asked.contains("An earlier round was given it too"),
+            "{asked}"
+        );
+        let kept = r.git.lock().unwrap().read(&branch, "src/cart/summary.ts");
+        assert_eq!(kept.as_deref(), Some(NOTED), "{}", r.whole_story());
+    });
+}
+
+/// A message to a run whose pull request is open: the fix round gets it, and
+/// keeps what the pull request has already of an earlier one.
+#[test]
+fn a_message_on_an_open_pull_request_reaches_its_fix_round() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.reach_the_code_with("Show it in italics").await;
+        r.machine_reads_the_brief().await;
+        r.machine_sends(1, NOTED, Some(all_passed())).await;
+        r.go_on().await;
+        assert!(!r.messages()[0].done_at.is_empty(), "{}", r.story());
+        let t = r.tables();
+        t.delete_work(TEAM, ANA, &r.run).await.unwrap();
+        let sets = [
+            ("status", text("awaiting_ci")),
+            ("local_state", text("pushed")),
+        ];
+        t.set_run(TEAM, &r.run, &sets).await.unwrap();
+        // As the run page's message sends it.
+        let mut round = comment_on(&r, 0);
+        round.review_body = "Ana Moreau wrote on the run page:\nUse the Note component".into();
+        round.trigger_author = String::new();
+        crate::passes::feedback::run(&r.state, round).await.unwrap();
+        let brief = r.brief(2).await;
+        let brief = brief.unwrap_or_else(|| panic!("{}", r.whole_story()));
+        let given = serde_json::to_string(&brief.fix).unwrap();
+        assert!(
+            given.contains("Use the Note component"),
+            "{}",
+            r.whole_story()
+        );
+        let plan = &brief.plan_summary;
+        assert!(plan.contains("Keep what the pull request has"), "{plan}");
+        assert!(plan.contains("Show it in italics"), "{plan}");
+        assert!(!plan.contains("Do what it says"), "{plan}");
+    });
+}
+
+impl Replay {
+    fn rounds(&self) -> Vec<common::local_runs::api::machines::RoundView> {
+        serde_json::from_str(self.row()["local_rounds"].as_str().unwrap_or("[]")).unwrap()
+    }
+
+    /// As the gateway's claim writes it.
+    async fn a_machine_began(&self, round: u32, kind: RoundKind) {
+        let t = self.tables();
+        let rec = t.run_local(TEAM, &self.run).await.unwrap().unwrap();
+        let began = common::local_runs::rounds::began(&rec, round, kind, false, 100);
+        t.set_run(TEAM, &self.run, &[began]).await.unwrap();
+    }
+}
+
+/// A round that moves to the cloud is the cloud's in the run's list from
+/// then on, and one that lands is done.
+#[test]
+fn the_runs_rounds_say_who_has_each() {
+    use crate::passes::local_run::tick;
+    use common::local_runs::api::machines::Executor;
+    deep(|| async {
+        for lands in [false, true] {
+            let mut r = Replay::new().await;
+            r.reach_the_code().await;
+            r.a_machine_began(1, RoundKind::Initial).await;
+            if lands {
+                r.machine_sends(1, NOTED, Some(all_passed())).await;
+            } else {
+                tick::run(&r.state, r.moves()).await.unwrap();
+            }
+            let rounds = r.rounds();
+            assert_eq!(rounds.len(), 1, "{rounds:?}\n{}", r.whole_story());
+            let (kind, executor, state) = match lands {
+                true => (RoundKind::Initial, Executor::Local, "done"),
+                false => (RoundKind::Continue, Executor::Cloud, "working"),
+            };
+            assert_eq!(rounds[0].kind, kind, "{rounds:?}");
+            assert_eq!(rounds[0].executor, executor, "{rounds:?}");
+            assert_eq!(rounds[0].state, state, "{rounds:?}");
+        }
+    });
+}
+
+/// A plan that a machine finished stays the machine's, and done, when the
+/// run goes on in the cloud with it.
+#[test]
+fn a_plan_done_on_a_machine_stays_done() {
+    use crate::passes::local_run::tick;
+    use common::local_runs::api::machines::Executor;
+    use common::local_runs::{Tick, TickMessage};
+    deep(|| async {
+        let r = Replay::new().await;
+        r.ready_machine().await;
+        r.step(r.ticket(Some(ANA))).await;
+        r.a_machine_began(PLAN_ROUND, RoundKind::Plan).await;
+        let t = r.tables();
+        let plan = Draft {
+            text: good_plan(),
+            ..Default::default()
+        };
+        let key = Tables::blob_key(TEAM, &r.run, PLAN_ROUND, "plan");
+        t.put_blob(&key, &plan).await.unwrap();
+        let rec = t.run_local(TEAM, &r.run).await.unwrap().unwrap();
+        let done = common::local_runs::rounds::done(&rec, PLAN_ROUND).unwrap();
+        t.set_run(TEAM, &r.run, &[done]).await.unwrap();
+        let m = TickMessage {
+            round: PLAN_ROUND,
+            tick: Tick::ToCloud {
+                reason: "plan_done".into(),
+                epoch: None,
+            },
+            ..r.given()
+        };
+        assert_eq!(r.row()["executor"], json!("local"), "{}", r.whole_story());
+        tick::run(&r.state, m).await.unwrap();
+        // The move went through: nobody has the run until its next round.
+        assert!(r.row()["executor"].is_null(), "{}", r.whole_story());
+        let rounds = r.rounds();
+        assert_eq!(rounds.len(), 1, "{rounds:?}");
+        assert_eq!(rounds[0].executor, Executor::Local, "{rounds:?}");
+        assert_eq!(rounds[0].state, "done", "{rounds:?}");
+    });
+}
+
+/// A round the cloud had is written down as done after its step, and not
+/// after a step that was at work when the round came to the cloud.
+#[test]
+fn a_round_of_the_cloud_is_done_after_its_step() {
+    use crate::passes::local_run::rounds_over;
+    use common::local_runs::rounds;
+    deep(|| async {
+        let r = Replay::new().await;
+        let rec = common::local_runs::store::RunRecord::default();
+        let why = RouteReason::HandedBack;
+        let moved = rounds::moved(&rec, 2, RoundKind::CiFix, why, 100).unwrap();
+        r.aws.store.put(
+            "runs",
+            &[
+                ("team_id", json!(TEAM)),
+                ("run_id", json!(r.run)),
+                ("status", json!("awaiting_ci")),
+                ("local_round", json!(2)),
+                ("local_rounds", json!(moved.1.as_s().unwrap())),
+            ],
+        );
+        for (began, state) in [(99, "working"), (100, "done")] {
+            rounds_over::after_step(&r.state, TEAM, &r.run, began).await;
+            assert_eq!(r.rounds()[0].state, state, "a step from {began}");
+        }
+    });
+}
+
+impl Replay {
+    /// A run whose pull request was made with `first`, and a round on it that
+    /// did `then`, which Ana wrote on the run's page.
+    async fn asked_twice(first: &str, then: &str) -> Replay {
+        use common::steer::{Message, Route, Source};
+        let mut r = Replay::new().await;
+        r.reach_the_code_with(first).await;
+        r.machine_reads_the_brief().await;
+        r.machine_sends(1, NOTED, Some(all_passed())).await;
+        r.go_on().await;
+        r.waits_for_ci().await;
+        let mut m = Message::new(ANA, "Ana Moreau", Source::Page, then, Route::FixRound);
+        m.picked_at.clone_from(&m.at);
+        m.picked_by = "fix_round".into();
+        let runs = r.state.config.runs_table_name.as_str();
+        let kept = common::steer::append(&r.state.dynamo, runs, TEAM, &r.run, &m);
+        kept.await.unwrap();
+        let mut round = comment_on(&r, 0);
+        round.review_body = format!("Ana Moreau wrote on the run page:\n{then}");
+        round.trigger_author = String::new();
+        round.asked = vec![m.id];
+        crate::passes::feedback::run(&r.state, round).await.unwrap();
+        assert!(r.messages()[1].done_at.is_empty(), "{}", r.story());
+        // The first round is Ana's own commit: the second adds to it.
+        let more = format!("{NOTED}export const NO_NOTE = \"\";\n");
+        r.machine_sends(2, &more, Some(all_passed())).await;
+        assert!(!r.messages()[1].done_at.is_empty(), "{}", r.whole_story());
+        r.waits_for_ci().await;
+        r
+    }
+
+    /// CI ended on the pull request's head, and GitHub said so.
+    async fn ci_ended(&self, conclusion: &'static str) {
+        use aws_sdk_dynamodb::types::AttributeValue;
+        let head = {
+            let mut g = self.git.lock().unwrap();
+            g.ci = Some(conclusion);
+            g.head()
+        };
+        let kind = match conclusion {
+            "success" => "ci_passed",
+            _ => "ci_failed",
+        };
+        let said = json!({"head_sha": head, "workflow_name": "tests",
+            "conclusion": conclusion, "check_names": ["tests"]});
+        let events = &self.state.config.events_table_name;
+        let sk = format!("EVENT#20300101T000100.000Z#{kind}");
+        common::run_events::put(&self.state.dynamo, events, TEAM, &self.run, &sk)
+            .item("event_type", text(kind))
+            .item("payload", text(&said.to_string()))
+            .item("processed", AttributeValue::Bool(false))
+            .send()
+            .await
+            .unwrap();
+    }
+
+    /// Nothing of its last round is left, and its pull request is checked.
+    async fn waits_for_ci(&self) {
+        let t = self.tables();
+        t.delete_work(TEAM, ANA, &self.run).await.unwrap();
+        let sets = [
+            ("status", text("awaiting_ci")),
+            ("local_state", text("pushed")),
+        ];
+        t.set_run(TEAM, &self.run, &sets).await.unwrap();
+    }
+}
+
+const SHORTER: &str = "export function summary(cart: Cart): string[] {\n  return cart.lines.flatMap((l) => [l.name, l.note].filter(Boolean));\n}\n";
+
+/// Blue, and then red: every later round and review reads both in the order
+/// they were asked for, and that the later one counts.
+fn blue_then_red(text: &str) {
+    let at = |t: &str| text.find(t).unwrap_or_else(|| panic!("no {t:?} in {text}"));
+    assert!(at("Make it blue") < at("Make it red after all"), "{text}");
+    assert!(text.contains("the later one counts"), "{text}");
+}
+
+#[test]
+fn a_message_on_the_pull_request_counts_over_an_earlier_one() {
+    use crate::passes::local_run::fix_route::Routed;
+    deep(|| async {
+        // CI's round on her machine.
+        let r = Replay::asked_twice("Make it blue", "Make it red after all").await;
+        let routed = r.is_routed_by(3, RoundKind::CiFix, &r.resume()).await;
+        assert!(matches!(routed, Routed::Local), "{}", r.whole_story());
+        let round = r.offered_round().await.round;
+        let brief = r.brief(round).await.unwrap();
+        blue_then_red(&brief.plan_summary);
+        // The Reviewer of its pull request.
+        let item = r.state.dynamo.get_item();
+        let item = item.table_name(&r.state.config.runs_table_name);
+        let item = item.key("team_id", text(TEAM)).key("run_id", text(&r.run));
+        let item = item.send().await.unwrap().item.unwrap();
+        let ledger = crate::passes::own_review_ledger::ticket_text(&r.state, TEAM, &item);
+        blue_then_red(&crate::passes::review_pr::own_ticket_section(&ledger.await));
+    });
+}
+
+/// An app's review after a person's message is its own round's alone: no later
+/// round reads it as something asked for. So are the words somebody quotes.
+#[test]
+fn a_bots_review_never_counts_over_a_persons_message() {
+    use common::messages::ReviewComment;
+    deep(|| async {
+        let r = Replay::asked_twice("Make it blue", "Make it red after all").await;
+        let comment = |id: u64, by: &str, body: &str| ReviewComment {
+            path: "src/cart/summary.ts".into(),
+            body: body.into(),
+            comment_id: Some(id),
+            at: "2030-01-01T00:00:00Z".into(),
+            author_type: by.into(),
+            ..Default::default()
+        };
+        let comments = [
+            comment(31, "Bot", "Make it green"),
+            comment(32, "", "Make it grey"),
+            comment(33, "User", "> Make it pink\n\nKeep it short"),
+        ];
+        let round = comment_on(&r, 9);
+        let kept = crate::passes::words::keep_asked(&r.state, &round, &comments).await;
+        assert_eq!(kept, ["review-comment-33"]);
+        let asked = crate::passes::words::asked_since(&r.state, TEAM, &r.run).await;
+        let told = common::steer::asked_section(&asked);
+        blue_then_red(&told);
+        assert!(told.contains("Keep it short"), "{told}");
+        for other in ["green", "grey", "pink"] {
+            assert!(!told.contains(other), "{told}");
+        }
+    });
+}
+
+/// A machine's work that is put on a branch before it is done says what it
+/// does there, never what somebody wrote to the run.
+#[test]
+fn a_message_isnt_quoted_where_a_machines_work_is_kept() {
+    use crate::passes::local_run::tick;
+    let said = SAID;
+    deep(move || async move {
+        let (path, half) = ("src/cart/half.ts", "export const half = 1;\n");
+        let r = Replay::half_a_fix_was_sent(RoundKind::HumanReview, path, half).await;
+        let runs = r.state.config.runs_table_name.as_str();
+        let word = wrote(said);
+        let kept = common::steer::append(&r.state.dynamo, runs, TEAM, &r.run, &word);
+        kept.await.unwrap();
+        let t = r.tables();
+        let key = r.row()["local_checkpoint"].as_str().unwrap().to_string();
+        let mut work: Accepted = t.blob(&key).await.unwrap().expect("the work");
+        work.commits[0].message = format!("SHOP-42: Notes\n\n{said}");
+        t.put_blob(&key, &work).await.unwrap();
+        let epoch = r.row()["lease_epoch"].as_u64().unwrap();
+        tick::run(&r.state, r.moves_at(epoch)).await.unwrap();
+        let branch = r.row()["branch"].as_str().unwrap().to_string();
+        let wip = common::run_round::wip_branch(&branch);
+        assert_eq!(
+            r.holds(&wip, path).as_deref(),
+            Some(half),
+            "{}",
+            r.whole_story()
+        );
+        let git = r.git.lock().unwrap();
+        let message = git.message(&git.refs[&format!("heads/{wip}")]);
+        assert!(message.starts_with("SHOP-42: Notes"), "{message}");
+        assert!(!message.contains(said), "{message}");
+    });
+}
+
+/// More than a change's name: no text for GitHub repeats it.
+const SAID: &str = "Show the gift note in italics on the cart. Leave the printed receipt as it is.";
+
+impl Replay {
+    /// Ana wrote `said` to the run, and the machine's work at `key` quotes it.
+    async fn quotes_in(&self, key: &str, said: &str) {
+        let runs = self.state.config.runs_table_name.as_str();
+        let word = wrote(said);
+        let kept = common::steer::append(&self.state.dynamo, runs, TEAM, &self.run, &word);
+        kept.await.unwrap();
+        let t = self.tables();
+        let mut work: Accepted = t.blob(key).await.unwrap().expect("the work");
+        work.commits[0].message = format!("SHOP-42: Notes\n\n{said}");
+        t.put_blob(key, &work).await.unwrap();
+    }
+
+    /// The newest commit on `branch` says what it does, and not `said`.
+    fn doesnt_quote_on(&self, branch: &str, said: &str) {
+        let git = self.git.lock().unwrap();
+        let message = git.message(&git.refs[&format!("heads/{branch}")]);
+        assert!(message.starts_with("SHOP-42: Notes"), "{message}");
+        assert!(!message.contains(said), "{message}");
+    }
+}
+
+/// The same where a person's copy is made from it, and where the cloud goes on
+/// from finished work that didn't land.
+#[test]
+fn a_message_isnt_quoted_where_kept_or_finished_work_goes_on() {
+    use crate::passes::local_run::{land, tick};
+    let said = SAID;
+    let path = "src/cart/summary.ts";
+    deep(move || async move {
+        let mut r = Replay::new().await;
+        r.reach_the_code().await;
+        let (branch, key) = keeps(&r, "initial", path, NOTED).await;
+        r.quotes_in(&key, said).await;
+        let put = tick::put_kept(&r.state, &put_own(&r, &branch, &key)).await;
+        assert_eq!(put, Ok(true), "{}", r.whole_story());
+        assert_eq!(r.holds(&branch, path).as_deref(), Some(NOTED));
+        r.doesnt_quote_on(&branch, said);
+    });
+    deep(move || async move {
+        let mut r = Replay::new().await;
+        let look = r.sleeps_over_the_checks().await;
+        let common::local_runs::Tick::Check { epoch } = look.tick else {
+            panic!("{look:?}")
+        };
+        // Its round's brief is gone, so it is refused and the run moves.
+        let sent = LandMessage {
+            round: look.round,
+            epoch,
+            ..r.landing()
+        };
+        r.quotes_in(&sent.upload_key, said).await;
+        land::run(&r.state, sent).await.unwrap();
+        assert_eq!(r.row()["executor"], json!("cloud"), "{}", r.whole_story());
+        let branch = r.row()["local_branch"].as_str().unwrap().to_string();
+        assert_eq!(r.holds(&branch, path).as_deref(), Some(NOTED));
+        r.doesnt_quote_on(&branch, said);
+    });
+}
+
+/// The cloud's coder repeats a message as its commit's subject: no commit of
+/// the round quotes it, and neither does the pull request's description.
+#[test]
+fn a_message_isnt_quoted_by_a_comments_round_in_the_cloud() {
+    use common::steer::{Message, Route, Source};
+    deep(|| async {
+        let said = SAID;
+        let r = Replay::first_round_landed().await;
+        r.has_a_pull_request().await;
+        let cloud = [("local_follow_choice", text("cloud"))];
+        r.tables().set_run(TEAM, &r.run, &cloud).await.unwrap();
+        let mut m = Message::new(ANA, "Ana Moreau", Source::Page, said, Route::FixRound);
+        m.picked_at.clone_from(&m.at);
+        m.picked_by = "fix_round".into();
+        let runs = &r.state.config.runs_table_name;
+        let kept = common::steer::append(&r.state.dynamo, runs, TEAM, &r.run, &m);
+        kept.await.unwrap();
+        let before = r.git.lock().unwrap().messages().count();
+        r.codes(SHORTER, said);
+        let mut round = comment_on(&r, 2);
+        round.review_body = format!("Ana Moreau wrote on the run page:\n{said}");
+        round.trigger_author = String::new();
+        round.asked = vec![m.id];
+        crate::passes::feedback::run(&r.state, round).await.unwrap();
+        let story = r.whole_story();
+        let branch = r.row()["branch"].as_str().unwrap().to_string();
+        let path = "src/cart/summary.ts";
+        assert_eq!(r.holds(&branch, path).as_deref(), Some(SHORTER), "{story}");
+        let git = r.git.lock().unwrap();
+        assert!(git.messages().count() > before + 1, "{story}");
+        let body = &git.pull.as_ref().expect("a pull request").body;
+        assert!(!body.contains(said), "{body}");
+        assert!(
+            body.contains(crate::passes::words::PLAIN_COMMIT),
+            "{body}\n{story}"
+        );
+        for message in git.messages() {
+            assert!(!message.contains(said), "{message}");
+        }
+    });
+}
+
+/// A step that only checks a comments round's work answers what its coder had:
+/// a comment written since stays for a round of its own.
+#[test]
+fn a_comment_written_after_the_coder_stays_open() {
+    use common::messages::ReviewComment;
+    use common::run_round::{wip_branch, Kind, Round};
+    deep(|| async {
+        let r = Replay::first_round_landed().await;
+        r.has_a_pull_request().await;
+        let cloud = [("local_follow_choice", text("cloud"))];
+        r.tables().set_run(TEAM, &r.run, &cloud).await.unwrap();
+        let branch = r.row()["branch"].as_str().unwrap().to_string();
+        let wip = wip_branch(&branch);
+        let head = at(&r, &branch);
+        {
+            let mut g = r.git.lock().unwrap();
+            g.refs.insert(format!("heads/{wip}"), head.clone());
+            g.coderhelm_writes(&wip, ("src/cart/summary.ts", SHORTER), "SHOP-42: Shorter");
+        }
+        let now = chrono::Utc::now();
+        let mut done = Round::start(Kind::Feedback, 1, &head, "Say it shorter.", false, now);
+        done.wip_branch = wip;
+        done.comments = Some(vec!["31".into()]);
+        crate::passes::round::record(&r.state, TEAM, &r.run, &done).await;
+        let comment = |id: u64, body: &str| ReviewComment {
+            path: "src/cart/summary.ts".into(),
+            body: body.into(),
+            comment_id: Some(id),
+            at: "2030-01-01T00:00:00Z".into(),
+            author_type: "User".into(),
+            ..Default::default()
+        };
+        let mut last = comment_on(&r, 2);
+        last.comments = vec![
+            comment(31, "Say it shorter"),
+            comment(32, "Round the total"),
+        ];
+        last.round_attempt = 1;
+        last.checks_only = "Said it shorter.".into();
+        crate::passes::feedback::run(&r.state, last).await.unwrap();
+        let story = r.whole_story();
+        let answered = |id: &str| {
+            let is = |m: &common::steer::Message| m.id == id && !m.done_at.is_empty();
+            r.messages().iter().any(is)
+        };
+        assert!(answered("review-comment-31"), "{:?} {story}", r.messages());
+        assert!(!answered("review-comment-32"), "{:?} {story}", r.messages());
+    });
+}
+
+/// When the run's messages can't be read, nobody can say whether a text quotes
+/// one: GitHub gets CoderHelm's own sentence.
+#[test]
+fn a_message_that_cannot_be_read_isnt_quoted_either() {
+    use crate::passes::local_run::land;
+    use crate::passes::words;
+    deep(|| async {
+        let r = Replay::first_round_landed().await;
+        let said = SAID;
+        let runs = &r.state.config.runs_table_name;
+        let word = wrote(said);
+        let kept = common::steer::append(&r.state.dynamo, runs, TEAM, &r.run, &word);
+        kept.await.unwrap();
+        let commit = |message: &str| AcceptedCommit {
+            message: message.into(),
+            files: Vec::new(),
+        };
+        let mut work = Accepted {
+            commits: vec![commit(said), commit("Trim the note")],
+            ..Default::default()
+        };
+        r.aws.store.fail_reads("runs", TEAM);
+        let mut unread = work.clone();
+        land::in_own_words(&r.state, TEAM, &r.run, &mut unread).await;
+        assert!(unread
+            .commits
+            .iter()
+            .all(|c| c.message == words::PLAIN_COMMIT));
+        r.aws.store.reads_work_again();
+        land::in_own_words(&r.state, TEAM, &r.run, &mut work).await;
+        assert_eq!(work.commits[0].message, words::PLAIN_COMMIT);
+        assert_eq!(work.commits[1].message, "Trim the note");
+    });
+}
+
+/// The first read fails and the one before the reply works: the coder's own
+/// account is what the round says, and the run's page says that its coder
+/// worked without the messages.
+#[test]
+fn a_round_says_that_it_could_not_read_the_messages() {
+    use crate::passes::{feedback, words};
+    deep(|| async {
+        for mends in [true, false] {
+            let r = Replay::first_round_landed().await;
+            r.has_a_pull_request().await;
+            let cloud = [("local_follow_choice", text("cloud"))];
+            r.tables().set_run(TEAM, &r.run, &cloud).await.unwrap();
+            r.codes(SHORTER, "Trim the note");
+            let from = r.called();
+            r.aws.store.fail_field_reads("runs", TEAM, "steer");
+            let (calls, store) = (r.calls.clone(), r.aws.store.clone());
+            let mending = tokio::spawn(async move {
+                let coder = |c: &Call| c.asked.contains("Keep replies SHORT");
+                while !(mends && calls.lock().unwrap()[from..].iter().any(coder)) {
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                }
+                store.reads_work_again();
+            });
+            feedback::run(&r.state, comment_on(&r, 2)).await.unwrap();
+            mending.abort();
+            r.aws.store.reads_work_again();
+            let story = r.whole_story();
+            let notes = r.row()["progress_notes"].to_string();
+            assert!(notes.contains(words::WITHOUT_IT), "{story}");
+            let calls = r.calls.lock().unwrap()[from..].to_vec();
+            let plain = calls
+                .iter()
+                .any(|c| c.asked.contains(feedback::PLAIN_ACCOUNT));
+            assert_eq!(plain, !mends, "{story}");
+        }
+    });
+}
+
+/// What the run's later steps write on the pull request passes no message on
+/// either: a review brought up to date, why a round changed files outside the
+/// plan, and where a fix belongs instead.
+#[test]
+fn a_message_isnt_quoted_by_what_is_written_later() {
+    use crate::passes::{feedback, habits_check, review_verdict, words};
+    deep(|| async {
+        let r = Replay::first_round_landed().await;
+        r.has_a_pull_request().await;
+        let runs = &r.state.config.runs_table_name;
+        let word = wrote(SAID);
+        let kept = common::steer::append(&r.state.dynamo, runs, TEAM, &r.run, &word);
+        kept.await.unwrap();
+        r.git.lock().unwrap().own_review = Some("What I said before.".into());
+        let gh = crate::clients::github::GitHubClient::new(
+            &r.state.secrets.github_app_id,
+            &r.state.secrets.github_private_key,
+            4242,
+            &r.state.http,
+        )
+        .unwrap();
+        let told = words::told(&r.state, TEAM, &r.run).await;
+        let review: common::messages::ReviewMessage = serde_json::from_value(json!({
+            "team_id": TEAM, "installation_id": 7, "repo_owner": "fernway",
+            "repo_name": "shop", "pr_number": 1, "head_sha": "abcdef1234", "label": ""}))
+        .unwrap();
+        let body = format!("One note. {SAID}");
+        let body = (body.as_str(), "Plain.");
+        review_verdict::refresh_standing(&gh, &review, "abcdef1234", body, &told).await;
+        let now = r.git.lock().unwrap().own_review.clone().unwrap();
+        assert!(now.contains("One note. what was asked for"), "{now}");
+        assert!(!now.contains(SAID), "{now}");
+
+        let files = [("src/cart/total.ts".to_string(), format!("Asked: {SAID}"))];
+        habits_check::record_outside(&gh, "fernway", "shop", 1, &files, &told).await;
+        let body = r.git.lock().unwrap().pull.as_ref().unwrap().body.clone();
+        assert!(body.contains("src/cart/total.ts"), "{body}");
+        assert!(body.contains("Asked: what was asked for"), "{body}");
+        assert!(!body.contains(SAID), "{body}");
+
+        // The run keeps why as it was said; the pull request doesn't say it.
+        let place = "the price list";
+        let round = comment_on(&r, 2);
+        let on_it = feedback::keep_code_with_outside(&r.state, &gh, &round, place, SAID).await;
+        let story = r.whole_story();
+        assert!(on_it, "{story}");
+        let kept = r.row()["fix_decision"].to_string();
+        assert!(kept.contains(SAID), "{kept}");
+        let body = r.git.lock().unwrap().pull.as_ref().unwrap().body.clone();
+        assert!(body.contains(place) && !body.contains(SAID), "{body}");
+
+        let from = r.called();
+        let pr = feedback::OwnPr {
+            team_id: TEAM,
+            run_id: &r.run,
+            owner: "fernway",
+            repo: "shop",
+            pr_number: 1,
+        };
+        let closed = feedback::close_own_pr_outside(&r.state, &gh, &pr, place, SAID).await;
+        assert!(closed, "{}", r.whole_story());
+        let report = r.row()["outside_change_report"].to_string();
+        assert!(report.contains(SAID), "{report}");
+        let calls = r.calls.lock().unwrap()[from..].to_vec();
+        let note = calls
+            .iter()
+            .find(|c| c.asked.contains("Closing this pull request"));
+        let note = &note.expect("the closing note").asked;
+        assert!(!note.contains(SAID), "{note}");
+    });
+}
+
+/// A team that keeps the plan's files on the branch: they pass no message on.
+#[test]
+fn a_message_isnt_quoted_by_the_plans_files() {
+    deep(|| async {
+        let r = Replay::new().await;
+        let on = [
+            ("pk", json!(TEAM)),
+            ("sk", json!("SETTINGS#WORKFLOW")),
+            ("commit_openspec", json!(true)),
+        ];
+        r.aws.store.put("settings", &on);
+        let plan = good_plan().replace(
+            "The summary lists item names only.",
+            &format!("The summary lists item names only. {SAID}"),
+        );
+        *r.plan.lock().unwrap() = plan;
+        let mut first = r.ticket(None);
+        first.words = vec![wrote(SAID)];
+        r.step(first).await;
+        let branch = r.branches().first().cloned().expect("a branch");
+        let file = "openspec/changes/shop-42/proposal.md";
+        let story = r.whole_story();
+        let has = r.holds(&branch, file).unwrap_or_else(|| panic!("{story}"));
+        assert!(has.contains("item names only. what was asked for"), "{has}");
+        assert!(!has.contains(SAID), "{has}");
+    });
+}
+
+/// The same in the cloud: CI's round there, and the run's own review.
+#[test]
+fn a_message_on_the_pull_request_counts_in_the_clouds_rounds() {
+    deep(|| async {
+        for ci in ["failure", "success"] {
+            let mut r = Replay::asked_twice("Make it blue", "Make it red after all").await;
+            // The cloud checks and reviews its last work itself.
+            let cloud = [
+                ("local_follow_choice", text("cloud")),
+                ("local_trust", text("")),
+            ];
+            r.tables().set_run(TEAM, &r.run, &cloud).await.unwrap();
+            r.ci_ended(ci).await;
+            let from = r.called();
+            r.taken = r.aws.store.sent().len();
+            let WorkerMessage::Resume(resume) = r.resume() else {
+                unreachable!()
+            };
+            Box::pin(crate::passes::resume::run(&r.state, resume))
+                .await
+                .unwrap();
+            r.go_on().await;
+            let calls = r.calls.lock().unwrap()[from..].to_vec();
+            let what = match ci {
+                "failure" => "Implement",
+                _ => "Review the implementation",
+            };
+            let asked = calls.iter().find(|c| c.asked.contains(what));
+            let asked = asked.unwrap_or_else(|| panic!("{ci}: {}", r.whole_story()));
+            blue_then_red(&asked.asked);
+        }
+    });
+}
+
+/// Finished code is taken up again in the cloud: a machine would start from
+/// the base. The step that ended right after it was given them, or a machine
+/// that took the round and went away, leaves them to be coded.
+#[test]
+fn a_message_nobody_coded_yet_is_coded_by_the_next_step() {
+    for (by, left) in [("cloud", "implement"), ("local:mbp", "implement_started")] {
+        deep(move || async move {
+            let r = Replay::new().await;
+            r.step(r.ticket(None)).await;
+            let branch = r.branches().first().cloned().expect("a branch");
+            let summary = "src/cart/summary.ts";
+            let made = (summary, NOTED);
+            let said = "Show the gift note";
+            {
+                let mut git = r.git.lock().unwrap();
+                git.coderhelm_writes(&branch, made, said);
+            }
+            let usage = crate::models::TokenUsage::default();
+            let run = r.run.clone();
+            r.ready_machine().await;
+            // The run as that step or machine left it.
+            let mut word = wrote("Show it in italics");
+            word.picked_at = "2026-12-27T14:00:00Z".into();
+            word.picked_by = by.into();
+            let words = serde_json::to_string(&[word]).unwrap();
+            let one = aws_sdk_dynamodb::types::AttributeValue::N("1".into());
+            let sets = [
+                ("status", text("running")),
+                ("steer", text(&words)),
+                ("steer_v", one),
+                ("plan_on_branch", text(&branch)),
+            ];
+            r.tables().set_run(TEAM, &run, &sets).await.unwrap();
+            crate::passes::save_checkpoint(&r.state, TEAM, &run, left, &branch, 0, &usage).await;
+            let from = r.called();
+            let mut goes_on = r.ticket(Some(ANA));
+            goes_on.continuation_run_id = Some(run);
+            goes_on.model_retries = 1;
+            r.step(goes_on).await;
+            assert!(r.brief(1).await.is_none(), "{by}: {}", r.whole_story());
+            let asked = r.coder_asked(from).join("\n");
+            assert!(asked.contains("Show it in italics"), "{by}: {}", r.story());
+            let on = r.row()["plan_on_branch"].clone();
+            assert_eq!(on, json!(branch), "{by}: {}", r.story());
+            let kept = r.git.lock().unwrap().read(&branch, summary);
+            assert_eq!(kept.as_deref(), Some(NOTED), "the code is gone");
+        });
+    }
+}
+
+/// The fix of an open pull request that doesn't land leaves the message to
+/// be followed; the one that lands follows it.
+#[test]
+fn a_message_counts_as_followed_once_the_fix_landed() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        r.step(r.ticket(None)).await;
+        let branch = r.branches().first().cloned().expect("a branch");
+        let pulls = [
+            ("branch", text(&branch)),
+            ("pr_url", text("https://github.com/fernway/shop/pull/1")),
+            (
+                "pr_number",
+                aws_sdk_dynamodb::types::AttributeValue::N("1".into()),
+            ),
+        ];
+        r.tables().set_run(TEAM, &r.run, &pulls).await.unwrap();
+        let usage = crate::models::TokenUsage::default();
+        let done = crate::passes::save_checkpoint(&r.state, TEAM, &r.run, "pr", &branch, 0, &usage);
+        done.await;
+        let to: &'static str = format!("/git/refs/heads/{branch}").leak();
+        {
+            let mut g = r.git.lock().unwrap();
+            let made = ("src/cart/summary.ts", NOTED);
+            g.coderhelm_writes(&branch, made, "Show the gift note");
+            g.pull = Some(pull("Show the gift note", &branch, false));
+            g.ci = Some("failure");
+            g.refuses = Some(to);
+        }
+        r.codes(SHORTER, "Show the note");
+        let from = r.called();
+        r.retries_in("failed", |m| m.words = vec![wrote("Show it in italics")])
+            .await;
+        let asked = r.coder_asked(from).join("\n");
+        assert!(asked.contains("Show it in italics"), "{}", r.whole_story());
+        let word = r.messages().remove(0);
+        assert!(word.unread(), "{word:?}\n{}", r.whole_story());
+
+        r.git.lock().unwrap().refuses = None;
+        r.retries("failed").await;
+        let word = r.messages().remove(0);
+        assert!(word.coded, "{word:?}\n{}", r.whole_story());
+        assert!(!word.done_at.is_empty(), "{word:?}");
+        let kept = r.git.lock().unwrap().read(&branch, "src/cart/summary.ts");
+        assert_eq!(kept.as_deref(), Some(SHORTER), "{}", r.whole_story());
+    });
+}
+
+/// The new plan ended in a question before it was there: the Retry still
+/// makes it on the code there is, and says why it asks.
+#[test]
+fn a_message_that_changes_the_plan_keeps_the_code_when_planning_stops() {
+    deep(|| async {
+        let mut r = Replay::waits_for_a_yes().await;
+        r.says_yes().await;
+        let branch = r.branches().first().cloned().expect("a branch");
+        {
+            let mut git = r.git.lock().unwrap();
+            let made = ("src/cart/summary.ts", NOTED);
+            git.coderhelm_writes(&branch, made, "Show the gift note");
+        }
+        let usage = crate::models::TokenUsage::default();
+        let (at_code, started) = (at(&r, &branch), "implement_started");
+        crate::passes::save_checkpoint(&r.state, TEAM, &r.run, started, &branch, 0, &usage).await;
+        r.planner_asks();
+        r.retries_in("failed", |m| {
+            m.words = vec![wrote("Show it above the price")]
+        })
+        .await;
+        assert_eq!(r.row()["plan_on_branch"], json!(branch), "{}", r.story());
+        *r.plan.lock().unwrap() = good_plan();
+        r.retries("failed").await;
+        assert_eq!(r.row()["status"], json!("needs_input"), "{}", r.story());
+        let asked: Value = serde_json::from_str(r.row()["questions"].as_str().unwrap()).unwrap();
+        let why = &asked["questions"][0]["why"];
+        assert_eq!(why, common::foryou::PLAN_CHANGED, "{asked}");
+        let read = r.planner_asked();
+        assert!(read.contains(ON_BRANCH), "{read}");
+        still_on(&r, &branch, &at_code);
+    });
+}
+
+/// "Mark flaky" and "Try a fix" on a voyage's item: the coder is told, beside
+/// the plan there is, and CoderHelm's own instruction is nobody's message.
+#[test]
+fn a_voyages_fix_round_is_told_what_to_do() {
+    use crate::passes::voyage_run::Ports;
+    use common::voyage_run::replan::Effect;
+    for flaky in [true, false] {
+        deep(move || async move {
+            let mut r = Replay::new().await;
+            r.step(r.ticket(None)).await;
+            let failed = [
+                ("status", text("failed")),
+                ("current_pass", text("implement")),
+            ];
+            r.tables().set_run(TEAM, &r.run, &failed).await.unwrap();
+            let v = json!({
+                "id": "v1", "title": "Gift notes", "state": "running",
+                "owner": ANA, "owner_name": "Ana Moreau", "settings": {},
+                "created_at": "2026-12-07T14:02:11Z",
+                "milestones": [{"id": "m1", "n": 1, "title": "Show the note",
+                    "end_check": {"kind": "requests_staging"}}],
+                "items": [{"id": "a", "n": "1.1", "key": "SHOP-42", "milestone_id": "m1",
+                    "title": "Show the gift note", "repo": "fernway/shop", "order": 1,
+                    "state": "running", "run_id": r.run}],
+            });
+            let v: common::voyage::Voyage = serde_json::from_value(v).unwrap();
+            let presses = match flaky {
+                true => Effect::MarkFlaky {
+                    item_id: "a".into(),
+                },
+                false => Effect::FixRound {
+                    item_id: "a".into(),
+                    note: "The currency is wrong in the snapshot".into(),
+                    by: ANA.into(),
+                    by_name: "Ana Moreau".into(),
+                },
+            };
+            let before = r.aws.store.sent().len();
+            let live = crate::passes::voyage_run_live::Live::new(&r.state);
+            // Somebody decided something else about the item since.
+            for (at, by, name, item) in [
+                ("2026-12-27T10:00:00Z", ANA, "Ana Moreau", "a"),
+                ("2026-12-27T11:00:00Z", "USER#bo", "Bo Lindqvist", "a"),
+                ("2026-12-27T12:00:00Z", "USER#cy", "Cy Park", "b"),
+            ] {
+                let d = json!({"id": "", "kind": "setting", "text": "SHOP-42: pressed",
+                    "by": by, "by_name": name, "at": at, "affects": [item]});
+                let d = serde_json::from_value(d).unwrap();
+                common::voyage_store::add_decision(&live.store, TEAM, "v1", d)
+                    .await
+                    .unwrap();
+            }
+            live.effect(TEAM, &v, &presses).await.unwrap();
+            drop(live);
+            let sent = r.aws.store.sent().split_off(before);
+            let Ok(WorkerMessage::Ticket(mut again)) = serde_json::from_str(&sent[0]) else {
+                panic!("not the ticket: {sent:?}")
+            };
+            let named = r.ticket(None);
+            (again.repo_owner, again.repo_name) = (named.repo_owner, named.repo_name);
+            let retried = [("status", text("retried"))];
+            r.tables().set_run(TEAM, &r.run, &retried).await.unwrap();
+            r.run = again.new_run_id.clone().unwrap();
+            let (plans, from) = (r.plans(), r.called());
+            r.step(again).await;
+            assert_eq!(r.plans(), plans, "{}", r.story());
+            let asked = r.coder_asked(from).join("\n");
+            let told: &[&str] = match flaky {
+                true => &[
+                    "Mark that test as skipped",
+                    "file a follow-up to fix the test",
+                ],
+                false => &["The currency is wrong in the snapshot"],
+            };
+            for t in told {
+                assert!(asked.contains(t), "{t}: {}", r.story());
+            }
+            let word = r.messages().remove(0);
+            assert_eq!(word.is_own(), flaky);
+            let name = if flaky { "" } else { "Ana Moreau" };
+            assert_eq!(word.by_name, name);
+        });
+    }
+}
+
+/// A run that stopped while it planned: a Retry's planner still gets what
+/// was written to the run before.
+#[test]
+fn a_message_outlives_a_run_that_stopped_while_planning() {
+    deep(|| async {
+        let mut r = Replay::new().await;
+        let mut first = r.ticket(None);
+        first.words = vec![wrote("Show it in italics")];
+        r.planner_asks();
+        r.step(first).await;
+        let ended = [("status", text("failed")), ("current_pass", text("plan"))];
+        r.tables().set_run(TEAM, &r.run, &ended).await.unwrap();
+        let item = r.row();
+        assert!(
+            item["steer"].as_str().unwrap_or("").contains("italics"),
+            "{}",
+            r.story()
+        );
+        let left = common::steer::left_over_of(
+            &r.state.dynamo,
+            &r.state.config.runs_table_name,
+            (TEAM, &r.run),
+            false,
+        );
+        let left = left.await.unwrap();
+        r.run = ulid::Ulid::new().to_string();
+        let mut again = r.ticket(None);
+        again.words = left;
+        r.step(again).await;
+        let read = r.planner_asked();
+        assert!(read.contains("Show it in italics"), "{read}");
     });
 }
 
@@ -8542,118 +10035,6 @@ fn a_new_plan_is_told_on_an_issue_as_well() {
     });
 }
 
-impl Replay {
-    fn rounds(&self) -> Vec<common::local_runs::api::machines::RoundView> {
-        serde_json::from_str(self.row()["local_rounds"].as_str().unwrap_or("[]")).unwrap()
-    }
-
-    /// As the gateway's claim writes it.
-    async fn a_machine_began(&self, round: u32, kind: RoundKind) {
-        let t = self.tables();
-        let rec = t.run_local(TEAM, &self.run).await.unwrap().unwrap();
-        let began = common::local_runs::rounds::began(&rec, round, kind, false, 100);
-        t.set_run(TEAM, &self.run, &[began]).await.unwrap();
-    }
-}
-
-/// A round that moves to the cloud is the cloud's in the run's list from
-/// then on, and one that lands is done.
-#[test]
-fn the_runs_rounds_say_who_has_each() {
-    use crate::passes::local_run::tick;
-    use common::local_runs::api::machines::Executor;
-    deep(|| async {
-        for lands in [false, true] {
-            let mut r = Replay::new().await;
-            r.reach_the_code().await;
-            r.a_machine_began(1, RoundKind::Initial).await;
-            if lands {
-                r.machine_sends(1, NOTED, Some(all_passed())).await;
-            } else {
-                tick::run(&r.state, r.moves()).await.unwrap();
-            }
-            let rounds = r.rounds();
-            assert_eq!(rounds.len(), 1, "{rounds:?}\n{}", r.whole_story());
-            let (kind, executor, state) = match lands {
-                true => (RoundKind::Initial, Executor::Local, "done"),
-                false => (RoundKind::Continue, Executor::Cloud, "working"),
-            };
-            assert_eq!(rounds[0].kind, kind, "{rounds:?}");
-            assert_eq!(rounds[0].executor, executor, "{rounds:?}");
-            assert_eq!(rounds[0].state, state, "{rounds:?}");
-        }
-    });
-}
-
-/// A plan that a machine finished stays the machine's, and done, when the
-/// run goes on in the cloud with it.
-#[test]
-fn a_plan_done_on_a_machine_stays_done() {
-    use crate::passes::local_run::tick;
-    use common::local_runs::api::machines::Executor;
-    use common::local_runs::{Tick, TickMessage};
-    deep(|| async {
-        let r = Replay::new().await;
-        r.ready_machine().await;
-        r.step(r.ticket(Some(ANA))).await;
-        r.a_machine_began(PLAN_ROUND, RoundKind::Plan).await;
-        let t = r.tables();
-        let plan = Draft {
-            text: good_plan(),
-            ..Default::default()
-        };
-        let key = Tables::blob_key(TEAM, &r.run, PLAN_ROUND, "plan");
-        t.put_blob(&key, &plan).await.unwrap();
-        let rec = t.run_local(TEAM, &r.run).await.unwrap().unwrap();
-        let done = common::local_runs::rounds::done(&rec, PLAN_ROUND).unwrap();
-        t.set_run(TEAM, &r.run, &[done]).await.unwrap();
-        let m = TickMessage {
-            round: PLAN_ROUND,
-            tick: Tick::ToCloud {
-                reason: "plan_done".into(),
-                epoch: None,
-            },
-            ..r.given()
-        };
-        assert_eq!(r.row()["executor"], json!("local"), "{}", r.whole_story());
-        tick::run(&r.state, m).await.unwrap();
-        // The move went through: nobody has the run until its next round.
-        assert!(r.row()["executor"].is_null(), "{}", r.whole_story());
-        let rounds = r.rounds();
-        assert_eq!(rounds.len(), 1, "{rounds:?}");
-        assert_eq!(rounds[0].executor, Executor::Local, "{rounds:?}");
-        assert_eq!(rounds[0].state, "done", "{rounds:?}");
-    });
-}
-
-/// A round the cloud had is written down as done after its step, and not
-/// after a step that was at work when the round came to the cloud.
-#[test]
-fn a_round_of_the_cloud_is_done_after_its_step() {
-    use crate::passes::local_run::rounds_over;
-    use common::local_runs::rounds;
-    deep(|| async {
-        let r = Replay::new().await;
-        let rec = common::local_runs::store::RunRecord::default();
-        let why = RouteReason::HandedBack;
-        let moved = rounds::moved(&rec, 2, RoundKind::CiFix, why, 100).unwrap();
-        r.aws.store.put(
-            "runs",
-            &[
-                ("team_id", json!(TEAM)),
-                ("run_id", json!(r.run)),
-                ("status", json!("awaiting_ci")),
-                ("local_round", json!(2)),
-                ("local_rounds", json!(moved.1.as_s().unwrap())),
-            ],
-        );
-        for (began, state) in [(99, "working"), (100, "done")] {
-            rounds_over::after_step(&r.state, TEAM, &r.run, began).await;
-            assert_eq!(r.rounds()[0].state, state, "a step from {began}");
-        }
-    });
-}
-
 /// Who may approve what a person's machine wrote some of.
 mod who_approves {
     use super::*;
@@ -8699,12 +10080,18 @@ mod who_approves {
             self.tables().set_run(TEAM, &self.run, &sets).await.unwrap();
         }
 
+        /// What the pull request says of the merge.
+        fn gate_says(&self) -> String {
+            self.git.lock().unwrap().on_the_pull.clone()
+        }
+
         async fn rule_in(&self, repo: &str, approved: &str) -> Option<String> {
             let on = ("fernway", repo, 1);
             let by = [approved.to_string()];
-            merge_rule::check(&self.state, &self.github(), TEAM, on, true, &by, true)
+            merge_rule::check(&self.state, &self.github(), TEAM, on, &by, true)
                 .await
                 .unwrap()
+                .waits
         }
 
         /// Ana's own yes is not enough for what her machine wrote, and
@@ -8838,6 +10225,36 @@ mod who_approves {
         });
     }
 
+    /// Also once the run is done and only waits for an approval, and after
+    /// its commits were made into one of CoderHelm's.
+    #[test]
+    fn a_finished_run_still_says_it_in_each_repository() {
+        deep(|| async {
+            let (mut r, landing) = two_repositories_done().await;
+            land::run(&r.state, landing).await.unwrap();
+            r.go_on().await;
+            for status in ["completed", "success", "awaiting_ci"] {
+                let is = [
+                    ("status", text(status)),
+                    (
+                        "status_run_id",
+                        common::run_ending::restored_sri(status, &r.run),
+                    ),
+                ];
+                r.tables().set_run(TEAM, &r.run, &is).await.unwrap();
+                {
+                    let mut g = r.git.lock().unwrap();
+                    g.squashed_by_coderhelm();
+                    g.mail.as_mut().unwrap().squashed_by_coderhelm();
+                }
+                for repo in ["shop", "mail"] {
+                    let what = format!("{status}, {repo}");
+                    r.needs_somebody_else_in(repo, &what).await;
+                }
+            }
+        });
+    }
+
     /// A commit CoderHelm wrote from a machine's work says it too, when the
     /// run has nothing of that.
     #[test]
@@ -8853,6 +10270,952 @@ mod who_approves {
             let own = r.rule_in("shop", ANAS).await;
             assert!(own.as_ref().is_some_and(|l| l.contains(ANAS)), "{own:?}");
             assert_eq!(r.rule_in("shop", "devon-li").await, None);
+        });
+    }
+
+    /// The cloud's round starts clean, and what a machine sent of it gets a
+    /// branch of its own.
+    #[test]
+    fn work_put_aside_is_its_persons() {
+        deep(|| async {
+            let r = half_a_fix_is_put_aside(|_| vec![]).await;
+            r.needs_somebody_else("put aside").await;
+        });
+    }
+
+    /// The same when nothing says any more whose it is: a person merges what
+    /// comes of the run.
+    #[test]
+    fn work_of_nobody_we_know_is_put_aside_as_well() {
+        deep(|| async {
+            let r = half_a_fix_is_put_aside(|key| vec![key.to_string()]).await;
+            r.is_the_clouds().await;
+            for who in [ANAS, "devon-li"] {
+                let line = r.rule_in("shop", who).await.unwrap_or_default();
+                assert!(line.contains("a person merges this one"), "{who}: {line}");
+            }
+        });
+    }
+
+    /// A machine sent half a fix, the cloud took it over, and its branch is
+    /// about to go. `lost`: what is no longer there of the sent work.
+    async fn half_a_fix_is_put_aside(lost: impl Fn(&str) -> Vec<String>) -> Replay {
+        use crate::passes::local_run::sent_work;
+        let (path, half) = ("src/cart/half.ts", "export const half = 1;\n");
+        let r = Replay::half_a_fix_was_sent(RoundKind::ReviewFix, path, half).await;
+        let epoch = r.row()["lease_epoch"].as_u64().unwrap();
+        tick::run(&r.state, r.moves_at(epoch)).await.unwrap();
+        r.forgets_its_machine().await;
+        let branch = r.row()["branch"].as_str().unwrap().to_string();
+        let wip = common::run_round::wip_branch(&branch);
+        let t = r.tables();
+        let rec = t.run_local(TEAM, &r.run).await.unwrap().unwrap();
+        let lost = lost(rec.kept.on(&wip).unwrap());
+        for key in &lost {
+            let gone = t.s3.delete_object().bucket(&t.bucket).key(key);
+            gone.send().await.unwrap();
+        }
+        if !lost.is_empty() {
+            let nobody = [("runner_person", text(""))];
+            t.set_run(TEAM, &r.run, &nobody).await.unwrap();
+        }
+        let github = r.github();
+        let pr = r.on_the_pull(&github, &branch);
+        let left = sent_work::before_it_goes(&pr, &wip).await;
+        assert_eq!(left, Ok(None), "{}", r.whole_story());
+        let aside = r.holds(&format!("{branch}-machine-2"), path);
+        assert_eq!(aside.as_deref(), Some(half), "{}", r.whole_story());
+        r
+    }
+
+    /// Another run of the team, with these fields.
+    fn has_another_run(r: &Replay, run: &str, fields: &[(&str, Value)]) {
+        let mut all = vec![("team_id", json!(TEAM)), ("run_id", json!(run))];
+        all.extend(fields.iter().cloned());
+        r.aws.store.put("runs", &all);
+    }
+
+    /// A run of the cloud with a pull request.
+    async fn the_clouds_pull_request() -> Replay {
+        let r = Replay::first_round_landed().await;
+        r.has_a_pull_request().await;
+        r.forgets_its_machine().await;
+        r.is_the_clouds().await;
+        r
+    }
+
+    async fn marks(r: &Replay, run: &str) {
+        theirs::mark(&r.tables(), (TEAM, run), ANA).await.unwrap();
+    }
+
+    /// Work carried over to another pull request is one new commit of
+    /// CoderHelm's there, so that one's runs say whose it is.
+    #[test]
+    fn work_carried_to_another_pull_request_is_its_persons() {
+        deep(|| async {
+            let r = the_clouds_pull_request().await;
+            has_another_run(&r, "01CARRIED", &[("status", json!("running"))]);
+            marks(&r, "01CARRIED").await;
+            let t = r.tables();
+            let to = |run| theirs::joins(&t, (TEAM, run), ("fernway/shop", 1));
+            assert!(to("no-such-run").await.is_err());
+            to("01CARRIED").await.unwrap();
+            r.needs_somebody_else_in("shop", "carried over").await;
+            // Also in a run that goes on from there, on a pull request of
+            // its own.
+            has_another_run(&r, "01RETRY", &[("status", json!("running"))]);
+            theirs::goes_on_from(&t, (TEAM, "01RETRY"), &r.run)
+                .await
+                .unwrap();
+            let rec = t.run_local(TEAM, "01RETRY").await.unwrap().unwrap();
+            assert_eq!(rec.wrote.people, [ANA]);
+        });
+    }
+
+    /// What a branch was built on comes with it, unless that merged.
+    #[test]
+    fn a_pull_request_built_on_a_persons_work_is_theirs_as_well() {
+        deep(|| async {
+            let r = the_clouds_pull_request().await;
+            let nine = |merged: bool| {
+                json!({"number": 9, "state": "closed", "merged": merged,
+                    "head": {"ref": "coderhelm/shop-41"}, "base": {"ref": "main"}})
+            };
+            let on = [
+                ("team_repo", json!(format!("{TEAM}#fernway/shop"))),
+                ("pr_number", json!(9)),
+            ];
+            has_another_run(&r, "01BELOW", &on);
+            marks(&r, "01BELOW").await;
+            let run = (TEAM, r.run.as_str());
+            theirs::builds_on(&r.tables(), run, ("fernway/shop", 9))
+                .await
+                .unwrap();
+            r.git.lock().unwrap().other = Some(nine(false));
+            r.needs_somebody_else_in("shop", "built on").await;
+            r.git.lock().unwrap().other = Some(nine(true));
+            assert_eq!(r.rule_in("shop", ANAS).await, None, "it merged");
+        });
+    }
+
+    /// So does what a pull request lands once more on another branch.
+    #[test]
+    fn work_that_lands_once_more_is_still_its_persons() {
+        deep(|| async {
+            let r = the_clouds_pull_request().await;
+            let on = [
+                ("team_repo", json!(format!("{TEAM}#fernway/shop"))),
+                ("pr_number", json!(9)),
+            ];
+            has_another_run(&r, "01BEFORE", &on);
+            marks(&r, "01BEFORE").await;
+            {
+                let mut g = r.git.lock().unwrap();
+                let head = g.head();
+                g.refs.insert("heads/coderhelm/land-9".into(), head);
+                g.pull.as_mut().unwrap().branch = "coderhelm/land-9".into();
+                g.others.insert(9, (pull(9, "nine", "old", true), vec![]));
+            }
+            r.needs_somebody_else_in("shop", "landed once more").await;
+        });
+    }
+
+    /// However many runs worked on the pull request since.
+    #[test]
+    fn a_long_list_of_runs_is_read_to_its_end() {
+        deep(|| async {
+            let r = Replay::first_round_landed().await;
+            r.has_a_pull_request().await;
+            let on = [
+                ("team_repo", json!(format!("{TEAM}#fernway/shop"))),
+                ("pr_number", json!(1)),
+            ];
+            for n in 0..30 {
+                // Newer than the run of the machine.
+                has_another_run(&r, &format!("7ZZZZZZZZZ{n:03}"), &on);
+            }
+            r.needs_somebody_else("thirty runs").await;
+        });
+    }
+
+    #[test]
+    fn more_commits_than_github_lists_wait_for_a_person() {
+        deep(|| async {
+            let r = the_clouds_pull_request().await;
+            r.git.lock().unwrap().endless_commits = true;
+            // Whoever isn't seen could be the one who approves, also when
+            // nothing shows a machine.
+            for marked in [false, true] {
+                if marked {
+                    marks(&r, &r.run).await;
+                }
+                let line = r.rule_in("shop", "devon-li").await.unwrap_or_default();
+                assert!(line.contains("more commits than GitHub lists"), "{line}");
+            }
+        });
+    }
+
+    /// The next landing writes its own name in the place of the last one's.
+    #[test]
+    fn who_landed_before_there_were_marks_is_still_named() {
+        deep(|| async {
+            let r = the_clouds_pull_request().await;
+            let landed = [("local_written_by", text("Priya Raman"))];
+            r.tables().set_run(TEAM, &r.run, &landed).await.unwrap();
+            marks(&r, &r.run).await;
+            r.is_the_clouds().await;
+            let line = r.rule_in("shop", "devon-li").await.unwrap_or_default();
+            assert!(line.contains("Priya Raman"), "{line}");
+        });
+    }
+
+    /// Who may only read the repository can say yes, and it is no approval,
+    /// of the cloud's work as well.
+    #[test]
+    fn only_who_can_write_approves() {
+        use crate::passes::review_actions::{fetch_approvals, lacks_person};
+        deep(|| async {
+            let r = the_clouds_pull_request().await;
+            let head = {
+                let mut g = r.git.lock().unwrap();
+                g.only_read = vec!["devon-li"];
+                g.approved_by = vec!["devon-li"];
+                g.head()
+            };
+            let on = ("fernway", "shop", 1);
+            let gh = r.github();
+            let pr = gh.get_pull_request(on.0, on.1, on.2).await.unwrap();
+            assert!(lacks_person(&gh, on.0, on.1, &pr, &head).await.unwrap());
+            let a = fetch_approvals(&gh, on.0, on.1, on.2, &head).await.unwrap();
+            assert!(a.approved_by.is_empty() && a.approved_on.is_empty());
+            assert_eq!(a.cant_write, ["devon-li"]);
+            // It is asked once for a commit.
+            r.git.lock().unwrap().only_read = vec![];
+            assert!(lacks_person(&gh, on.0, on.1, &pr, &head).await.unwrap());
+            let gh = r.github();
+            assert!(!lacks_person(&gh, on.0, on.1, &pr, &head).await.unwrap());
+            // What can't be read is no yes.
+            r.git.lock().unwrap().refuses = Some("devon-li/permission");
+            let gh = r.github();
+            assert!(lacks_person(&gh, on.0, on.1, &pr, &head).await.is_err());
+        });
+    }
+
+    /// The pull request says whose approval doesn't count, and why.
+    #[test]
+    fn the_gate_says_why_an_approval_doesnt_count() {
+        deep(|| async {
+            let r = ready_to_merge().await;
+            {
+                let mut g = r.git.lock().unwrap();
+                g.only_read = vec!["devon-li"];
+                g.approved_by = vec!["devon-li"];
+            }
+            r.merge_gate().await;
+            assert!(!r.merged(), "{}", r.whole_story());
+            let says =
+                "devon-li's approval doesn't count here: they can't write to this repository.";
+            assert!(r.gate_says().contains(says), "{}", r.gate_says());
+            r.git.lock().unwrap().approved_by = vec![ANAS];
+            r.merge_gate().await;
+            assert!(!r.merged(), "{}", r.whole_story());
+            let says = "ana-moreau's approval doesn't count here: some of this was written on their machine.";
+            assert!(r.gate_says().contains(says), "{}", r.gate_says());
+        });
+    }
+
+    /// An approval that is taken back takes the pull request out of the merge
+    /// queue again, and a new one puts it back in.
+    #[test]
+    fn a_queued_pull_request_leaves_the_queue_with_its_approval() {
+        deep(|| async {
+            let r = ready_to_merge().await;
+            let approves = |who: &[&'static str]| {
+                let mut g = r.git.lock().unwrap();
+                g.queue.get_or_insert(false);
+                g.approved_by = who.to_vec();
+            };
+            let queued = || r.git.lock().unwrap().queue;
+            approves(&["devon-li"]);
+            r.merge_gate().await;
+            assert_eq!(queued(), Some(true), "{}", r.gate_says());
+            for left in [&[][..], &[ANAS][..]] {
+                approves(left);
+                r.merge_gate().await;
+                assert_eq!(queued(), Some(false), "{left:?}: {}", r.gate_says());
+                approves(&["devon-li"]);
+                r.merge_gate().await;
+                assert_eq!(queued(), Some(true), "again: {}", r.gate_says());
+            }
+        });
+    }
+
+    /// Pull request `n` from `head` into `base`.
+    fn pull(n: u64, head: &str, base: &str, merged: bool) -> Value {
+        json!({"number": n, "state": "closed", "merged": merged,
+            "merged_at": merged.then_some("2030-01-01T00:00:00Z"),
+            "merge_commit_sha": format!("m-{n}"),
+            "head": {"ref": head}, "base": {"ref": base}})
+    }
+
+    /// A commit CoderHelm made from the work of Ana's machine.
+    fn anas_commit() -> Value {
+        json!({"sha": "a1", "author": {"login": ANAS}, "committer": {"login": "coderhelm[bot]"},
+            "commit": {"message": "Half", "author": {"name": "Ana Moreau"}}})
+    }
+
+    /// What came with it is followed to the end, by the commits as well.
+    #[test]
+    fn work_is_followed_through_every_pull_request_it_came_with() {
+        deep(|| async {
+            let r = the_clouds_pull_request().await;
+            let on = |n: u64| {
+                [
+                    ("team_repo", json!(format!("{TEAM}#fernway/shop"))),
+                    ("pr_number", json!(n)),
+                ]
+            };
+            has_another_run(&r, "01NINE", &on(9));
+            let t = r.tables();
+            for (run, below) in [(r.run.as_str(), 9), ("01NINE", 8)] {
+                let below = ("fernway/shop", below);
+                theirs::builds_on(&t, (TEAM, run), below).await.unwrap();
+            }
+            {
+                let mut g = r.git.lock().unwrap();
+                g.others.insert(9, (pull(9, "nine", "main", false), vec![]));
+                let eight = pull(8, "coderhelm/land-7", "main", false);
+                g.others.insert(8, (eight, vec![]));
+                let seven = pull(7, "seven", "old", true);
+                g.others.insert(7, (seven, vec![]));
+            }
+            assert_eq!(r.rule_in("shop", ANAS).await, None, "nobody's yet");
+            let has = |g: &mut crate::replay_git::Git| {
+                g.others.get_mut(&7).unwrap().1.push(anas_commit());
+            };
+            has(&mut r.git.lock().unwrap());
+            let own = r.rule_in("shop", ANAS).await.unwrap_or_default();
+            assert!(own.contains("someone other than ana-moreau"), "{own}");
+            assert_eq!(r.rule_in("shop", "devon-li").await, None);
+        });
+    }
+
+    /// Somebody squashed another pull request into this one's branch.
+    #[test]
+    fn work_merged_into_the_branch_is_its_persons() {
+        deep(|| async {
+            let r = the_clouds_pull_request().await;
+            let on = [
+                ("team_repo", json!(format!("{TEAM}#fernway/shop"))),
+                ("pr_number", json!(10)),
+            ];
+            has_another_run(&r, "01TEN", &on);
+            marks(&r, "01TEN").await;
+            {
+                let mut g = r.git.lock().unwrap();
+                let into = g.pull.as_ref().unwrap().branch.clone();
+                let ten = pull(10, "coderhelm/n-10", &into, true);
+                g.others.insert(10, (ten, vec![]));
+            }
+            r.needs_somebody_else_in("shop", "merged into it").await;
+        });
+    }
+
+    /// A person's release: Ana's work went into Devon's branch, and that one
+    /// into the release's, as one of a few or of very many. What reached the
+    /// base before is no part of it.
+    #[test]
+    fn a_release_names_everybody_or_leaves_the_merge_to_a_person() {
+        // How many merged into it, whether they are found among its commits,
+        // and how many reached the base before.
+        for (now, found, before) in [(5, false, 0), (36, true, 0), (2, true, 40)] {
+            deep(move || async move {
+                let r = the_clouds_pull_request().await;
+                {
+                    let mut g = r.git.lock().unwrap();
+                    let of = |n: u64| {
+                        json!({"sha": format!("m-{n}"), "author": {"login": "devon-li"},
+                            "committer": {"login": "web-flow"},
+                            "commit": {"message": "Merge", "author": {"name": "Devon Li"}}})
+                    };
+                    g.on_main = (100..100 + before).map(|n| format!("m-{n}")).collect();
+                    let mut add = |n: u64, head: &str, base: &str, commits| {
+                        let one = pull(n, head, base, n != 60);
+                        g.others.insert(n, (one, commits));
+                    };
+                    let into = 10..10 + now;
+                    let brings = if found { into.clone() } else { 0..0 };
+                    add(60, "develop", "main", brings.map(of).collect());
+                    // Its number is one the others don't have.
+                    add(99, "anas", "devons", vec![anas_commit()]);
+                    add(10, "devons", "develop", vec![]);
+                    for n in into.skip(1).chain(100..100 + before) {
+                        add(n, &format!("n-{n}"), "develop", vec![]);
+                    }
+                }
+                let on = ("fernway", "shop", 60);
+                for approved in [&[][..], &[ANAS.to_string()][..]] {
+                    let gh = r.github();
+                    let said = merge_rule::check(&r.state, &gh, TEAM, on, approved, true);
+                    let line = said.await.unwrap().waits.unwrap_or_default();
+                    let says = if now > 30 {
+                        "a person merges this one"
+                    } else {
+                        "someone other than ana-moreau"
+                    };
+                    assert!(line.contains(says), "{now} {before} {approved:?}: {line}");
+                }
+            });
+        }
+    }
+
+    /// A person's pull request with a commit from Ana's machine and no run.
+    #[test]
+    fn a_machines_commit_is_named_where_no_run_is() {
+        deep(|| async {
+            let r = the_clouds_pull_request().await;
+            let one = (pull(60, "own", "main", false), vec![anas_commit()]);
+            r.git.lock().unwrap().others.insert(60, one);
+            let (on, by) = (("fernway", "shop", 60), [ANAS.to_string()]);
+            let said = merge_rule::check(&r.state, &r.github(), TEAM, on, &by, true).await;
+            let line = said.unwrap().waits.unwrap_or_default();
+            assert!(line.contains("someone other than ana-moreau"), "{line}");
+        });
+    }
+
+    /// Whatever a person's pull request waits for takes it out of the queue,
+    /// with the team's approval setting on and off.
+    #[test]
+    fn a_queued_pull_request_that_waits_leaves_the_queue() {
+        for (approval, objects) in [(false, true), (true, true), (false, false)] {
+            deep(move || async move {
+                let r = ready_to_merge().await;
+                {
+                    let mut g = r.git.lock().unwrap();
+                    g.queue = Some(false);
+                    g.opened_by = Some("devon-li");
+                    g.approved_by = vec!["eli-park"];
+                }
+                let queued = || r.git.lock().unwrap().queue;
+                let what = || format!("{approval} {objects}: {}", r.gate_says());
+                r.merge_gate_with(approval).await;
+                assert_eq!(queued(), Some(true), "{}", what());
+                if objects {
+                    r.git.lock().unwrap().objects = Some("mia-ros");
+                } else {
+                    // Ana's machine works on a follow-up.
+                    let work = common::local_runs::store::Work {
+                        team_id: TEAM.into(),
+                        person_id: ANA.into(),
+                        run_id: r.run.clone(),
+                        round: 2,
+                        state: "claimed".into(),
+                        follow_up: true,
+                        ..Default::default()
+                    };
+                    r.tables().put_work(&work).await.unwrap();
+                }
+                r.merge_gate_with(approval).await;
+                assert_eq!(queued(), Some(false), "{}", what());
+            });
+        }
+    }
+
+    /// The queue took it, and writing that down failed.
+    #[test]
+    fn a_pull_request_leaves_the_queue_also_when_adding_it_wasnt_written_down() {
+        deep(|| async {
+            let r = ready_to_merge().await;
+            {
+                let mut g = r.git.lock().unwrap();
+                g.queue = Some(false);
+                g.approved_by = vec!["devon-li"];
+            }
+            r.aws.store.fail_updates_of("settings", "queue_head");
+            r.merge_gate().await;
+            assert_eq!(r.git.lock().unwrap().queue, Some(true), "{}", r.gate_says());
+            r.aws.store.works_again();
+            r.git.lock().unwrap().approved_by = vec![];
+            r.merge_gate().await;
+            assert_eq!(
+                r.git.lock().unwrap().queue,
+                Some(false),
+                "{}",
+                r.gate_says()
+            );
+        });
+    }
+
+    /// Approved by somebody else and in the merge queue.
+    async fn in_the_queue() -> Replay {
+        let r = ready_to_merge().await;
+        {
+            let mut g = r.git.lock().unwrap();
+            g.queue = Some(false);
+            g.approved_by = vec!["devon-li"];
+        }
+        r.merge_gate().await;
+        assert!(r.queued(), "{}", r.gate_says());
+        r
+    }
+
+    impl Replay {
+        fn queued(&self) -> bool {
+            self.git.lock().unwrap().queue == Some(true)
+        }
+
+        fn gate_row(&self) -> Value {
+            let sk = common::merge_gate::record_sk("fernway", "shop", 1);
+            self.aws.store.get("settings", TEAM, &sk).unwrap()
+        }
+
+        /// The one comment says it left the queue, and not that it is there.
+        fn says_it_left(&self) {
+            let says = self.gate_says();
+            assert!(says.contains("Taken out of `main`'s merge queue"), "{says}");
+            assert!(!says.contains("In `main`'s merge queue"), "{says}");
+        }
+    }
+
+    #[test]
+    fn a_stopped_pull_request_leaves_the_queue() {
+        deep(|| async {
+            let r = in_the_queue().await;
+            let ana = common::merge_gate::Actor {
+                by: ANAS.into(),
+                is_login: true,
+                via: "comment",
+            };
+            let (db, table) = (&r.state.dynamo, &r.state.config.settings_table_name);
+            common::merge_gate::stop(db, table, TEAM, "fernway", "shop", 1, &ana, 1)
+                .await
+                .unwrap();
+            r.merge_gate().await;
+            assert!(!r.queued(), "{}", r.gate_says());
+            r.says_it_left();
+        });
+    }
+
+    #[test]
+    fn a_stop_while_it_is_added_takes_it_out_of_the_queue() {
+        deep(|| async {
+            let r = ready_to_merge().await;
+            let store = r.aws.store.clone();
+            {
+                let mut g = r.git.lock().unwrap();
+                g.queue = Some(false);
+                g.approved_by = vec!["devon-li"];
+                g.at_queue = Some(Box::new(move || {
+                    let sk = common::merge_gate::record_sk("fernway", "shop", 1);
+                    let mut row = store.get("settings", TEAM, &sk).unwrap();
+                    row["stopped_by"] = json!(ANAS);
+                    row["chain_id"] = json!("stopped-1");
+                    let row = row.as_object().unwrap().iter();
+                    let row: Vec<_> = row.map(|(k, v)| (k.as_str(), v.clone())).collect();
+                    store.put("settings", &row);
+                }));
+            }
+            r.merge_gate().await;
+            assert_eq!(r.gate_row()["stopped_by"], json!(ANAS));
+            assert!(!r.queued(), "{}", r.gate_says());
+        });
+    }
+
+    /// The stop comes while the gate reads the checks of what is queued.
+    #[test]
+    fn a_stop_during_a_look_takes_it_out_of_the_queue() {
+        deep(|| async {
+            let r = in_the_queue().await;
+            let store = r.aws.store.clone();
+            let stop: Box<dyn FnOnce() + Send> = Box::new(move || {
+                let sk = common::merge_gate::record_sk("fernway", "shop", 1);
+                let mut row = store.get("settings", TEAM, &sk).unwrap();
+                row["stopped_by"] = json!(ANAS);
+                row["chain_id"] = json!("stopped-1");
+                let row = row.as_object().unwrap().iter();
+                let row: Vec<_> = row.map(|(k, v)| (k.as_str(), v.clone())).collect();
+                store.put("settings", &row);
+            });
+            r.git.lock().unwrap().meanwhile = Some(("GET /pulls/1".into(), stop));
+            r.merge_gate().await;
+            assert_eq!(r.gate_row()["stopped_by"], json!(ANAS));
+            assert!(!r.queued(), "{}", r.gate_says());
+        });
+    }
+
+    /// A stop from a run or a duplicate that is closed: the look it sends
+    /// takes the pull request out, also when no other look was to come.
+    #[test]
+    fn the_look_after_a_stop_takes_it_out_of_the_queue() {
+        use crate::passes::await_merge;
+        deep(|| async {
+            let r = in_the_queue().await;
+            let on = ("fernway", "shop", 1);
+            let from = r.aws.store.sent().len();
+            await_merge::look_after_stop(&r.state, TEAM, on).await;
+            assert_eq!(r.aws.store.sent().len(), from, "it isn't stopped");
+            let closed = common::merge_gate::Actor {
+                by: "coderhelm".into(),
+                is_login: false,
+                via: common::merge_gate::VIA_DASHBOARD,
+            };
+            let (db, table) = (&r.state.dynamo, &r.state.config.settings_table_name);
+            common::merge_gate::stop(db, table, TEAM, "fernway", "shop", 1, &closed, 1)
+                .await
+                .unwrap();
+            await_merge::look_after_stop(&r.state, TEAM, on).await;
+            let sent = r.aws.store.sent().split_off(from);
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            let Ok(WorkerMessage::AwaitMerge(look)) = serde_json::from_str(&sent[0]) else {
+                panic!("{sent:?}");
+            };
+            await_merge::run(&r.state, look).await.unwrap();
+            assert!(!r.queued(), "{}", r.gate_says());
+            r.says_it_left();
+            let from = r.aws.store.sent().len();
+            await_merge::look_after_stop(&r.state, TEAM, on).await;
+            assert_eq!(r.aws.store.sent().len(), from, "it isn't queued");
+        });
+    }
+
+    #[test]
+    fn a_pull_request_leaves_the_queue_when_auto_merge_is_turned_off() {
+        deep(|| async {
+            let r = in_the_queue().await;
+            r.merge_gate_looks(false, false, 0).await;
+            assert!(!r.queued(), "{}", r.gate_says());
+            r.says_it_left();
+            r.merge_gate().await;
+            assert!(r.queued(), "on again: {}", r.gate_says());
+        });
+    }
+
+    #[test]
+    fn a_pull_request_nobody_wants_merged_leaves_the_queue() {
+        deep(|| async {
+            let r = in_the_queue().await;
+            let sk = crate::passes::review_fix::constraints::pr_sk("fernway", "shop", 1);
+            let asked = json!({"no_merge": true, "quotes": ["don't merge it yet"]}).to_string();
+            let row = [
+                ("pk", json!(TEAM)),
+                ("sk", json!(sk)),
+                ("constraints", json!(asked)),
+            ];
+            r.aws.store.put("settings", &row);
+            r.merge_gate().await;
+            assert!(r.gate_says().contains("don't merge it yet"));
+            assert!(!r.queued(), "{}", r.gate_says());
+        });
+    }
+
+    /// What could speak against the merge and can't be read holds it, and the
+    /// gate merges once it can.
+    #[test]
+    fn what_the_gate_cant_read_never_merges() {
+        let index = "index repo-index";
+        let asked = format!("{TEAM}#constraints");
+        let order = format!("{TEAM}|{}", common::order_rules::SK_PREFIX);
+        for (table, row) in [("settings", &asked), ("settings", &order)]
+            .into_iter()
+            .chain([("runs", &index.to_string())])
+        {
+            let row = row.clone();
+            deep(move || async move {
+                let r = ready_to_merge().await;
+                r.git.lock().unwrap().approved_by = vec!["devon-li"];
+                r.aws.store.fail_reads(table, &row);
+                r.merge_gate().await;
+                assert!(!r.merged(), "{row}: {}", r.gate_says());
+                r.aws.store.works_again();
+                r.merge_gate().await;
+                assert!(r.merged(), "{row}: {}", r.gate_says());
+            });
+        }
+    }
+
+    /// What its machine's checks found, the run's own or this repository's.
+    #[test]
+    fn a_machines_checks_that_cant_be_read_never_merge() {
+        for own in [true, false] {
+            deep(move || async move {
+                let r = ready_to_merge().await;
+                r.git.lock().unwrap().approved_by = vec!["devon-li"];
+                let key = match own {
+                    true => Tables::blob_key(TEAM, &r.run, 0, "recheck"),
+                    false => Tables::part_key(TEAM, &r.run, 0, "recheck-fernway/shop"),
+                };
+                r.aws.store.fail_object_reads(&key);
+                r.merge_gate().await;
+                assert!(!r.merged(), "{key}: {}", r.gate_says());
+                r.aws.store.works_again();
+                r.merge_gate().await;
+                assert!(r.merged(), "{key}: {}", r.gate_says());
+            });
+        }
+    }
+
+    /// A pull request whose title and branch don't name its ticket is held to
+    /// that ticket's order through its run, however many runs there are.
+    #[test]
+    fn a_run_among_many_says_which_order_holds_the_merge() {
+        use crate::passes::order_gate::merge_hold;
+        use common::course_model::RuleKind;
+        use common::order_rules::{draft_to_rule, Draft, Source, SK_PREFIX};
+        deep(|| async {
+            let r = ready_to_merge().await;
+            let after = Draft {
+                subject_key: "SHOP-90".into(),
+                kind: Some(RuleKind::DeployAfter),
+                object_key: Some("SHOP-91".into()),
+                ..Draft::default()
+            };
+            let rule = draft_to_rule(&after, Source::Person, true, "ana", 1).unwrap();
+            let row = [
+                ("pk", json!(TEAM)),
+                ("sk", json!(format!("{SK_PREFIX}{}", rule.id))),
+                ("doc", json!(serde_json::to_string(&rule).unwrap())),
+            ];
+            r.aws.store.put("settings", &row);
+            let msg = AwaitMergeMessage {
+                team_id: TEAM.into(),
+                installation_id: 7,
+                repo_owner: "fernway".into(),
+                repo_name: "shop".into(),
+                pr_number: 1,
+                ..Default::default()
+            };
+            let hold = merge_hold(&r.state, &msg, &r.github()).await;
+            assert_eq!(hold, Ok(None), "the rule is of another ticket");
+            let runs_on = |run: &str, repo: &str, pr: u64| {
+                let on = [
+                    ("ticket_id", json!("SHOP-90")),
+                    ("team_repo", json!(format!("{TEAM}#fernway/{repo}"))),
+                    ("pr_number", json!(pr)),
+                ];
+                has_another_run(&r, run, &on);
+            };
+            for n in 0..300 {
+                runs_on(&format!("02LATER{n:03}"), "shop", 1_000 + n);
+            }
+            runs_on("02MAIL", "mail", 1);
+            let hold = merge_hold(&r.state, &msg, &r.github()).await;
+            assert_eq!(hold, Ok(None), "its runs have other pull requests");
+            runs_on("01FIRST", "shop", 1);
+            let hold = merge_hold(&r.state, &msg, &r.github()).await;
+            assert!(
+                matches!(&hold, Ok(Some(why)) if why.contains("SHOP-90")),
+                "{hold:?}"
+            );
+            // An issue of this repository, which its run knows as GH-12.
+            let issue = Draft {
+                subject_key: "fernway/shop#12".into(),
+                ..after
+            };
+            let rule = draft_to_rule(&issue, Source::Person, true, "ana", 1).unwrap();
+            let row = [
+                ("pk", json!(TEAM)),
+                ("sk", json!(format!("{SK_PREFIX}{}", rule.id))),
+                ("doc", json!(serde_json::to_string(&rule).unwrap())),
+            ];
+            r.aws.store.put("settings", &row);
+            let on = [
+                ("ticket_id", json!("GH-12")),
+                ("team_repo", json!(format!("{TEAM}#fernway/shop"))),
+                ("pr_number", json!(1)),
+            ];
+            has_another_run(&r, "01ISSUE", &on);
+            let hold = merge_hold(&r.state, &msg, &r.github()).await;
+            assert!(
+                matches!(&hold, Ok(Some(why)) if why.contains("shop#12")),
+                "{hold:?}"
+            );
+        });
+    }
+
+    /// After its last try the gate says what it couldn't read.
+    #[test]
+    fn the_gate_says_what_it_couldnt_read() {
+        deep(|| async {
+            let r = ready_to_merge().await;
+            r.git.lock().unwrap().approved_by = vec!["devon-li"];
+            r.aws
+                .store
+                .fail_reads("settings", &format!("{TEAM}#constraints"));
+            r.merge_gate_looks(false, true, 99).await;
+            let says = r.gate_says();
+            assert!(!r.merged(), "{says}");
+            assert!(says.contains("asked not to merge"), "{says}");
+        });
+    }
+
+    /// The change can't be read for its links right before the merge.
+    #[test]
+    fn links_that_cant_be_checked_never_merge() {
+        deep(|| async {
+            let r = ready_to_merge().await;
+            let branch = r.git.lock().unwrap().pull.as_ref().unwrap().branch.clone();
+            let change: &'static str = format!("/compare/main...{branch}").leak();
+            {
+                let mut g = r.git.lock().unwrap();
+                g.approved_by = vec!["devon-li"];
+                g.refuses = Some(change);
+            }
+            r.merge_gate().await;
+            assert!(!r.merged(), "{}", r.gate_says());
+            r.git.lock().unwrap().refuses = None;
+            r.merge_gate().await;
+            assert!(r.merged(), "{}", r.gate_says());
+        });
+    }
+
+    #[test]
+    fn a_failed_check_after_the_first_hundred_holds_the_merge() {
+        deep(|| async {
+            let r = ready_to_merge().await;
+            {
+                let mut g = r.git.lock().unwrap();
+                g.approved_by = vec!["devon-li"];
+                g.failed_late = true;
+            }
+            r.merge_gate().await;
+            assert!(!r.merged(), "{}", r.gate_says());
+            r.git.lock().unwrap().failed_late = false;
+            r.merge_gate().await;
+            assert!(r.merged(), "{}", r.gate_says());
+        });
+    }
+
+    /// One read that fails says nothing; a second in a row does.
+    #[test]
+    fn a_pull_request_that_cant_be_read_twice_leaves_the_queue() {
+        deep(|| async {
+            let r = in_the_queue().await;
+            r.git.lock().unwrap().refuses = Some("/pulls/1");
+            r.merge_gate_looks(false, true, 0).await;
+            assert!(r.queued(), "once: {}", r.gate_says());
+            r.merge_gate_looks(false, true, 1).await;
+            assert!(!r.queued(), "twice: {}", r.gate_says());
+        });
+    }
+
+    /// Checks that run again or fail are the queue's to judge. An approval
+    /// that is gone meanwhile is not.
+    #[test]
+    fn a_queued_pull_request_needs_its_approval_whatever_the_checks_say() {
+        deep(|| async {
+            for ci in [None, Some("failure")] {
+                let r = in_the_queue().await;
+                r.git.lock().unwrap().ci = ci;
+                r.merge_gate().await;
+                assert!(r.queued(), "{ci:?}: {}", r.gate_says());
+                r.git.lock().unwrap().approved_by = vec![ANAS];
+                r.merge_gate().await;
+                assert!(!r.queued(), "{ci:?}: {}", r.gate_says());
+                r.says_it_left();
+            }
+        });
+    }
+
+    #[test]
+    fn the_queues_merge_is_never_said_to_be_by_hand() {
+        deep(|| async {
+            let r = ready_to_merge().await;
+            {
+                let mut g = r.git.lock().unwrap();
+                g.queue = Some(false);
+                g.approved_by = vec!["devon-li"];
+            }
+            r.aws.store.fail_updates_of("settings", "queue_head");
+            r.merge_gate().await;
+            r.aws.store.works_again();
+            assert!(r.queued(), "{}", r.gate_says());
+            r.git.lock().unwrap().pull.as_mut().unwrap().merged = true;
+            r.merge_gate().await;
+            let says = r.gate_says();
+            assert!(says.contains("Merged into `main`"), "{says}");
+        });
+    }
+
+    /// Who can write is asked again right before the merge.
+    #[test]
+    fn the_merge_asks_again_who_can_write() {
+        use crate::passes::review_actions::fetch_approvals;
+        deep(|| async {
+            let r = ready_to_merge().await;
+            r.git.lock().unwrap().approved_by = vec!["devon-li"];
+            let (gh, head) = (r.github(), r.git.lock().unwrap().head());
+            let a = fetch_approvals(&gh, "fernway", "shop", 1, &head)
+                .await
+                .unwrap();
+            assert_eq!(a.approved_by, ["devon-li"]);
+            r.git.lock().unwrap().only_read = vec!["devon-li"];
+            let merge = gh.merge_pull_request("fernway", "shop", 1, &head, "squash", None, &[]);
+            let said = merge.await.unwrap();
+            assert!(matches!(said, MergeOutcome::NeedsPerson), "{said:?}");
+            let said = gh
+                .enqueue_pull_request("fernway", "shop", 1, &head, &[])
+                .await;
+            let said = said.unwrap();
+            assert!(matches!(said, MergeOutcome::NeedsPerson), "{said:?}");
+        });
+    }
+
+    /// The machine's work is on its pull request, and CI passed.
+    async fn ready_to_merge() -> Replay {
+        let mut r = Replay::new().await;
+        r.reach_the_code().await;
+        r.machine_sends(1, NOTED, Some(all_passed())).await;
+        r.go_on().await;
+        r.git.lock().unwrap().ci = Some("success");
+        r.go_on().await;
+        r.git.lock().unwrap().pull.as_mut().unwrap().draft = false;
+        r
+    }
+
+    /// Each approval counts for the commit it was given on: somebody else's
+    /// of an earlier one says nothing of what came since, and still counts
+    /// when only the base came in.
+    #[test]
+    fn an_approval_is_of_what_its_person_saw() {
+        for (newer_work, merges) in [(true, false), (false, true)] {
+            deep(move || async move {
+                let r = ready_to_merge().await;
+                {
+                    let mut g = r.git.lock().unwrap();
+                    let seen = g.head();
+                    let branch = g.pull.as_ref().unwrap().branch.clone();
+                    g.approved_before = vec![("devon-li", seen)];
+                    g.approved_by = vec![ANAS];
+                    if newer_work {
+                        let more = ("src/cart/more.ts", "export const more = 1;\n");
+                        g.coderhelm_writes(&branch, more, "SHOP-42: More");
+                    }
+                    g.main_moves("README.md", "Moved\n");
+                }
+                let github = r.github();
+                let branch = r.row()["branch"].as_str().unwrap().to_string();
+                let brought = github.merge_branch("fernway", "shop", &branch, "main", "Merge main");
+                assert!(brought.await.unwrap());
+                r.merge_gate().await;
+                assert_eq!(r.merged(), merges, "{}", r.whole_story());
+            });
+        }
+    }
+
+    /// Neither the merge nor the queue takes the yes of whose machine it was.
+    #[test]
+    fn the_merge_call_and_the_queue_ask_for_somebody_else() {
+        deep(|| async {
+            let r = ready_to_merge().await;
+            r.git.lock().unwrap().approved_by = vec![ANAS];
+            let head = r.git.lock().unwrap().head();
+            let (gh, hers) = (r.github(), [ANAS.to_string()]);
+            let merge = gh.merge_pull_request("fernway", "shop", 1, &head, "squash", None, &hers);
+            let said = merge.await.unwrap();
+            assert!(matches!(said, MergeOutcome::NeedsPerson), "{said:?}");
+            let queue = gh.enqueue_pull_request("fernway", "shop", 1, &head, &hers);
+            let said = queue.await.unwrap();
+            assert!(matches!(said, MergeOutcome::NeedsPerson), "{said:?}");
         });
     }
 
@@ -8877,6 +11240,25 @@ mod who_approves {
             assert_eq!(aside.as_deref(), Some(half), "{}", r.whole_story());
             r.needs_somebody_else("put aside").await;
         });
+    }
+
+    /// Somebody else's yes that is taken back while the gate works is gone.
+    #[test]
+    fn an_approval_taken_back_meanwhile_merges_nothing() {
+        for reads in 1..=3 {
+            deep(move || async move {
+                let r = ready_to_merge().await;
+                {
+                    let mut g = r.git.lock().unwrap();
+                    g.approved_by = vec!["devon-li"];
+                    g.approvals_change = Some((reads, ANAS));
+                }
+                r.merge_gate().await;
+                let left = r.git.lock().unwrap().approvals_change;
+                assert!(left.is_some_and(|(n, _)| n == 0), "{left:?}");
+                assert!(!r.merged(), "after {reads}: {}", r.whole_story());
+            });
+        }
     }
 
     /// Retry makes a new run of the ticket, which goes on from the branch.
@@ -8914,8 +11296,13 @@ mod who_approves {
             r.git.lock().unwrap().fails_reading_the_pulls_commits = true;
             let by = ["devon-li".to_string()];
             let on = ("fernway", "shop", 1);
-            let said = merge_rule::check(&r.state, &r.github(), TEAM, on, true, &by, true).await;
+            let said = merge_rule::check(&r.state, &r.github(), TEAM, on, &by, true).await;
             assert!(said.is_err(), "{said:?}");
+            // The team's runs as well.
+            r.git.lock().unwrap().fails_reading_the_pulls_commits = false;
+            r.aws.store.fail_reads("runs", TEAM);
+            let said = merge_rule::check(&r.state, &r.github(), TEAM, on, &by, true).await;
+            assert!(said.is_err(), "the runs: {said:?}");
         });
     }
 

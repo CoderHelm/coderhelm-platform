@@ -668,6 +668,7 @@ pub async fn at_start(
         theirs: format!("pull request #{}'s branch", c.dep.number),
     };
     match rebuild_on(
+        (state, &*msg),
         github,
         &owner,
         &repo,
@@ -755,6 +756,7 @@ pub async fn before_pr(
         theirs: format!("pull request #{}'s branch", c.dep.number),
     };
     match rebuild_on(
+        (state, &*msg),
         github,
         &owner,
         &repo,
@@ -794,7 +796,9 @@ pub async fn before_pr(
 }
 
 /// The branch's own change rebuilt on the dependency's head ([`restack`]).
+#[allow(clippy::too_many_arguments)]
 async fn rebuild_on<M: restack::Merger>(
+    (state, msg): (&crate::WorkerState, &crate::models::TicketMessage),
     github: &GitHubClient,
     owner: &str,
     repo: &str,
@@ -804,6 +808,9 @@ async fn rebuild_on<M: restack::Merger>(
     merger: &mut M,
 ) -> Result<restack::Rebuilt, restack::Halt> {
     let gh = restack::Gh {
+        state,
+        team: &msg.team_id,
+        ticket: Some(msg),
         github,
         owner,
         repo,

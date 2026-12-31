@@ -676,6 +676,40 @@ pub async fn stop(
     }
 }
 
+/// The look that takes a stopped pull request out of the merge queue: send it
+/// after [`stop`]. None when the gate didn't put it there, or when it isn't
+/// stopped any more. It carries the stop's own chain, so a later arming is
+/// never replaced by it.
+pub async fn look_after_stop(
+    dynamo: &DynamoClient,
+    table: &str,
+    team_id: &str,
+    owner: &str,
+    repo: &str,
+    pr: u64,
+) -> Result<Option<crate::messages::AwaitMergeMessage>, BoxError> {
+    let item = read(dynamo, table, team_id, &record_sk(owner, repo, pr)).await?;
+    let text = |k: &str| item.get(k).and_then(|v| v.as_s().ok()).cloned();
+    let queued = ["queue_asked", "queue_head"].into_iter().find_map(text);
+    let Some(head) = queued.filter(|h| !h.is_empty() && stopped(&item).is_some()) else {
+        return Ok(None);
+    };
+    let number = |k: &str| item.get(k).and_then(|v| v.as_n().ok()?.parse().ok());
+    let own = item.get("self_authored").and_then(|v| v.as_bool().ok());
+    Ok(Some(crate::messages::AwaitMergeMessage {
+        team_id: team_id.to_string(),
+        installation_id: number("installation_id").unwrap_or(0),
+        repo_owner: owner.to_string(),
+        repo_name: repo.to_string(),
+        pr_number: pr,
+        head_sha: head,
+        base_branch: text("base_branch").unwrap_or_default(),
+        self_authored: own.copied().unwrap_or(false),
+        chain_id: text("chain_id").unwrap_or_default(),
+        ..Default::default()
+    }))
+}
+
 /// Clear a person's stop. It never merges by itself: the caller arms the
 /// gate, which evaluates every condition again on the PR's current head.
 /// The state becomes `paused` (any CI or review event wakes it), so even a

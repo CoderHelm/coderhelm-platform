@@ -963,6 +963,7 @@ pub fn ticket_of_run(
         team_instructions: String::new(),
         coder_learning: String::new(),
         person_direction: None,
+        words: Vec::new(),
         answers: Vec::new(),
         related: Vec::new(),
         new_run_id: Some(run_id.to_string()),

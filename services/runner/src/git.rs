@@ -778,6 +778,15 @@ pub fn snapshot_commit(repo: &Path, message: &str) -> Result<String, GitError> {
     r
 }
 
+/// Copies git's index with its time: git looks into a file written in the
+/// second the index was only when it sees that.
+pub fn copy_index(index: &Path, to: &Path) -> std::io::Result<()> {
+    let at = std::fs::metadata(index)?.modified()?;
+    std::fs::copy(index, to)?;
+    let copy = std::fs::File::options().write(true).open(to)?;
+    copy.set_modified(at)
+}
+
 /// A commit's message.
 pub fn message(worktree: &Path, commit: &str) -> Result<String, GitError> {
     out(worktree, &["log", "-1", "--format=%B", commit]).map(|s| s.trim().to_string())

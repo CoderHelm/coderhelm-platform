@@ -157,6 +157,67 @@ async fn a_run_says_why_nothing_changed_and_whether_it_waits_for_its_turn() {
     assert_eq!(waits, [false, false, false, true, false, true]);
 }
 
+/// A row says since when its round waits, not since when its run is there,
+/// and its place as the machine is offered them: what it can't take now has
+/// none and holds nobody up.
+#[tokio::test]
+async fn a_waiting_run_says_since_when_and_its_place() {
+    let (f, state) = setup().await;
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    let t = tables(&state);
+    let full = || runner_api::poll::PollRequest {
+        free_slots: 0,
+        ..beat()
+    };
+    poll(&state, &tok, full()).await;
+    let ids = ["RUNA", "RUNB", "RUNC", "RUND", "RUNE"];
+    for id in ids {
+        seed_run(&f, &state, id, id).await;
+        let sets = [
+            ("executor", text("local")),
+            ("local_state", text("queued")),
+            ("runner_machine", text("Priya's MacBook")),
+            ("created_at", text(&hence(-9))),
+        ];
+        t.set_run(TEAM, id, &sets).await.unwrap();
+    }
+    let made = |h: i64, of: &'static str| {
+        let t = tables(&state);
+        async move {
+            let mut w = t.work(TEAM, PRIYA, of).await.unwrap().unwrap();
+            w.created_at = hence(h);
+            w
+        }
+    };
+    let newer = made(-1, "RUNA").await;
+    t.put_work(&newer).await.unwrap();
+    let older = made(-2, "RUNB").await;
+    t.put_work(&older).await.unwrap();
+    // The newest of all, but on an open pull request.
+    let mut fix = made(0, "RUNC").await;
+    fix.follow_up = true;
+    t.put_work(&fix).await.unwrap();
+    // Older than the others: held back, and for another machine.
+    let mut held = made(-5, "RUND").await;
+    (held.fallback_at, held.hold_until) = (super::now() + 7200, super::now() + 3600);
+    t.put_work(&held).await.unwrap();
+    let mut there = made(-6, "RUNE").await;
+    there.target_device = "dev_other".into();
+    t.put_work(&there).await.unwrap();
+    let r = rows(&state, &tok, &ids.join(","), false).await;
+    let places: Vec<u64> = r.iter().map(|x| x["place"].as_u64().unwrap_or(0)).collect();
+    assert_eq!(places, [3, 2, 1, 0, 0], "{r:?}");
+    assert_eq!(r[0]["waits_since"], json!(newer.created_at));
+    assert_eq!(r[4]["waits_since"], json!(there.created_at));
+    assert_ne!(r[0]["waits_since"], r[0]["started_at"]);
+    // With room it is offered them in just this order.
+    let (_, v) = poll(&state, &tok, beat()).await;
+    assert_eq!(v["offers"][0]["run_id"], "RUNC", "{v}");
+    let r = rows(&state, &tok, "RUNA,RUNB,RUNC", false).await;
+    let places: Vec<u64> = r.iter().map(|x| x["place"].as_u64().unwrap_or(0)).collect();
+    assert_eq!(places, [2, 1, 0], "{r:?}");
+}
+
 async fn cancel(state: &AppState, tok: &str, run: &str) -> (StatusCode, Value) {
     read(steer::cancel(State(state.clone()), bearer(tok), Path(run.into())).await).await
 }
@@ -1589,4 +1650,229 @@ async fn an_older_run_is_found_by_its_ticket() {
     let has = |rows: &[Value]| rows.iter().any(|r| r["run_id"] == "RUN000");
     assert!(!has(&found(&state, &tok, "").await));
     assert!(has(&found(&state, &tok, "SHOP-77").await));
+}
+
+/// `words`, written before the run started, are on the run and in its brief.
+/// `before`: another machine had the round with them.
+async fn written_to(state: &crate::AppState, run: &str, words: &str, before: bool) {
+    use common::steer::{Message, Route, Source};
+    let t = tables(state);
+    let mut m = Message::new(PRIYA, "Priya Raman", Source::Page, words, Route::Carried);
+    let key = common::local_runs::store::Tables::blob_key(TEAM, run, 1, "brief");
+    let mut brief: runner_api::run::Brief = t.blob(&key).await.unwrap().unwrap();
+    let mut told = Vec::new();
+    common::steer::give(&mut told, std::slice::from_ref(&m), false);
+    brief.answers = told
+        .into_iter()
+        .map(|a| runner_api::run::Answered {
+            question: a.question,
+            answer: a.answer,
+        })
+        .collect();
+    t.put_blob(&key, &brief).await.unwrap();
+    if before {
+        m.picked_at = "2026-12-27T14:00:00Z".into();
+        m.picked_by = "local:other".into();
+    }
+    let kept = serde_json::to_string(&[m]).unwrap();
+    let sets = [(common::steer::FIELD, text(&kept))];
+    t.set_run(TEAM, run, &sets).await.unwrap();
+}
+
+/// A round starts again on a machine, from the work it sent before or without
+/// it: what was written to the run is there both times, and so is that an
+/// earlier round had it.
+#[tokio::test]
+async fn a_message_goes_along_with_and_without_the_sent_work() {
+    for again in [false, true] {
+        let run = format!("RUNV{}", u8::from(again));
+        let (f, state) = setup().await;
+        let (tok, _) = interrupted(&f, &state, &run).await;
+        let words = "Use the Total component";
+        written_to(&state, &run, words, true).await;
+        let t = tables(&state);
+        let mut w = t.work(TEAM, PRIYA, &run).await.unwrap().unwrap();
+        w.begin_again = again;
+        t.put_work(&w).await.unwrap();
+        let (_, v) = poll(&state, &tok, goes_on()).await;
+        let offer_id = v["offers"][0]["offer_id"].as_str().unwrap().to_string();
+        let claim = super::runner::claim(
+            State(state.clone()),
+            bearer(&tok),
+            Path(run.clone()),
+            Json(ClaimRequest { offer_id }),
+        );
+        let (code, c) = read(claim.await).await;
+        assert_eq!(code, StatusCode::OK, "{c}");
+        assert_eq!(c["sent"].is_object(), !again, "{c}");
+        let told = &c["brief"]["answers"][0];
+        assert_eq!(told["answer"], words, "{c}");
+        let said = told["question"].as_str().unwrap();
+        assert!(said.contains("An earlier round was given it too"), "{said}");
+        let runs = &state.config.runs_table_name;
+        let kept = common::steer::read(&state.dynamo, runs, TEAM, &run).await;
+        let kept = kept.unwrap().unwrap();
+        assert!(kept.len() == 1 && kept[0].unread(), "{kept:?}");
+    }
+}
+
+/// What a person wrote before the run started is in the machine's brief: the
+/// claim notes that this machine has it, a brief taken once more says so,
+/// and no beat gives it a second time.
+#[tokio::test]
+async fn a_claim_notes_what_was_written_before_the_run() {
+    for before in [false, true] {
+        let (f, state) = setup().await;
+        let (tok, _, device) = enrol(&state, "Priya's MacBook").await;
+        seed_run(&f, &state, "RUNW1", "SHOP-503").await;
+        f.store.put(
+            "main",
+            &[
+                ("pk", json!(TEAM)),
+                ("sk", json!("META")),
+                ("github_install_id", json!(7)),
+            ],
+        );
+        let words = "Use the Total component";
+        written_to(&state, "RUNW1", words, before).await;
+
+        let (_, v) = poll(&state, &tok, beat()).await;
+        let offer = v["offers"][0]["offer_id"].as_str().unwrap().to_string();
+        let claim = super::runner::claim(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUNW1".into()),
+            Json(ClaimRequest { offer_id: offer }),
+        );
+        let (code, c) = read(claim.await).await;
+        assert_eq!(code, StatusCode::OK, "{c}");
+        let told = &c["brief"]["answers"][0];
+        assert_eq!(told["answer"], words, "{c}");
+        let said = told["question"].as_str().unwrap();
+        assert_eq!(said.contains("An earlier round was given it too"), before);
+        let runs = &state.config.runs_table_name;
+        let kept = common::steer::read(&state.dynamo, runs, TEAM, "RUNW1").await;
+        let kept = kept.unwrap().unwrap();
+        let by = match before {
+            true => "local:other".to_string(),
+            false => format!("local:{device}"),
+        };
+        assert_eq!(kept[0].picked_by, by);
+        assert!(!kept[0].waiting() && kept[0].open());
+        assert!(kept[0].unread(), "taking the round is no work yet");
+    }
+}
+
+/// `coderhelm show` has what a run asked and `coderhelm answer` answers it
+/// as the machine's person, for a run in the cloud and one on a machine:
+/// the page's own path, once.
+#[tokio::test]
+async fn a_runs_questions_are_read_and_answered_from_the_terminal_once() {
+    let (f, state) = setup().await;
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    f.store.put(
+        "main",
+        &[
+            ("pk", json!(TEAM)),
+            ("sk", json!("META")),
+            ("github_install_id", json!(7)),
+        ],
+    );
+    let asked = json!({"questions": [
+        {"id": "q1", "question": "Which stores get the new total?", "why": "Each has its own page.",
+         "suggestions": ["Online only", "Every store"], "changes": "One page or three.",
+         "checked": ["pages/total.tsx is read by all three"], "evidence": ["pages/total.tsx:4"]},
+        {"id": "q2", "question": "Is tax shown?"}
+    ]});
+    let set = |id: &str, status: &str, more: &[(&str, Value)]| {
+        let mut all = vec![
+            ("repo", json!("larkspur/checkout")),
+            ("ticket_source", json!("jira")),
+            ("ticket_body", json!("Show it.")),
+            ("installation_id", json!(7)),
+            ("assignee_id", json!(PRIYA)),
+            ("questions", json!(asked.to_string())),
+        ];
+        all.extend(more.iter().cloned());
+        put_run(&f, id, status, &all);
+    };
+    let answer = |id: &'static str, given: Value| {
+        let (state, tok) = (state.clone(), tok.clone());
+        async move {
+            let post = serde_json::from_value(json!({ "answers": given })).unwrap();
+            read(steer::answer(State(state), bearer(&tok), Path(id.into()), Json(post)).await).await
+        }
+    };
+    let good = || json!([{"question_id": "q1", "answer": "Online only"}]);
+    set("RUNQ1", "needs_input", &[]);
+    set(
+        "RUNQ2",
+        "needs_input",
+        &[
+            ("executor", json!("local")),
+            ("runner_machine", json!("Priya's MacBook")),
+        ],
+    );
+    for id in ["RUNQ1", "RUNQ2"] {
+        let q = rows(&state, &tok, id, false).await[0]["questions"].clone();
+        assert_eq!(
+            q[0],
+            json!({"id": "q1", "question": "Which stores get the new total?",
+                "why": "Each has its own page.", "suggestions": ["Online only", "Every store"],
+                "changes": "One page or three.",
+                "checked": ["pages/total.tsx is read by all three"]})
+        );
+        assert_eq!((&q[1]["why"], &q[1]["checked"]), (&json!(""), &json!([])));
+        // Refused in words, and nothing goes on.
+        for bad in [
+            json!([]),
+            json!([{"question_id": "q1", "answer": " "}]),
+            json!([{"question_id": "q9", "answer": "Yes"}]),
+        ] {
+            let (s, v) = answer(id, bad).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+            assert!(!v["message"].as_str().unwrap().is_empty());
+        }
+        let (s, v) = answer(id, good()).await;
+        assert_eq!(
+            (s, &v["status"]),
+            (StatusCode::OK, &json!("continuing")),
+            "{v}"
+        );
+        let next = v["run_id"].as_str().unwrap();
+        assert!(!next.is_empty() && next != id);
+        // Kept as this person's, and only once.
+        let row = &rows(&state, &tok, id, false).await[0];
+        assert_eq!(row["status"], "retried");
+        assert!(row.get("questions").is_none(), "{row}");
+        let (s, v) = answer(id, good()).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    }
+    // The new run of each gets the answer, and gets it once.
+    let sent = f.store.sent();
+    let given = sent.iter().filter(|m| m.contains("Online only")).count();
+    assert_eq!(given, 2, "{sent:?}");
+    // Their own access: a role that can't start work can't answer.
+    set("RUNQ5", "needs_input", &[]);
+    super::tests::member(&f, PRIYA, "viewer", Some("priya-raman"), "active");
+    let (s, v) = answer("RUNQ5", good()).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    super::tests::member(&f, PRIYA, "member", Some("priya-raman"), "active");
+    // With a person, or no longer waiting: nothing to answer, and why.
+    set(
+        "RUNQ3",
+        "needs_input",
+        &[("local_state", json!("taken_over"))],
+    );
+    set("RUNQ4", "running", &[]);
+    for id in ["RUNQ3", "RUNQ4"] {
+        assert!(rows(&state, &tok, id, false).await[0]
+            .get("questions")
+            .is_none());
+        let (s, v) = answer(id, good()).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    }
+    // Not 404: the command reads that as an older server.
+    let (s, v) = answer("RUNNO", good()).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
 }

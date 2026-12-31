@@ -460,14 +460,14 @@ impl common::agent_policy::pause::Resender for SqsResender<'_> {
     }
 }
 
-/// A message that names a GitHub installation must name its team's stored
-/// one; anything else is dropped with a warning (see team_installation). A
+/// A message that names a GitHub installation must name one stored for its
+/// team; anything else is dropped with a warning (see team_installation). A
 /// failed read of the team is returned as an error so SQS retries it.
 async fn installation_is_teams_own(
     state: &WorkerState,
     raw: &serde_json::Value,
 ) -> Result<bool, Error> {
-    use team_installation::{claims, decide, single_team, stored_installation, Verdict};
+    use team_installation::{claims, decide, single_team, stored_installations, Verdict};
     let kind = raw.get("type").and_then(|t| t.as_str()).unwrap_or("");
     let (claimed, teams) = claims(raw);
     if claimed.is_empty() {
@@ -481,10 +481,12 @@ async fn installation_is_teams_own(
         }
     };
     let stored = match team {
-        Some(t) => stored_installation(&state.dynamo, &state.config.teams_table_name, t).await?,
-        None => None,
+        Some(t) => {
+            stored_installations(&state.dynamo, &state.config.teams_table_name, t, &claimed).await?
+        }
+        None => Vec::new(),
     };
-    match decide(&claimed, team, stored) {
+    match decide(&claimed, team, &stored) {
         Verdict::Allow => Ok(true),
         Verdict::Refuse(reason) => {
             warn!(

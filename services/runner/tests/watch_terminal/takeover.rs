@@ -116,6 +116,8 @@ fn fern_listed(name: &str, does: &str, more: Value, row: Value) -> Fern {
     git(&first, &["commit", "-q", "-m", "Add the saved list"]);
     let to = hub.to_string_lossy().to_string();
     git(&first, &["clone", "-q", "--bare", ".", &to]);
+    // As on GitHub: `main` is the default, whatever was checked out.
+    git(&hub, &["symbolic-ref", "HEAD", "refs/heads/main"]);
     for k in ["allowFilter", "allowAnySHA1InWant"] {
         git(&hub, &["config", &format!("uploadpack.{k}"), "true"]);
     }
@@ -256,7 +258,9 @@ fn taken_over_worked_on_and_given_back() {
     ] {
         has(&s, l);
     }
-    answer(&mut t, "Keep the icon");
+    // Corrected in its middle, and a line break in a paste sends nothing.
+    answer(&mut t, "Keep icn");
+    t.press("\x1b[Do\x1b[1;3D\x1b[200~the\n\x1b[201~");
     t.shows("(optional): Keep the icon");
     t.press("\r");
     let s = t.ends();
@@ -984,7 +988,7 @@ fn a_git_without_a_name_asks_once() {
     picture(&s);
     f.still_theirs();
     answer(&mut t, &"\x7f".repeat(20));
-    t.press("Priya Raman\rpriya\r");
+    t.press("Priy Raman\x1bb\x1b[Da\rpriya\r");
     t.shows("Type the whole email address");
     t.press("@fernway.test\r");
     has(&t.ends(), "is back with CoderHelm");

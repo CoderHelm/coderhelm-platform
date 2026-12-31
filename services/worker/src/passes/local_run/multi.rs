@@ -325,7 +325,10 @@ async fn offer(
         repo: own.repo.clone(),
         base_branch: own.base_branch.clone(),
         base_sha: own.base_sha.clone(),
-        plan_summary: common::truncate_str(&plan.proposal, 4000).to_string(),
+        plan_summary: common::steer::plan_summary(
+            &msg.answers,
+            common::truncate_str(&plan.proposal, 4000),
+        ),
         plan: own.plan.clone(),
         fix: None,
         answers: msg

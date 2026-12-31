@@ -7,6 +7,8 @@
 //!   watch, `coderhelm cancel`).
 //! - `POST /api/runner/runs/{run_id}/retry`: tries a run again
 //!   (`coderhelm retry`).
+//! - `POST /api/runner/runs/{run_id}/answer`: answers a run's questions
+//!   (`coderhelm answer`).
 //! - `POST /api/runner/start`: starts a ticket on this machine.
 //! - `POST /api/runner/runs/{run_id}/say`: `coderhelm say` and the lines
 //!   typed in `coderhelm attach`, as the machine's person
@@ -28,8 +30,8 @@ use axum::{Extension, Json};
 use common::dynamo_projection::Projection;
 use common::steer::{self, Source};
 use runner_api::steer::{
-    CancelAnswer, Conversation, RetryAnswer, RetryPost, RunRow, RunRows, SayAnswer, SayPost,
-    StartAnswer, StartPost, Taken,
+    AnswerDone, AnswerPost, CancelAnswer, Conversation, RetryAnswer, RetryPost, RunQuestion,
+    RunRow, RunRows, SayAnswer, SayPost, StartAnswer, StartPost, Taken,
 };
 use runner_api::ErrorCode;
 
@@ -104,7 +106,7 @@ fn typed(active: Option<&str>) -> bool {
 }
 
 /// The fields a [`RunRow`] is made of.
-pub(crate) const ROW_FIELDS: [&str; 37] = [
+pub(crate) const ROW_FIELDS: [&str; 38] = [
     "run_id",
     "status",
     "ticket_id",
@@ -142,6 +144,7 @@ pub(crate) const ROW_FIELDS: [&str; 37] = [
     "local_round_kind",
     common::local_runs::given::PLAN_BRANCH,
     "plan_state",
+    common::run_questions::FIELD_QUESTIONS,
 ];
 
 type Item = std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue>;
@@ -151,6 +154,29 @@ fn text(i: &Item, k: &str) -> String {
         .and_then(|v| v.as_s().ok())
         .cloned()
         .unwrap_or_default()
+}
+
+/// What can be answered on a run now: nothing once it goes on, or while a
+/// person has it.
+fn questions_of(i: &Item, status: &str) -> Vec<RunQuestion> {
+    use crate::routes::{api::run_asked, run_answer};
+    let asked = run_asked(i).map(|a| a.questions).unwrap_or_default();
+    if run_answer::not_answerable(status, !asked.is_empty()).is_some()
+        || run_answer::person_has(i).is_some()
+    {
+        return Vec::new();
+    }
+    asked
+        .into_iter()
+        .map(|q| RunQuestion {
+            id: q.id,
+            question: q.question,
+            why: q.why,
+            suggestions: q.suggestions,
+            changes: q.changes,
+            checked: q.checked,
+        })
+        .collect()
 }
 
 /// One run as the terminal lists it.
@@ -241,6 +267,10 @@ fn row_of(i: &Item, person: &str) -> RunRow {
         queued,
         can_retry: crate::routes::api::RETRIED_FROM.contains(&status.as_str()),
         can_move: mine && move_run::may_move(&rec, &status, move_run::MoveTo::Assignee).is_ok(),
+        questions: questions_of(i, &status),
+        // Said by `team_runs`, which knows who asks.
+        waits_since: String::new(),
+        place: 0,
         status,
     }
 }
@@ -364,6 +394,19 @@ pub async fn team_runs(
     match named(&state, team, &ids).await {
         Ok(items) => runs.extend(items.iter().map(|i| row_of(i, person))),
         Err(e) => return unread(e),
+    }
+    if runs.iter().any(|r| r.queued && r.status == "running") {
+        match super::runner::line_of(&state, &c).await {
+            Ok(line) => {
+                for r in runs.iter_mut().filter(|r| r.queued) {
+                    if let Some((since, place)) = line.get(&r.run_id) {
+                        (r.waits_since, r.place) = (since.clone(), *place);
+                    }
+                }
+            }
+            // The rows are right without it: they only say less.
+            Err(e) => tracing::warn!(error = %e, "Waiting rounds not read for a terminal"),
+        }
     }
     ok(RunRows { runs })
 }
@@ -559,6 +602,50 @@ pub async fn retry(
             ErrorCode::Invalid,
             "This run can't be tried again: it still works, it was tried again already, or its work is done.",
         ),
+    }
+}
+
+/// `POST /api/runner/runs/{run_id}/answer`: answers a run's questions, as
+/// the run page does and checked the same way.
+#[utoipa::path(post, path = "/api/runner/runs/{run_id}/answer", tag = "Runner", request_body = AnswerPost,
+    params(("run_id" = String, Path)),
+    responses((status = 200, body = AnswerDone), (status = 400, body = runner_api::ErrorBody),
+        (status = 403, body = runner_api::ErrorBody), (status = 409, body = runner_api::ErrorBody),
+        (status = 429, body = runner_api::ErrorBody)))]
+pub async fn answer(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+    Json(req): Json<AnswerPost>,
+) -> Response {
+    use crate::routes::run_answer;
+    let c = match caller(&state, &headers).await {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
+    let body = run_answer::AnswerRun {
+        answers: req
+            .answers
+            .into_iter()
+            .map(|a| run_answer::GivenAnswer {
+                question_id: a.question_id,
+                answer: a.answer,
+            })
+            .collect(),
+    };
+    match run_answer::answer(&state, &c.member, &run_id, body).await {
+        Ok(a) => ok(AnswerDone {
+            status: a.status,
+            run_id: a.run_id,
+        }),
+        // A machine reads 404 as a server from before this command.
+        Err((StatusCode::NOT_FOUND, _)) => fail(
+            StatusCode::CONFLICT,
+            ErrorCode::Invalid,
+            "Your team has no run with this id.",
+        ),
+        Err(r) => refused(r),
     }
 }
 

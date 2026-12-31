@@ -364,6 +364,104 @@ pub fn branch_moved_by(method: &str, path: &str, body: &[u8]) -> Option<(String,
     (!branch.is_empty()).then(|| (owner.to_string(), repo.to_string(), branch))
 }
 
+/// Where a request writes on GitHub.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Written {
+    Branch {
+        owner: String,
+        repo: String,
+        branch: String,
+    },
+    /// Some branch the request doesn't name (GitHub then takes the default
+    /// one), or that can't be told.
+    Unnamed,
+}
+
+/// GraphQL changes that write a branch. CoderHelm sends none of them.
+const REF_MUTATIONS: &[&str] = &[
+    "createCommitOnBranch",
+    "createRef",
+    "deleteRef",
+    "mergeBranch",
+    "updatePullRequestBranch",
+    "updateRef",
+];
+
+/// The branch a request creates, moves, writes to, renames or deletes, by
+/// any of GitHub's ways. `None` for every other request; merging a pull
+/// request is one of those, it has its own rules.
+pub(crate) fn branch_written_by(method: &str, path: &str, body: &[u8]) -> Option<Written> {
+    if !matches!(method, "POST" | "PATCH" | "PUT" | "DELETE") {
+        return None;
+    }
+    if path == "/graphql" {
+        // The query only: its variables may be somebody's words.
+        let query = serde_json::from_slice::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| v["query"].as_str().map(String::from))
+            .unwrap_or_else(|| String::from_utf8_lossy(body).into_owned());
+        return REF_MUTATIONS
+            .iter()
+            .any(|m| query.contains(m))
+            .then_some(Written::Unnamed);
+    }
+    let mut parts = path.strip_prefix("/repos/")?.splitn(3, '/');
+    let (owner, repo, tail) = (parts.next()?, parts.next()?, parts.next()?);
+    let field = |k: &str| {
+        let v = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+        v[k].as_str().map(String::from)
+    };
+    // These two take a full ref too.
+    let short = |b: String| {
+        let b = b.strip_prefix("refs/").unwrap_or(&b);
+        b.strip_prefix("heads/").unwrap_or(b).to_string()
+    };
+    let plain = |b: &str| urlencoding::decode(b).ok().map(|b| b.into_owned());
+    let branch = if let Some(name) = tail.strip_prefix("git/refs/") {
+        let name = plain(name)?;
+        Some(name.strip_prefix("heads/")?.to_string())
+    } else if tail == "git/refs" {
+        match field("ref") {
+            Some(r) => Some(r.strip_prefix("refs/heads/")?.to_string()),
+            None => None,
+        }
+    } else if tail.starts_with("contents/") || tail == "merge-upstream" {
+        field("branch").map(short)
+    } else if tail == "merges" {
+        field("base").map(short)
+    } else if let Some(b) = tail
+        .strip_prefix("branches/")
+        .and_then(|b| b.strip_suffix("/rename"))
+    {
+        plain(b)
+    } else if tail.starts_with("pulls/") && tail.ends_with("/update-branch") {
+        None
+    } else {
+        return None;
+    };
+    Some(match branch.filter(|b| !b.is_empty()) {
+        Some(branch) => Written::Branch {
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+            branch,
+        },
+        None => Written::Unnamed,
+    })
+}
+
+/// A write that wasn't sent: it goes to the repository's default branch, or
+/// nothing says it doesn't.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotToDefault(String);
+
+impl std::fmt::Display for NotToDefault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotToDefault {}
+
 static BUDGETS: std::sync::LazyLock<Mutex<HashMap<u64, Budget>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -1028,6 +1126,9 @@ pub struct GitHubClient {
     /// The commits CoderHelm wrote from its machines' work, as the run names
     /// them ([`Self::set_own_commits`]).
     own_commits: Mutex<Vec<common::local_runs::landing::Own>>,
+    /// Who may approve ([`Self::may_approve`]), by repository, login and
+    /// commit.
+    approvers: tokio::sync::Mutex<HashMap<String, bool>>,
     /// A person asked for the round now writing: their ask is their answer,
     /// so their own lines may change ([`Self::set_person_asked`]).
     person_asked: std::sync::atomic::AtomicBool,
@@ -1041,6 +1142,9 @@ pub struct GitHubClient {
     /// A CI workflow may be written: only the setup pull request a person
     /// asked for ([`Self::allow_workflow_writes`]).
     workflow_writes: std::sync::atomic::AtomicBool,
+    /// Each repository's default branch ("owner/repo"), read once
+    /// ([`Self::never_the_default`]).
+    defaults: Mutex<HashMap<String, String>>,
     /// The person's pull request the round this client was made in works on
     /// (`clients::kept`): what it may push there.
     kept: Option<std::sync::Arc<super::kept::Kept>>,
@@ -1266,11 +1370,13 @@ impl GitHubClient {
             validators: Mutex::new(None),
             person_edits: tokio::sync::Mutex::new(HashMap::new()),
             own_commits: Mutex::new(Vec::new()),
+            approvers: Default::default(),
             person_asked: std::sync::atomic::AtomicBool::new(false),
             hold: Mutex::new(None),
             green_fixes: Default::default(),
             person_kept: Mutex::new(HashMap::new()),
             workflow_writes: std::sync::atomic::AtomicBool::new(false),
+            defaults: Mutex::new(HashMap::new()),
             kept: super::kept::current(),
         })
     }
@@ -1968,6 +2074,89 @@ impl GitHubClient {
         ])
     }
 
+    /// Refuses a write to the repository's default branch, and one that
+    /// can't be told from it. CoderHelm's work gets there by a pull request
+    /// that is merged, and by nothing else.
+    async fn never_the_default(
+        &self,
+        to: Written,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let refused = |why: String| -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            tracing::warn!(%why, "A write to a branch wasn't sent");
+            Err(Box::new(NotToDefault(why)))
+        };
+        let Written::Branch {
+            owner,
+            repo,
+            branch,
+        } = to
+        else {
+            return refused("the write names no branch, so it wasn't sent".into());
+        };
+        let default = match self.default_once(&owner, &repo).await {
+            Ok(Some(d)) => d,
+            Ok(None) => {
+                return refused(format!(
+                    "GitHub names no default branch for {owner}/{repo}, so nothing was written to `{branch}`"
+                ))
+            }
+            // "Not found" is about the repository here, never the branch.
+            Err(e) if is_not_found(&*e) => {
+                return refused(format!(
+                    "{owner}/{repo} couldn't be read, so nothing was written to `{branch}`"
+                ))
+            }
+            Err(e) => return Err(e),
+        };
+        if branch == default {
+            return refused(format!(
+                "`{branch}` is {owner}/{repo}'s default branch, and CoderHelm never writes to it"
+            ));
+        }
+        Ok(())
+    }
+
+    /// The default branch as GitHub names it, asked once per repository.
+    /// Boxed: the read goes out through [`Self::send_tracked`] too.
+    fn default_once<'a>(
+        &'a self,
+        owner: &'a str,
+        repo: &'a str,
+    ) -> futures::future::BoxFuture<
+        'a,
+        Result<Option<String>, Box<dyn std::error::Error + Send + Sync>>,
+    > {
+        Box::pin(async move {
+            let key = format!("{owner}/{repo}").to_ascii_lowercase();
+            let known = self.defaults.lock().ok().and_then(|d| d.get(&key).cloned());
+            if known.is_some() {
+                return Ok(known);
+            }
+            let v = self
+                .get(&format!("{API_BASE}/repos/{owner}/{repo}"))
+                .await?;
+            let named = v["default_branch"].as_str().filter(|b| !b.is_empty());
+            if let (Some(b), Ok(mut d)) = (named, self.defaults.lock()) {
+                d.insert(key, b.to_string());
+            }
+            Ok(named.map(String::from))
+        })
+    }
+
+    /// Whether `branch` is the repository's default branch. An answer
+    /// without one is an error.
+    pub(crate) async fn is_default_branch(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        match self.default_once(owner, repo).await? {
+            Some(d) => Ok(d == branch),
+            None => Err(format!("GitHub names no default branch for {owner}/{repo}").into()),
+        }
+    }
+
     /// Sends a request made with the installation's token: the one place
     /// every request leaves. It is counted under who made it, the budget
     /// its response reports is recorded, and it isn't sent at all when the
@@ -1993,6 +2182,12 @@ impl GitHubClient {
             if !common::run_stop::write_allowed(r.method().as_str(), r.url().path()) {
                 tracing::info!(method = %r.method(), path = %r.url().path(), "The run was cancelled: this write is not sent");
                 return Err(Box::new(common::run_stop::RunStopped));
+            }
+        }
+        if let Some(r) = &built {
+            let body = r.body().and_then(|b| b.as_bytes()).unwrap_or_default();
+            if let Some(to) = branch_written_by(r.method().as_str(), r.url().path(), body) {
+                self.never_the_default(to).await?;
             }
         }
         let moving = built.as_ref().and_then(|r| {
@@ -5570,7 +5765,7 @@ impl GitHubClient {
     pub async fn can_read(&self, owner: &str, repo: &str, login: &str) -> bool {
         let valid = !login.is_empty()
             && login.len() <= 39
-            && login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+            && login.chars().all(crate::passes::local_run::is_login_char);
         if !valid {
             return false;
         }
@@ -5606,7 +5801,7 @@ impl GitHubClient {
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
         let valid = !login.is_empty()
             && login.len() <= 39
-            && login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+            && login.chars().all(crate::passes::local_run::is_login_char);
         if !valid {
             return Ok(false);
         }
@@ -5616,6 +5811,25 @@ impl GitHubClient {
             Err(e) if is_not_found(e.as_ref()) => Ok(false),
             Err(e) => Err(e),
         }
+    }
+
+    /// Whether an approval by `login` counts: they can write to the
+    /// repository. Asked once for each commit, and again right before a merge.
+    pub async fn may_approve(
+        &self,
+        owner: &str,
+        repo: &str,
+        login: &str,
+        sha: &str,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let key = format!("{owner}/{repo} {login} {sha}");
+        let mut known = self.approvers.lock().await;
+        if let Some(may) = known.get(&key) {
+            return Ok(*may);
+        }
+        let may = self.write_access(owner, repo, login).await?;
+        known.insert(key, may);
+        Ok(may)
     }
 
     /// The commits on a pull request (first 100).
@@ -5828,6 +6042,9 @@ impl GitHubClient {
     /// `judged_base`: the base tip the gate judged unable to change this
     /// head's build (`passes::base_change::judge`), or `None`. A moved base
     /// merges only when its tip is still exactly that commit.
+    ///
+    /// `writers`: whose machines wrote some of it. Somebody else approved it.
+    #[allow(clippy::too_many_arguments)]
     pub async fn merge_pull_request(
         &self,
         owner: &str,
@@ -5836,6 +6053,7 @@ impl GitHubClient {
         sha: &str,
         merge_method: &str,
         judged_base: Option<&str>,
+        writers: &[String],
     ) -> Result<MergeOutcome, Box<dyn std::error::Error + Send + Sync>> {
         if self.is_kept_pr(owner, repo, pr_number) {
             return Err(
@@ -5844,6 +6062,8 @@ impl GitHubClient {
             );
         }
         let pr = self.get_pull_request(owner, repo, pr_number).await?;
+        // Who can write here is asked again too.
+        self.approvers.lock().await.clear();
         // First of all, a person approved what CoderHelm or another app
         // wrote, whoever asks for this merge.
         if crate::passes::review_actions::lacks_person(self, owner, repo, &pr, sha).await? {
@@ -5881,6 +6101,11 @@ impl GitHubClient {
                 )
                 .into());
             }
+        }
+        if crate::passes::review_actions::lacks_somebody_else(self, owner, repo, &pr, sha, writers)
+            .await?
+        {
+            return Ok(MergeOutcome::NeedsPerson);
         }
         let url = format!("{API_BASE}/repos/{owner}/{repo}/pulls/{pr_number}/merge");
         let headers = self.auth_headers().await?;
@@ -5936,13 +6161,15 @@ impl GitHubClient {
     /// GitHub refuses a head that moved). The queue then tests the PR merged
     /// with the base and the entries ahead of it, and merges it when those
     /// checks pass. `Queued` when it is in the queue (already, or now); the
-    /// customer details guard holds it like any merge.
+    /// customer details guard holds it like any merge. `writers`: as for
+    /// [`Self::merge_pull_request`].
     pub async fn enqueue_pull_request(
         &self,
         owner: &str,
         repo: &str,
         pr_number: u64,
         sha: &str,
+        writers: &[String],
     ) -> Result<MergeOutcome, Box<dyn std::error::Error + Send + Sync>> {
         if self.is_kept_pr(owner, repo, pr_number) {
             return Err(
@@ -5951,6 +6178,8 @@ impl GitHubClient {
             );
         }
         let pr = self.get_pull_request(owner, repo, pr_number).await?;
+        // Who can write here is asked again too.
+        self.approvers.lock().await.clear();
         // First of all, a person approved what CoderHelm or another app
         // wrote, whoever asks for this merge.
         if crate::passes::review_actions::lacks_person(self, owner, repo, &pr, sha).await? {
@@ -5968,6 +6197,11 @@ impl GitHubClient {
             .as_str()
             .filter(|s| !s.is_empty())
             .ok_or("the pull request has no node id")?;
+        if crate::passes::review_actions::lacks_somebody_else(self, owner, repo, &pr, sha, writers)
+            .await?
+        {
+            return Ok(MergeOutcome::NeedsPerson);
+        }
         let v = self
             .post(
                 &format!("{API_BASE}/graphql"),
@@ -5978,6 +6212,26 @@ impl GitHubClient {
             )
             .await?;
         Ok(common::merge_standing::enqueue_outcome(&v).into())
+    }
+
+    /// Takes a PR (`id`: its node id) out of the merge queue it is in.
+    pub async fn dequeue_pull_request(
+        &self,
+        id: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let v = self
+            .post(
+                &format!("{API_BASE}/graphql"),
+                &serde_json::json!({
+                    "query": "mutation($id:ID!){ dequeuePullRequest(input:{id:$id}){ mergeQueueEntry{ state } } }",
+                    "variables": { "id": id },
+                }),
+            )
+            .await?;
+        match v["errors"].as_array().filter(|e| !e.is_empty()) {
+            Some(e) => Err(format!("GitHub didn't take it out of the merge queue: {e:?}").into()),
+            None => Ok(()),
+        }
     }
 
     /// The PR's place in its base branch's merge queue, and the reason it
@@ -5993,7 +6247,7 @@ impl GitHubClient {
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let (data, _errors) = self
             .graphql_read_partial(
-                "query($owner:String!,$name:String!,$pr:Int!){ repository(owner:$owner,name:$name){ pullRequest(number:$pr){ merged headRefOid mergeQueueEntry{ state position headCommit{ oid } } timelineItems(last:1, itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT]){ nodes{ ... on RemovedFromMergeQueueEvent{ reason createdAt beforeCommit{ oid } } } } } } }",
+                "query($owner:String!,$name:String!,$pr:Int!){ repository(owner:$owner,name:$name){ pullRequest(number:$pr){ id merged headRefOid mergeQueueEntry{ state position headCommit{ oid } } timelineItems(last:1, itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT]){ nodes{ ... on RemovedFromMergeQueueEvent{ reason createdAt beforeCommit{ oid } } } } } } }",
                 serde_json::json!({ "owner": owner, "name": repo, "pr": pr_number }),
             )
             .await?;
@@ -6294,7 +6548,7 @@ impl GitHubClient {
         for _ in 0..10 {
             let data = self
                 .graphql_read(
-                    "query($owner:String!,$name:String!,$pr:Int!,$after:String){ repository(owner:$owner,name:$name){ pullRequest(number:$pr){ reviewThreads(first:100, after:$after){ pageInfo{ hasNextPage endCursor } nodes{ id isResolved isOutdated line originalLine path comments(first:50){ nodes{ id url isMinimized body author{ login } pullRequestReview{ databaseId } } } } } } } }",
+                    "query($owner:String!,$name:String!,$pr:Int!,$after:String){ repository(owner:$owner,name:$name){ pullRequest(number:$pr){ reviewThreads(first:100, after:$after){ pageInfo{ hasNextPage endCursor } nodes{ id isResolved isOutdated line originalLine path comments(first:50){ nodes{ id url isMinimized body author{ login __typename } pullRequestReview{ databaseId } } } } } } } }",
                     serde_json::json!({ "owner": owner, "name": repo, "pr": pr_number, "after": cursor }),
                 )
                 .await?;
@@ -7023,7 +7277,21 @@ impl GitHubClient {
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let url =
             format!("{API_BASE}/repos/{owner}/{repo}/commits/{git_ref}/check-runs?per_page=100");
-        self.get(&url).await
+        let mut all = self.get(&url).await?;
+        // GitHub lists 100 at a time, and at most 1,000.
+        for page in 2..=10 {
+            let listed = all["check_runs"].as_array().map_or(0, Vec::len);
+            if listed < (page - 1) * 100 {
+                break;
+            }
+            let mut more = self.get(&format!("{url}&page={page}")).await?;
+            let more = more["check_runs"].as_array_mut().map(std::mem::take);
+            let more = more.ok_or("GitHub's list of checks couldn't be read")?;
+            if let Some(runs) = all["check_runs"].as_array_mut() {
+                runs.extend(more);
+            }
+        }
+        Ok(all)
     }
 
     /// Create a check run on `head_sha` (needs the app's checks:write
@@ -7192,6 +7460,27 @@ impl GitHubClient {
         self.get(&url).await
     }
 
+    /// The first open pull request that merges into `branch`.
+    pub(crate) async fn open_pull_into(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+    ) -> Result<Option<u64>, Box<dyn std::error::Error + Send + Sync>> {
+        let url = format!(
+            "{API_BASE}/repos/{owner}/{repo}/pulls?state=open&base={}&per_page=1",
+            urlencoding::encode(branch)
+        );
+        let data = self.get(&url).await?;
+        let Some(open) = data.as_array() else {
+            return Err("GitHub's list of pull requests isn't one".into());
+        };
+        let into = open
+            .iter()
+            .find(|p| p["base"]["ref"].as_str() == Some(branch));
+        Ok(into.map(|p| p["number"].as_u64().unwrap_or(0)))
+    }
+
     /// Find an open PR for a specific head branch. Returns None if no open PR exists.
     pub async fn find_open_pr_for_branch(
         &self,
@@ -7223,6 +7512,65 @@ impl GitHubClient {
             .as_array()
             .cloned()
             .unwrap_or_default())
+    }
+
+    /// The commits on `branch` made since `since` (Unix seconds), by their
+    /// sha: the newest thousand at most.
+    pub async fn commits_since(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        since: i64,
+    ) -> Result<std::collections::HashSet<String>, Box<dyn std::error::Error + Send + Sync>> {
+        let at = urlencoding::encode(branch);
+        let since = chrono::DateTime::from_timestamp(since, 0).ok_or("no such time")?;
+        let since = since.format("%Y-%m-%dT%H:%M:%SZ");
+        let mut all = std::collections::HashSet::new();
+        for page in 1..=10 {
+            let url = format!(
+                "{API_BASE}/repos/{owner}/{repo}/commits?sha={at}&since={since}&per_page=100&page={page}"
+            );
+            let read = self.get(&url).await?;
+            let commits = read.as_array().ok_or("GitHub listed no commits")?;
+            let shas = commits.iter().filter_map(|c| c["sha"].as_str());
+            all.extend(shas.map(str::to_string));
+            if commits.len() < 100 {
+                break;
+            }
+        }
+        Ok(all)
+    }
+
+    /// The pull requests that merged into `branch` since `since` (Unix
+    /// seconds), all of them, as GitHub lists them.
+    pub async fn pulls_merged_into(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        since: i64,
+    ) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>> {
+        let base = urlencoding::encode(branch);
+        let before = |v: &serde_json::Value| {
+            let at = v.as_str().map(chrono::DateTime::parse_from_rfc3339);
+            matches!(at, Some(Ok(at)) if at.timestamp() < since)
+        };
+        let mut merged = Vec::new();
+        for page in 1.. {
+            let url = format!(
+                "{API_BASE}/repos/{owner}/{repo}/pulls?state=closed&base={base}&sort=updated&direction=desc&per_page=100&page={page}"
+            );
+            let read = self.get(&url).await?;
+            let pulls = read.as_array().ok_or("GitHub listed no pull requests")?;
+            let of = pulls.iter().filter(|p| p["merged_at"].is_string());
+            merged.extend(of.filter(|p| !before(&p["merged_at"])).cloned());
+            let last = pulls.last().is_none_or(|p| before(&p["updated_at"]));
+            if last || pulls.len() < 100 {
+                break;
+            }
+        }
+        Ok(merged)
     }
 
     /// List the files changed between base and head (compare API). The
@@ -7871,6 +8219,32 @@ impl GitHubClient {
             .unwrap_or_default())
     }
 
+    /// The runs of one workflow (by its file name) created since `since`
+    /// (RFC 3339) that succeeded, newest first: on `branch`, or on any branch
+    /// or tag when it is empty.
+    pub async fn list_passed_runs_since(
+        &self,
+        owner: &str,
+        repo: &str,
+        workflow_file: &str,
+        branch: &str,
+        since: &str,
+    ) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>> {
+        let on = match branch {
+            "" => String::new(),
+            b => format!("&branch={}", urlencoding::encode(b)),
+        };
+        let url = format!(
+            "{API_BASE}/repos/{owner}/{repo}/actions/workflows/{}/runs?status=success{on}&created={}&per_page=100",
+            urlencoding::encode(workflow_file),
+            urlencoding::encode(&format!(">={since}"))
+        );
+        Ok(self.get(&url).await?["workflow_runs"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default())
+    }
+
     /// Runs a whole workflow run again (every job, so a skipped one is
     /// evaluated again).
     pub async fn rerun_workflow_run(
@@ -7899,6 +8273,51 @@ impl GitHubClient {
             urlencoding::encode(branch)
         ))
         .await
+    }
+
+    /// A ruleset, with the branches it is for. One of the organization is
+    /// found through the repository too.
+    pub(crate) async fn ruleset(
+        &self,
+        owner: &str,
+        repo: &str,
+        id: u64,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        self.get(&format!("{API_BASE}/repos/{owner}/{repo}/rulesets/{id}"))
+            .await
+    }
+
+    /// A branch as GitHub describes it, `None` when it isn't there.
+    pub(crate) async fn branch_read(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+    ) -> Result<Option<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>> {
+        let name = urlencoding::encode(branch);
+        let url = format!("{API_BASE}/repos/{owner}/{repo}/branches/{name}");
+        match self.get(&url).await {
+            Err(e) if is_not_found(&*e) => Ok(None),
+            other => other.map(Some),
+        }
+    }
+
+    /// The classic protection rule that covers a branch, with the pattern
+    /// it is written for. Null when there is none; an error when the app
+    /// may not read it.
+    pub(crate) async fn classic_rule(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        let data = self
+            .graphql_read(
+                "query($owner:String!,$name:String!,$ref:String!){ repository(owner:$owner,name:$name){ ref(qualifiedName:$ref){ branchProtectionRule{ pattern requiresApprovingReviews restrictsPushes lockBranch } } } }",
+                serde_json::json!({ "owner": owner, "name": repo, "ref": format!("refs/heads/{branch}") }),
+            )
+            .await?;
+        Ok(data["repository"]["ref"]["branchProtectionRule"].clone())
     }
 
     /// Classic branch protection of a branch (needs read access to
@@ -9241,6 +9660,78 @@ mod body_limit_tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn every_way_to_write_a_branch_names_it() {
+        let w = |m: &str, p: &str, b: &str| branch_written_by(m, p, b.as_bytes());
+        let on = |b: &str| {
+            Some(Written::Branch {
+                owner: "acme".into(),
+                repo: "site".into(),
+                branch: b.into(),
+            })
+        };
+        for (m, p, b) in [
+            (
+                "PATCH",
+                "git/refs/heads/main",
+                r#"{"sha":"a","force":true}"#,
+            ),
+            ("PATCH", "git/refs/heads/m%61in", r#"{"sha":"a"}"#),
+            ("DELETE", "git/refs/heads/main", ""),
+            ("POST", "git/refs", r#"{"ref":"refs/heads/main","sha":"a"}"#),
+            ("PUT", "contents/a.txt", r#"{"branch":"main"}"#),
+            ("DELETE", "contents/a.txt", r#"{"branch":"main"}"#),
+            ("POST", "merges", r#"{"base":"main","head":"x"}"#),
+            ("POST", "merge-upstream", r#"{"branch":"main"}"#),
+            ("PUT", "contents/a.txt", r#"{"branch":"refs/heads/main"}"#),
+            ("POST", "merges", r#"{"base":"refs/heads/main","head":"x"}"#),
+            ("POST", "branches/main/rename", r#"{"new_name":"x"}"#),
+        ] {
+            let path = format!("/repos/acme/site/{p}");
+            assert_eq!(w(m, &path, b), on("main"), "{m} {p}");
+        }
+        assert_eq!(
+            w("PATCH", "/repos/acme/site/git/refs/heads/fix%2Fa", ""),
+            on("fix/a")
+        );
+        // GitHub takes the default branch where none is named.
+        for (m, p, b) in [
+            ("PUT", "/repos/acme/site/contents/a.txt", "{}"),
+            ("POST", "/repos/acme/site/git/refs", ""),
+            ("PUT", "/repos/acme/site/pulls/7/update-branch", ""),
+            (
+                "POST",
+                "/graphql",
+                r#"{"query":"mutation { createCommitOnBranch(input: $i) { clientMutationId } }"}"#,
+            ),
+        ] {
+            assert_eq!(w(m, p, b), Some(Written::Unnamed), "{m} {p}");
+        }
+        for (m, p, b) in [
+            ("GET", "/repos/acme/site/git/refs/heads/main", ""),
+            (
+                "POST",
+                "/repos/acme/site/git/refs",
+                r#"{"ref":"refs/tags/v1"}"#,
+            ),
+            ("PATCH", "/repos/acme/site/git/refs/coderhelm/kept", ""),
+            ("PUT", "/repos/acme/site/pulls/7/merge", r#"{"sha":"a"}"#),
+            ("POST", "/repos/acme/site/git/commits", "{}"),
+            (
+                "POST",
+                "/graphql",
+                r#"{"query":"mutation { resolveReviewThread }"}"#,
+            ),
+            (
+                "POST",
+                "/graphql",
+                r#"{"query":"query { viewer }","variables":{"q":"updateRef"}}"#,
+            ),
+        ] {
+            assert_eq!(w(m, p, b), None, "{m} {p}");
+        }
     }
 
     /// Every method that writes a body sends it through `post`, `patch` or

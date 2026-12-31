@@ -85,6 +85,8 @@ pub trait Cover: Send + Sync {
         onto_pr: u64,
         message: &str,
     ) -> Result<Rebuilt, String>;
+    /// The runs of pull request `number` say whose work this run's is.
+    async fn brings_along(&self, number: u64) -> Result<(), String>;
     /// Moves `branch` forward from `lease` to `to` (never forced).
     async fn raw_fast_forward(&self, branch: &str, lease: &str, to: &str) -> Result<bool, Error>;
     async fn raw_set_body(&self, number: u64, body: &str) -> Result<(), Error>;
@@ -324,6 +326,8 @@ async fn carry<C: Cover>(
         }
         other => return Err(format!("GitHub compared the branches as \"{other}\"")),
     };
+    let told = c.brings_along(n).await;
+    told.map_err(|e| format!("whose work it is couldn't be written down ({e})"))?;
     own.fast_forward(c, &tip).await.map_err(|r| r.say(n))?;
     Ok(Some(Carried {
         branch: onto,
@@ -401,6 +405,8 @@ pub struct GhCover<'a> {
     pub state: &'a WorkerState,
     pub github: &'a GitHubClient,
     pub team_id: &'a str,
+    /// The run whose work is carried over.
+    pub run_id: &'a str,
     pub owner: &'a str,
     pub repo: &'a str,
     /// Merges a file both branches changed; without one, such a file stops
@@ -532,6 +538,9 @@ impl Cover for GhCover<'_> {
     ) -> Result<Rebuilt, String> {
         let known = Default::default();
         let gh = restack::Gh {
+            state: self.state,
+            team: self.team_id,
+            ticket: None,
             github: self.github,
             owner: self.owner,
             repo: self.repo,
@@ -553,6 +562,13 @@ impl Cover for GhCover<'_> {
             unresolved: r.unresolved,
         })
         .map_err(|h| h.say(&format!("{}/{}", self.owner, self.repo)))
+    }
+
+    async fn brings_along(&self, number: u64) -> Result<(), String> {
+        let repo = format!("{}/{}", self.owner, self.repo);
+        let run = (self.team_id, self.run_id);
+        let t = super::local_run::tables(self.state);
+        super::local_run::theirs::joins(&t, run, (&repo, number)).await
     }
 
     async fn raw_fast_forward(&self, branch: &str, lease: &str, to: &str) -> Result<bool, Error> {
@@ -582,6 +598,7 @@ pub async fn builds_on(
         state,
         github,
         team_id: &msg.team_id,
+        run_id: "",
         owner: &msg.repo_owner,
         repo: &msg.repo_name,
         merger: None,
@@ -702,6 +719,7 @@ pub async fn run(
                 state,
                 github,
                 team_id: &msg.team_id,
+                run_id,
                 owner,
                 repo,
                 merger: None,
@@ -733,6 +751,7 @@ pub async fn run(
             state,
             github,
             team_id: &msg.team_id,
+            run_id,
             owner,
             repo,
             merger: Some(restack::ModelMerger {
@@ -917,6 +936,8 @@ mod tests {
         compares: HashMap<(String, String), Compared>,
         rebuilt: Option<Rebuilt>,
         writes: Mutex<Vec<String>>,
+        /// Whose work it is can't be written down.
+        forgets: bool,
     }
 
     impl Fake {
@@ -990,6 +1011,12 @@ mod tests {
                 .unwrap()
                 .insert(branch.to_string(), r.tip.clone());
             Ok(r)
+        }
+        async fn brings_along(&self, _number: u64) -> Result<(), String> {
+            match self.forgets {
+                true => Err("not now".into()),
+                false => Ok(()),
+            }
         }
         async fn raw_fast_forward(
             &self,
@@ -1153,6 +1180,18 @@ mod tests {
         assert_eq!(rec.outcome, "not_carried");
         assert!(rec.note.contains("couldn't be merged"));
         assert!(f.writes().is_empty(), "{:?}", f.writes());
+    }
+
+    /// Work is carried over only once the covering pull request's runs say
+    /// whose it is.
+    #[tokio::test]
+    async fn work_that_cant_say_whose_it_is_isnt_carried_over() {
+        let mut f = live();
+        f.forgets = true;
+        let rec = ended(take(&mut f, &covered(&[]), &inputs(&[])).await);
+        assert_eq!(rec.outcome, Outcome::NotCarried.as_str());
+        let pushed = f.writes().iter().any(|w| w.starts_with("push"));
+        assert!(!pushed, "{:?}", f.writes());
     }
 
     #[tokio::test]

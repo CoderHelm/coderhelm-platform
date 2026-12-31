@@ -1346,6 +1346,65 @@ pub struct HealthCheckMessage {
     /// never quiet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quiet: bool,
+    /// The failure whose jobs CoderHelm ran again on this merge, in the
+    /// comment's words: said on the verdict that follows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ran_again: Option<RanAgain>,
+    /// Set once the failure was reported: only whether a later deploy that
+    /// holds the merge passes is still looked at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub later: Option<LaterDeploy>,
+}
+
+/// A failed deploy whose jobs were run again (`worker::passes::deploy_failure`).
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct RanAgain {
+    /// The failure, in one line.
+    pub failure: String,
+    /// Its workflows, for the repository's record of flaky checks.
+    #[serde(default)]
+    pub workflows: Vec<String>,
+    /// The jobs that had failed.
+    #[serde(default)]
+    pub jobs: Vec<String>,
+    /// GitHub took the request to run them again.
+    #[serde(default)]
+    pub taken: bool,
+}
+
+/// A job a later deploy must pass before it says anything about a failure.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaterJob {
+    pub name: String,
+    /// The step it failed at, which a later deploy must have run: a job can
+    /// pass with it skipped.
+    #[serde(default)]
+    pub step: String,
+    /// The path of the workflow it failed in: a job of the same name in
+    /// another workflow is another job.
+    pub workflow: String,
+    /// The tag it failed on, with its numbers left out ("v#.#.#"); empty
+    /// for a deploy of the base branch.
+    #[serde(default)]
+    pub tag: String,
+    /// When it failed, epoch seconds.
+    pub failed_at: i64,
+}
+
+/// The look for a later deploy that makes a revert unneeded.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaterDeploy {
+    /// The open revert pull request, 0 when none was opened.
+    #[serde(default)]
+    pub revert: u64,
+    /// The jobs that failed.
+    pub jobs: Vec<LaterJob>,
+    /// When the failure was reported and when GitHub is asked next, epoch
+    /// seconds.
+    pub since: i64,
+    pub next: i64,
+    /// The comment on the merged pull request as it stands.
+    pub comment: String,
 }
 
 /// One step of watching a merged change (`worker::passes::after_deploy`).
@@ -1440,6 +1499,9 @@ pub struct ReviewMessage {
     /// goes on to the fix loop, which answers this person on the PR.
     #[serde(default)]
     pub requested_by: String,
+    /// GitHub says `requested_by` is a person's account, not an app's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_person: bool,
     /// The commit whose "CoderHelm review" check shows this job, when the job
     /// itself resolves the head when it starts (`head_sha` empty): the gateway
     /// queued the check there. A head that moves before the job starts gets
@@ -1639,6 +1701,18 @@ pub struct ResumeMessage {
     pub github_wait: crate::github_wait::GitHubWait,
 }
 
+impl ResumeMessage {
+    /// What a person's Retry sends for a run that goes on.
+    pub fn of_retry(team_id: &str, run_id: &str, installation_id: u64) -> WorkerMessage {
+        WorkerMessage::Resume(ResumeMessage {
+            team_id: team_id.to_string(),
+            run_id: run_id.to_string(),
+            installation_id,
+            ..Default::default()
+        })
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct ImageAttachment {
     pub s3_key: String,
@@ -1744,6 +1818,11 @@ pub struct TicketMessage {
     /// "author: words". The planner's trace checks then inform, not block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub person_direction: Option<String>,
+    /// What people wrote before this run started that no pull request has yet
+    /// ([`crate::steer::Message::carried`]). The run's first step keeps them
+    /// on its record, and its planner or coder gets them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<crate::steer::Message>,
     /// Answers people gave in CoderHelm to an earlier run's questions on
     /// this ticket. Triage and the planner read them word for word, and the
     /// planner doesn't ask them again (see `run_questions`).
@@ -1944,6 +2023,7 @@ impl Default for TicketMessage {
             team_instructions: String::new(),
             coder_learning: String::new(),
             person_direction: None,
+            words: Vec::new(),
             answers: Vec::new(),
             related: Vec::new(),
             new_run_id: None,
@@ -2063,6 +2143,43 @@ pub struct FeedbackMessage {
     /// ticket's fix run (`crate::security_fixes`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub security_ticket: String,
+    /// The messages on the run this round was started with or found
+    /// (`crate::steer::Message::id`): noted as answered when it is done.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asked: Vec<String>,
+    /// What people wrote, when the round is for that and it isn't kept on the
+    /// run yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub said: Vec<Said>,
+}
+
+/// One comment a round on an open pull request is for.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct Said {
+    pub by: String,
+    pub text: String,
+    /// When CoderHelm received it (RFC 3339).
+    pub at: String,
+    /// Written on the pull request, not on the ticket.
+    #[serde(default)]
+    pub on_pull: bool,
+}
+
+impl Said {
+    /// Written on the ticket just now.
+    pub fn now(by: &str, text: &str) -> Said {
+        Said {
+            on_pull: false,
+            by: by.trim().to_string(),
+            text: text.trim().to_string(),
+            at: chrono::Utc::now().to_rfc3339(),
+        }
+    }
+
+    /// A comment on the ticket just now, without the words it quotes.
+    pub fn comment(by: &str, text: &str) -> Said {
+        Said::now(by, &crate::address::without_quotes(text))
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -2078,6 +2195,13 @@ pub struct ReviewComment {
     /// When true, this comment is prior thread context — not a comment to reply to.
     #[serde(default)]
     pub is_context: bool,
+    /// When it was written (RFC 3339); empty when that isn't known.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub at: String,
+    /// GitHub's type of who wrote it (`User`, `Bot`); empty when that isn't
+    /// known, which counts as a bot (`common::standing`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub author_type: String,
 }
 
 // --- Onboard types ---

@@ -2095,7 +2095,7 @@ type Parts<'a> = (String, Vec<(String, String)>, Vec<(String, AttributeValue)>);
 
 /// `SET #a0 = :a0, ...` for the given fields (names always aliased, so a
 /// reserved word is safe). A set of strings is added to what is there.
-fn set_parts<'a>(sets: &[(&'a str, AttributeValue)]) -> Parts<'a> {
+pub(super) fn set_parts<'a>(sets: &[(&'a str, AttributeValue)]) -> Parts<'a> {
     let mut names = Vec::new();
     let mut values = Vec::new();
     let (mut parts, mut adds) = (Vec::new(), Vec::new());

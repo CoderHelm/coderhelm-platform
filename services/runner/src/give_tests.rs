@@ -785,6 +785,30 @@ fn what_isnt_finished_stays_with_the_person() {
     assert!(w.branch().is_empty() && w.told().is_empty());
 }
 
+/// A change that leaves a file as long as it was, written in the same second
+/// as git's own list of the files, goes back too.
+#[test]
+fn what_was_written_as_the_index_was_goes_back_too() {
+    use std::os::unix::fs::MetadataExt;
+    let w = world("give-same-second");
+    let own = git_in(&w.wt, &["rev-parse", "--absolute-git-dir"]);
+    let index = Path::new(own.trim()).join("index");
+    let second = |p: &Path| std::fs::metadata(p).unwrap().mtime();
+    let file = w.wt.join("cart.txt");
+    let same = (0..20).any(|n| {
+        put(&w.wt, "cart.txt", &format!("one {n:02}\n"));
+        commit(&w.wt, "theirs");
+        let listed = second(&file);
+        put(&w.wt, "cart.txt", &format!("two {n:02}\n"));
+        listed == second(&file) && listed == second(&index)
+    });
+    assert!(same, "never within one second");
+    std::thread::sleep(Duration::from_millis(1100));
+    let made = snapshot(&w.h).unwrap();
+    let has = git_in(&w.wt, &["show", &format!("{made}:cart.txt")]);
+    assert!(has.starts_with("two"), "{has}");
+}
+
 #[test]
 fn nothing_changed_goes_back_as_it_is_and_its_note_is_said() {
     let mut w = world("give-empty");
@@ -1179,4 +1203,23 @@ fn what_github_says_in_plain_words() {
     for b in ["", "main", "-x", "a b", "a..b", "x.lock"] {
         assert!(!plain_ref(b), "{b}");
     }
+}
+
+/// A run's work never goes to the repository's default branch, nor anywhere
+/// while GitHub doesn't say which one that is.
+#[test]
+fn the_default_branch_never_takes_a_push() {
+    let mut w = world("give-default");
+    *w.heard.push_to.lock().unwrap() = "trunk".into();
+    w.on_hub(&["branch", "trunk", "main"]);
+    std::fs::write(w.hub.join("HEAD"), "ref: refs/heads/trunk\n").unwrap();
+    let was = w.on_hub(&["rev-parse", "refs/heads/trunk"]);
+    let said = w.give().unwrap_err();
+    assert!(said.why.contains("default branch"), "{}", said.why);
+    assert_eq!(w.on_hub(&["rev-parse", "refs/heads/trunk"]), was);
+    *w.heard.push_to.lock().unwrap() = BRANCH.into();
+    std::fs::write(w.hub.join("HEAD"), "ref: refs/heads/gone\n").unwrap();
+    assert!(w.give().is_err());
+    assert_eq!(w.branch(), "");
+    w.still_theirs("1\n2\n3\n4\n5\n6\n7\n8\n");
 }

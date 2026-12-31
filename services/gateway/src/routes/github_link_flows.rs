@@ -111,6 +111,8 @@ impl World {
             purpose: Purpose::UserLink,
             return_to: back.map(str::to_string),
             session: None,
+            installation: None,
+            another: false,
             exp: chrono::Utc::now().timestamp() + 600,
         }
     }

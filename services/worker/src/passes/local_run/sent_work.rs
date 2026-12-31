@@ -185,13 +185,14 @@ async fn put(
     beside: Option<&str>,
 ) -> Result<Put, String> {
     let run_id = rec.run_id.as_str();
-    let Some(acc) = t.blob::<land::Accepted>(key).await? else {
+    let Some(mut acc) = t.blob::<land::Accepted>(key).await? else {
         let gone = Put::gone("CoderHelm doesn't have it any more");
         return Ok(Put {
             missing: true,
             ..gone
         });
     };
+    land::in_own_words(state, team, run_id, &mut acc).await;
     let branch = land::read_text(state, team, run_id, "local_pr_branch").await?;
     if acc.commits.is_empty() {
         return Ok(Put::gone("nothing is in it"));
@@ -575,8 +576,12 @@ async fn put_aside(
     let on = (pr.owner, pr.repo, pr.branch);
     // Its own person, or the run's when it can't be read any more.
     let sent = t.blob::<land::Accepted>(key).await?;
-    let person = sent.map_or(rec.person.clone(), |a| a.person_id);
-    let theirs = super::theirs::mark(t, pr.run, &person).await?;
+    let person = sent.map(|a| a.person_id).filter(|p| !p.trim().is_empty());
+    let person = person.unwrap_or_else(|| rec.person.clone());
+    let theirs = match person.trim() {
+        "" => super::theirs::mark_unnamed(t, pr.run).await?,
+        person => super::theirs::mark(t, pr.run, person).await?,
+    };
     let kept = aside(pr.github, &theirs, on, its_round(rec, key), &head).await?;
     t.work_ends(team, run_id, &with_its_round(rec, key), &kept)
         .await?;

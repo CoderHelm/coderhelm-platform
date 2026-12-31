@@ -544,7 +544,7 @@ fn nothing_passes_the_earned_budget_the_caps_or_the_ceiling() {
     // attempt is held to: the second attempt takes the first's code path.
     let r = src("passes/rewards.rs");
     assert!(r.contains("two_attempts::attempt_budget(link, picked.budget_tokens"));
-    assert!(r.contains("bind_run_budget(picked.budget_tokens"));
+    assert!(r.contains("bind_build_budget(picked.budget_tokens"));
 }
 
 #[test]

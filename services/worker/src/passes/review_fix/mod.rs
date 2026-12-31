@@ -1285,28 +1285,37 @@ async fn save_constraints(
         .await;
 }
 
-/// The constraints kept for a pull request (what the merge gate reads).
+/// The constraints kept for a pull request (what the merge gate reads). What
+/// can't be read is an error, never "nobody asked for anything".
 pub async fn pr_constraints(
     state: &WorkerState,
     team_id: &str,
     owner: &str,
     repo: &str,
     pr_number: u64,
-) -> constraints::Constraints {
+) -> Result<constraints::Constraints, String> {
     use aws_sdk_dynamodb::types::AttributeValue as A;
-    state
+    let unread = |e: String| {
+        warn!(pr_number, error = %e, "The requester's constraints couldn't be read");
+        "couldn't read whether somebody asked not to merge this pull request".to_string()
+    };
+    let read = state
         .dynamo
         .get_item()
         .table_name(&state.config.settings_table_name)
         .key("pk", A::S(team_id.to_string()))
         .key("sk", A::S(constraints::pr_sk(owner, repo, pr_number)))
+        .projection_expression("#c")
+        .expression_attribute_names("#c", "constraints")
+        .consistent_read(true)
         .send()
         .await
-        .ok()
-        .and_then(|r| r.item)
-        .and_then(|i| i.get("constraints").and_then(|v| v.as_s().ok()).cloned())
-        .map(|s| constraints::from_json(&s))
-        .unwrap_or_default()
+        .map_err(|e| unread(aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string()))?;
+    let Some(kept) = read.item.unwrap_or_default().remove("constraints") else {
+        return Ok(constraints::Constraints::default());
+    };
+    let kept = kept.as_s().map_err(|_| unread("not a text".into()))?;
+    serde_json::from_str(kept).map_err(|e| unread(e.to_string()))
 }
 
 /// Tells the person who asked: on the run page (a progress note), and on

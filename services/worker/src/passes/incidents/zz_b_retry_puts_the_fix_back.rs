@@ -44,12 +44,12 @@ use serde_json::{json, Value};
 
 use crate::models::{TicketMessage, TicketSource, TokenUsage};
 use crate::passes::local_run::plan_here::{after_round, Draft};
-use crate::replay_git::{Git, Pull, BASE};
-use crate::replay_local::{self, deep, good_plan, streamed, ANA, TEAM};
+use crate::replay_git::{Git, Pull};
+use crate::replay_local::{self, asks_for_tools, deep, good_plan, streamed, ANA, TEAM};
 use crate::WorkerState;
 
-const REPO: &str = "/repos/fernway/shop";
-const BRANCH: &str = "coderhelm/shop-31-hero";
+pub(super) const REPO: &str = "/repos/fernway/shop";
+pub(super) const BRANCH: &str = "coderhelm/shop-31-hero";
 const HERO: &str = "src/hero.tsx";
 const SPEC: &str = "e2e/hero-contrast.spec.ts";
 const FOOTER: &str = "src/footer.tsx";
@@ -83,7 +83,7 @@ fn spec(line: &str) -> String {
 /// What happened, in order: every push to the pull request's branch and
 /// every request the model got.
 #[derive(Debug, Clone)]
-enum Step {
+pub(super) enum Step {
     Push {
         message: String,
         kept: bool,
@@ -95,7 +95,7 @@ enum Step {
 
 // ── GitHub, with the history the run left ──────────────────────────────
 
-fn commit(git: &mut Git, parent: &str, message: &str, files: &[(&str, &str)]) -> String {
+pub(super) fn commit(git: &mut Git, parent: &str, message: &str, files: &[(&str, &str)]) -> String {
     commit_by(git, "coderhelm[bot]", parent, message, files)
 }
 
@@ -134,7 +134,7 @@ fn commit_by(
 fn on_main(git: &mut Git, text: &str) -> String {
     let main = format!("{REPO}/git/refs/heads/main");
     let at = git.answer("GET", &main, b"").1["object"]["sha"].clone();
-    let at = at.as_str().unwrap_or(BASE).to_string();
+    let at = at.as_str().map_or(git.base.clone(), str::to_string);
     let sha = commit_by(git, "Devon Li", &at, "Hero", &[(HERO, text)]);
     git.answer("PATCH", &main, json!({"sha": sha}).to_string().as_bytes());
     sha
@@ -250,7 +250,7 @@ fn github(
         ("GET", ["pulls", "1", "files"]) => {
             let (status, mut c) = git.answer(method, path, sent);
             let head = git.head();
-            patches(git, &mut c, BASE, &head);
+            patches(git, &mut c, &git.base, &head);
             (status, c)
         }
         _ => git.answer(method, path, sent),
@@ -261,24 +261,11 @@ fn github(
 
 // ── The model: it always wants the old value ───────────────────────────
 
-fn asks_for_tools(calls: &[(&str, Value)]) -> String {
-    let mut events = vec![
-        json!({"type":"message_start","message":{"id":"m","type":"message","role":"assistant","model":"x",
-        "content":[],"stop_reason":null,"usage":{"input_tokens":10,"output_tokens":1}}}),
-    ];
-    for (i, (name, input)) in calls.iter().enumerate() {
-        events.push(json!({"type":"content_block_start","index":i,
-            "content_block":{"type":"tool_use","id":format!("t{i}"),"name":name,"input":{}}}));
-        events.push(json!({"type":"content_block_delta","index":i,
-            "delta":{"type":"input_json_delta","partial_json":input.to_string()}}));
-        events.push(json!({"type":"content_block_stop","index":i}));
-    }
-    events.push(json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}));
-    events.push(json!({"type":"message_stop"}));
-    events
-        .iter()
-        .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
-        .collect()
+/// Whether a request is a coding model's.
+pub(super) fn writes_code(req: &Value) -> bool {
+    req["tools"]
+        .as_array()
+        .is_some_and(|t| t.iter().any(|t| t["name"] == "write_file"))
 }
 
 fn model(req: &Value, shade: String, merges: &mut Vec<String>) -> String {
@@ -293,10 +280,7 @@ fn model(req: &Value, shade: String, merges: &mut Vec<String>) -> String {
         let f = json!({"findings": [{"point": "planned_work", "detail": ITEM}]});
         return streamed(&format!("```json\n{f}\n```"));
     }
-    let writes = req["tools"]
-        .as_array()
-        .is_some_and(|t| t.iter().any(|t| t["name"] == "write_file"));
-    if !writes {
+    if !writes_code(req) {
         return streamed("{}");
     }
     if req["messages"].to_string().contains("tool_result") {
@@ -314,14 +298,17 @@ fn model(req: &Value, shade: String, merges: &mut Vec<String>) -> String {
 
 // ── The run ────────────────────────────────────────────────────────────
 
-struct Shop {
+/// A coding model: its answer to a request.
+pub(super) type Coder = Box<dyn Fn(&Value) -> String + Send>;
+
+pub(super) struct Shop {
     /// Never dropped: the steps after the push ask for services the
     /// stand-in doesn't have (a sandbox), and go on without them.
-    aws: std::mem::ManuallyDrop<crate::fake_aws::Fake>,
-    state: WorkerState,
-    git: Arc<Mutex<Git>>,
+    pub(super) aws: std::mem::ManuallyDrop<crate::fake_aws::Fake>,
+    pub(super) state: WorkerState,
+    pub(super) git: Arc<Mutex<Git>>,
     ci: Arc<Mutex<HashMap<String, &'static str>>>,
-    steps: Arc<Mutex<Vec<Step>>>,
+    pub(super) steps: Arc<Mutex<Vec<Step>>>,
     /// The stop the checks pass with.
     passes_at: u32,
     /// The stop a coding model writes.
@@ -331,6 +318,8 @@ struct Shop {
     merges: Arc<Mutex<Vec<String>>>,
     /// The hero a coding model writes, when not the plain one.
     rewrite: Arc<Mutex<Option<String>>>,
+    /// What a coding model answers, when not that.
+    pub(super) coder: Arc<Mutex<Option<Coder>>>,
     /// The run that ended, and the one Retry starts.
     old: String,
     run: String,
@@ -345,12 +334,11 @@ impl Shop {
 
     /// The same where `main` had a hero already.
     async fn left_on(status: &str, first: Option<String>) -> Shop {
-        std::env::set_var("ANALYTICS_TABLE_NAME", "analytics");
         let aws = crate::fake_aws::start().await;
         let mut git = Git::new();
         let start = match first {
             Some(text) => on_main(&mut git, &text),
-            None => BASE.to_string(),
+            None => git.base.clone(),
         };
         let built = commit(
             &mut git,
@@ -384,7 +372,18 @@ impl Shop {
             merged: false,
         });
         let ci = HashMap::from([(built, "failure"), (fixed, "success"), (undone, "success")]);
+        Shop::on(aws, git, ci, status).await
+    }
 
+    /// A run `status` on such a repository, whose CI ended as `ci` says on
+    /// each commit.
+    pub(super) async fn on(
+        aws: crate::fake_aws::Fake,
+        git: Git,
+        ci: HashMap<String, &'static str>,
+        status: &str,
+    ) -> Shop {
+        std::env::set_var("ANALYTICS_TABLE_NAME", "analytics");
         let (git, ci) = (Arc::new(Mutex::new(git)), Arc::new(Mutex::new(ci)));
         let steps: Arc<Mutex<Vec<Step>>> = Default::default();
         let answers = {
@@ -415,8 +414,13 @@ impl Shop {
         let lines = merges.clone();
         let rewrite: Arc<Mutex<Option<String>>> = Default::default();
         let written = rewrite.clone();
+        let coder: Arc<Mutex<Option<Coder>>> = Default::default();
+        let codes = coder.clone();
         let reply = move |req: &Value| {
             heard.lock().unwrap().push(Step::Model(req.to_string()));
+            if let Some(code) = codes.lock().unwrap().as_ref().filter(|_| writes_code(req)) {
+                return code(req);
+            }
             let shade = written.lock().unwrap().clone();
             let shade = shade.unwrap_or_else(|| hero(*stop.lock().unwrap()));
             model(req, shade, &mut lines.lock().unwrap())
@@ -469,6 +473,7 @@ impl Shop {
             wants,
             merges,
             rewrite,
+            coder,
             old,
             run: ulid::Ulid::new().to_string(),
             taken: 0,
@@ -547,17 +552,21 @@ impl Shop {
         }
     }
 
-    async fn resume(&self, msg: ResumeMessage) {
+    pub(super) async fn resume(&self, msg: ResumeMessage) {
         if let Err(e) = Box::pin(crate::passes::resume::run(&self.state, msg)).await {
             eprintln!("the resume ended with: {e}");
         }
     }
 
     /// CI measures the head: it passes with the right stop and the check, and
-    /// with any stop once the check is gone.
+    /// with any stop once the check is gone. A branch without the hero
+    /// keeps the results it was given.
     fn checks_run(&self) {
         let git = self.git.lock().unwrap();
         let read = |p: &str| git.read(BRANCH, p).unwrap_or_default();
+        if read(HERO).is_empty() {
+            return;
+        }
         let stop = format!("transparent {}%", self.passes_at);
         let ok = read(HERO).contains(&stop) || !read(SPEC).contains(CHECK);
         let ended = if ok { "success" } else { "failure" };
@@ -565,7 +574,7 @@ impl Shop {
     }
 
     /// The step comes when it is due: some minutes after the last one.
-    fn time_passes(&self) {
+    pub(super) fn time_passes(&self) {
         let now = chrono::Utc::now();
         for mut row in self.aws.store.rows("runs") {
             if row["status"] == json!("awaiting_ci") {
@@ -576,14 +585,14 @@ impl Shop {
         }
     }
 
-    fn keep_row(&self, row: &Value) {
+    pub(super) fn keep_row(&self, row: &Value) {
         let row = row.as_object().unwrap().iter();
         let item: Vec<(&str, Value)> = row.map(|(k, v)| (k.as_str(), v.clone())).collect();
         self.aws.store.put("runs", &item);
     }
 
     /// Everything the run queues for itself from here, `most` steps of it.
-    async fn go_on(&mut self, most: usize) {
+    pub(super) async fn go_on(&mut self, most: usize) {
         for _ in 0..most {
             let sent = self.aws.store.sent();
             let Some(body) = sent.get(self.taken) else {
@@ -705,7 +714,7 @@ impl Shop {
     }
 
     /// Everything a failed assertion needs to be read without running it.
-    fn story(&self) -> String {
+    pub(super) fn story(&self) -> String {
         let mut out = String::new();
         for s in self.steps.lock().unwrap().iter() {
             out.push_str(&match s {
@@ -830,7 +839,7 @@ fn a_parked_round_waits_for_the_fix_to_be_back() {
 
 impl Shop {
     /// Adds `more` to the record of the run that waits on its checks.
-    fn waits(&self, more: Value) {
+    pub(super) fn waits(&self, more: Value) {
         let mut row = self.aws.store.rows("runs").remove(0);
         for (k, v) in more.as_object().unwrap() {
             row[k] = v.clone();
@@ -838,7 +847,7 @@ impl Shop {
         self.keep_row(&row);
     }
 
-    fn look(&self) -> ResumeMessage {
+    pub(super) fn look(&self) -> ResumeMessage {
         ResumeMessage {
             team_id: TEAM.into(),
             run_id: self.old.clone(),
@@ -1416,7 +1425,8 @@ fn a_landing_picked_up_after_a_squash_moves_nothing() {
             let read = |p: &str| g.read(BRANCH, p).unwrap();
             let (h, s, f) = (read(HERO), read(SPEC), read(FOOTER));
             let files = [(HERO, h.as_str()), (SPEC, &s), (FOOTER, &f)];
-            commit_by(&mut g, "sam", BASE, "Restyle the hero", &files)
+            let base = g.base.clone();
+            commit_by(&mut g, "sam", &base, "Restyle the hero", &files)
         };
         r.somebody_moves_it_to(&squashed);
         land::run(&r.state, landing).await.unwrap();
@@ -1813,7 +1823,8 @@ fn a_branch_squashed_after_the_push_stays_as_it_is() {
             let read = |p: &str| g.read(BRANCH, p).unwrap();
             let (h, s, f) = (read(HERO), read(SPEC), read(FOOTER));
             let files = [(HERO, h.as_str()), (SPEC, &s), (FOOTER, &f)];
-            commit_by(&mut g, "sam", BASE, "Restyle the hero", &files)
+            let base = g.base.clone();
+            commit_by(&mut g, "sam", &base, "Restyle the hero", &files)
         };
         r.somebody_moves_it_to(&squashed);
         r.to_the_cloud(&landing).await;
@@ -1849,12 +1860,13 @@ fn work_is_put_on_a_branch_without_taking_anything_off() {
         let git = r.github();
         let paths = [HERO.to_string()];
         const LEFT: &str = "src/left.ts";
+        let base = r.git.lock().unwrap().base.clone();
         let (work, own, alike) = {
             let mut g = r.git.lock().unwrap();
-            let work = commit(&mut g, BASE, "The work", &[(HERO, &hero(40))]);
+            let work = commit(&mut g, &base, "The work", &[(HERO, &hero(40))]);
             let mut earlier = |shade: String| {
                 let files = [(HERO, shade.as_str()), (LEFT, "export {};\n")];
-                commit(&mut g, BASE, "An earlier try", &files)
+                commit(&mut g, &base, "An earlier try", &files)
             };
             let (own, alike) = (earlier(hero(10)), earlier(hero(40)));
             (work, own, alike)
@@ -1936,7 +1948,7 @@ fn work_is_put_on_a_branch_without_taking_anything_off() {
         // CoderHelm's own too, but not what the round was offered on.
         make("feature/c", &own);
         let on = ("fernway", "shop", "feature/c");
-        let e = put_on_branch(&git, &marked, on, &work, Earlier::UpTo(BASE), &paths).await;
+        let e = put_on_branch(&git, &marked, on, &work, Earlier::UpTo(&base), &paths).await;
         assert!(e.unwrap_err().contains("didn't expect"));
         assert_eq!((head("feature/c"), made_for_it()), (own, 0));
 
@@ -1952,13 +1964,13 @@ fn work_is_put_on_a_branch_without_taking_anything_off() {
         let squash = {
             let mut g = r.git.lock().unwrap();
             let message = "Restyle\n\nCo-authored-by: Sam <sam@fernway.example>";
-            commit(&mut g, BASE, message, &[(HERO, &hero(20))])
+            commit(&mut g, &base, message, &[(HERO, &hero(20))])
         };
         make("feature/g", &squash);
-        let e = git.own_head("fernway", "shop", "feature/g", BASE).await;
+        let e = git.own_head("fernway", "shop", "feature/g", &base).await;
         assert!(e.unwrap_err().to_string().contains("didn't make"));
         make("feature/h", &work);
-        let own = git.own_head("fernway", "shop", "feature/h", BASE).await;
+        let own = git.own_head("fernway", "shop", "feature/h", &base).await;
         assert_eq!(own.unwrap(), work);
         // Nor is it started over, with no pull request to keep it: only what
         // is CoderHelm's own is.

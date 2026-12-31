@@ -580,7 +580,9 @@ pub(crate) async fn open_wip(
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let (github, owner, repo) = (pr.github, pr.owner, pr.repo);
     super::local_run::land::knows_own_commits(pr.state, github, pr.run).await;
-    if !reuse.is_empty() && github.get_ref(owner, repo, reuse).await.is_ok() {
+    // Only a branch that isn't there is made again: a failed read must not
+    // reset the one with the round's work.
+    if !reuse.is_empty() && github.ref_exists(owner, repo, reuse).await? {
         return Ok(reuse.to_string());
     }
     let wip = run_round::wip_branch(pr.branch);
@@ -733,25 +735,26 @@ pub(crate) fn changed_from_compare(compare: &serde_json::Value) -> Vec<Changed> 
 }
 
 /// Every file the round changes: what this step wrote (`wrote`) and what
-/// the earlier steps of it left on the WIP branch since `base_sha`.
+/// the earlier steps of it left on the WIP branch since `base_sha`, read as
+/// [`land`] reads it. `Err`: GitHub didn't say, which is never "it changes
+/// nothing".
 pub(crate) async fn round_files(
     pr: &Pr<'_>,
     wip: &str,
     base_sha: &str,
     wrote: &[String],
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
     let mut files = wrote.to_vec();
     if wip.is_empty() || base_sha.is_empty() {
-        return files;
+        return Ok(files);
     }
-    if let Ok(compare) = pr.github.get_diff(pr.owner, pr.repo, base_sha, wip).await {
-        for c in changed_from_compare(&compare) {
-            if !files.contains(&c.path) {
-                files.push(c.path);
-            }
+    let changes = round_changes(pr, wip, base_sha).await?;
+    for c in changes.map(|(c, _)| c).unwrap_or_default() {
+        if !files.contains(&c.path) {
+            files.push(c.path);
         }
     }
-    files
+    Ok(files)
 }
 
 /// Files the pull request changed since the round started (someone else's
@@ -773,6 +776,19 @@ pub(crate) enum Landed {
     Nothing,
     /// Not landed (the WIP branch is kept): why.
     Refused(String),
+}
+
+impl Landed {
+    /// Whether what the round was asked for is done: its work is on the pull
+    /// request, or there was nothing to change. A round that `wrote` files
+    /// none of which got there did nothing.
+    pub(crate) fn followed(&self, wrote: bool) -> bool {
+        match self {
+            Landed::Pushed { .. } => true,
+            Landed::Nothing => !wrote,
+            Landed::Refused(_) => false,
+        }
+    }
 }
 
 /// What stopped a fix round from inside. The class decides the way around
@@ -958,6 +974,20 @@ pub(crate) fn github_wait_of(
     }
 }
 
+/// The same for a read of GitHub that failed (`error`): there a timeout is no
+/// answer from GitHub, and is waited out as an outage.
+pub(crate) fn read_wait_of(
+    error: &str,
+    known: Option<(common::github_wait::Cause, u64)>,
+) -> Option<(common::github_wait::Cause, u64)> {
+    let outage = (
+        common::github_wait::Cause::Outage,
+        crate::clients::github::OUTAGE_WAIT_SECS,
+    );
+    github_wait_of(error, known)
+        .or_else(|| (fault_of(error) == Fault::GitHubBusy).then_some(outage))
+}
+
 /// Whether a round GitHub refused may wait for it again
 /// (`common::github_wait::may_wait`): an outage a few times, its rate limit
 /// for as long as two days of hourly limits.
@@ -1089,19 +1119,36 @@ pub(crate) fn changed_from_trees(
     out
 }
 
+/// Whether two commits hold the same files. One that can't be read may not.
+async fn same_files(github: &GitHubClient, owner: &str, repo: &str, a: &str, b: &str) -> bool {
+    match (
+        github.get_tree_sha(owner, repo, a).await,
+        github.get_tree_sha(owner, repo, b).await,
+    ) {
+        (Ok(a), Ok(b)) => !a.is_empty() && a == b,
+        _ => false,
+    }
+}
+
+/// Every file at `git_ref` with its blob. A list GitHub cut short is an error:
+/// a file missing from it, or without its blob, would read as unchanged.
 async fn blobs(
     github: &GitHubClient,
     owner: &str,
     repo: &str,
     git_ref: &str,
 ) -> Result<Vec<(String, String)>, Box<dyn std::error::Error + Send + Sync>> {
-    Ok(github
-        .get_tree(owner, repo, git_ref)
+    let all = github
+        .tree_all(owner, repo, git_ref)
         .await?
+        .ok_or("the repository is too large to list in one read")?;
+    let mut files: Vec<(String, String)> = all
         .into_iter()
-        .filter(|e| e.entry_type == "blob")
-        .map(|e| (e.path, e.sha))
-        .collect())
+        .filter(|(_, e)| e.kind == "blob")
+        .map(|(path, e)| (path, e.sha))
+        .collect();
+    files.sort();
+    Ok(files)
 }
 
 /// What a round changed on its WIP branch since `base_sha`, with each
@@ -1229,6 +1276,9 @@ pub(crate) async fn land(pr: &Pr<'_>, wip: &str, base_sha: &str, message: &str) 
                     .into(),
             );
         }
+        // A run that ended made its commits one: another head, the same
+        // files. Nobody changed anything the round could clash with.
+        Ok(head) if head != base_sha && same_files(github, owner, repo, &head, base_sha).await => {}
         Ok(head) if head != base_sha => {
             let theirs: Vec<String> = github
                 .get_diff(owner, repo, base_sha, &head)
@@ -1357,6 +1407,16 @@ mod tests {
         }
     }
 
+    /// What a round was asked for isn't done while its files aren't there.
+    #[test]
+    fn a_round_followed_what_it_was_asked_once_its_work_is_there() {
+        assert!(Landed::Pushed { files: 1 }.followed(true));
+        assert!(Landed::Nothing.followed(false));
+        assert!(!Landed::Nothing.followed(true));
+        assert!(!Landed::Refused("the head moved".into()).followed(true));
+        assert!(!Landed::Refused("the head moved".into()).followed(false));
+    }
+
     /// A step that closed by itself in its wrap-up window with its checks
     /// green on its last edit goes to the push gate, whether steps remain
     /// or not; cut short mid-work with steps left, a fresh step goes on.
@@ -1468,6 +1528,11 @@ mod tests {
             None
         );
         assert_eq!(github_wait_of("operation timed out", None), None);
+        // A read of GitHub that timed out has.
+        let outage = Some((Cause::Outage, crate::clients::github::OUTAGE_WAIT_SECS));
+        assert_eq!(read_wait_of("operation timed out", None), outage);
+        assert_eq!(read_wait_of("(502 Bad Gateway) for url", None), outage);
+        assert_eq!(read_wait_of("(400 Bad Request) for url", known), None);
         // Bounded: an outage is waited out MAX_WAITS times, the limit far
         // longer (a limit never ends a round inside a day).
         use common::github_wait::{MAX_LIMIT_WAITS, MAX_WAITS};

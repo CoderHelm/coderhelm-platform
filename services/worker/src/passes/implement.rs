@@ -238,6 +238,9 @@ pub(crate) fn quick_checks_note(covered: usize, branch: usize) -> String {
 
 /// The name an owed `run_checks` call carries in [`ImplementResult::owed`].
 pub const OWED_CHECKS: &str = "run_checks (the repository's checks)";
+/// Told to a step whose round had a fix that is no longer on its branch.
+const FIX_GONE: &str = "\n\n## The fix is gone\nThe fix an earlier step made is not on this \
+     branch any more, whatever is said above: make it again.";
 const OWED_START: &str = "\n\n## Owed from the step before\n";
 
 /// A continuing round's instructions with the checks its last step was too
@@ -416,7 +419,11 @@ pub async fn run(
     // holds work, and the agent must change it to match the new ticket.
     // What people answered on the ticket is settled for every round, the
     // build and each fix: never built against, never asked again.
-    let answers_note = common::run_questions::answers_note(&msg.answers);
+    let others = common::steer::other_answers(&msg.answers);
+    let answers_note = common::run_questions::answers_note(&others);
+    // What was written after the plan was made stands before the plan, in
+    // every round of the run: a fix never takes it out again.
+    let beside_plan = common::steer::beside_plan(&msg.answers);
     let continuation_note = if let Some(note) = msg.ticket_update_note.as_deref() {
         note
     } else if msg.continuation > 0 || msg.retry_of_run {
@@ -474,7 +481,7 @@ pub async fn run(
         simple: complexity == "simple",
         number: msg.issue_number,
         title: &msg.title,
-        design: design_note,
+        design: &format!("{design_note}{beside_plan}"),
         continuation: continuation_note,
         openspec: &openspec_block,
         files_hint: &files_hint,
@@ -1010,14 +1017,22 @@ pub async fn run(
             &msg.repo_name
         )
     );
-    // Seeded from the checklist as saved: a plan check's result (or an
-    // earlier round's ticks) stays, and this round only adds its own.
-    let saved_tasks = super::read_s3_text(state, &tasks_key).await;
+    // The checklist as saved, whole: a plan check's result and the plan's
+    // other repositories stay, and this round only ticks its own tasks.
+    // A list that can't be read is left alone: nothing is ticked.
+    let saved_tasks = match super::read_saved(state, &tasks_key).await {
+        Ok(saved) => saved
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| plan.tasks.clone()),
+        Err(()) => String::new(),
+    };
     let task_tracker = TaskTracker::new(
         &state.s3,
         &state.config.bucket_name,
         &tasks_key,
-        &carry_ticks(&plan.tasks, saved_tasks.as_deref()),
+        &saved_tasks,
+        &format!("{}/{}", msg.repo_owner, msg.repo_name),
+        &plan.tasks,
     );
     // Knowledge bases the team attached to the coder.
     let knowledge = super::knowledge::KnowledgeTools::load(
@@ -1052,6 +1067,8 @@ pub async fn run(
             ci_steps,
             ci_commands: ci.clone(),
             own_told: std::sync::Mutex::new(Vec::new()),
+            checks_anew: std::sync::atomic::AtomicBool::new(false),
+            trees_run: std::sync::Mutex::new(Vec::new()),
             check_results: std::sync::Mutex::new(Vec::new()),
             sandbox_record: std::sync::Mutex::new(Default::default()),
             owed: std::sync::Mutex::new(Vec::new()),
@@ -1079,7 +1096,11 @@ pub async fn run(
                 provider.scope.ctx(common::agent_policy::Agent::Coder),
                 deadline,
             )),
-            commits: (conventions, tokens),
+            commits: super::words::CommitWords {
+                conventions,
+                tokens,
+                told: common::steer::Told::known(common::steer::told_in(&msg.answers), &msg.title),
+            },
         },
         mcp_plugins: &loaded_mcp_plugins,
         lambda: &state.lambda,
@@ -1101,14 +1122,81 @@ pub async fn run(
     // last step left waiting for a comparison it had no time to run. That
     // runs first, and a fix it clears goes to the push gate as it is, with
     // no model call.
-    let ci_fix = match run_id {
+    let mut ci_fix = match run_id {
         Some(rid) if round_for.is_ci_fix() && common::run_round::pr_branch_of(branch).is_some() => {
             let here = format!("{}/{}", msg.repo_owner, msg.repo_name);
             Some(super::held_fix::load(state, &msg.team_id, rid).await).filter(|h| h.repo == here)
         }
         _ => None,
     };
+    // A held fix has to be there: a branch that was deleted is made again at
+    // the pull request's head, with nothing on it to check, and the round has
+    // to make its fix again. A read that failed says nothing: the step goes
+    // on, and what the round changes is read again after it.
+    let mut lost = "";
+    if let Some(held) = ci_fix.as_mut().filter(|h| h.has_fix()) {
+        let from = common::run_round::pr_branch_of(branch).unwrap_or(branch);
+        let changes = github
+            .get_diff(&msg.repo_owner, &msg.repo_name, from, branch)
+            .await;
+        if changes.is_ok_and(|c| c["files"].as_array().is_some_and(Vec::is_empty)) {
+            warn!(
+                run_id,
+                "The held fix's branch has nothing on it; it is made again"
+            );
+            *held = std::mem::take(held).gone();
+            super::held_fix::save(state, &msg.team_id, run_id.unwrap_or(""), held).await;
+            lost = FIX_GONE;
+        } else if held.waiting.as_ref().is_some_and(|w| w.head.is_empty()) {
+            let head = github
+                .get_ref(&msg.repo_owner, &msg.repo_name, branch)
+                .await
+                .unwrap_or_default();
+            let rid = run_id.unwrap_or("");
+            if held.is_on(&head, &crate::clients::sandbox::source_key(rid, &head)) {
+                super::held_fix::save(state, &msg.team_id, rid, held).await;
+            }
+        }
+    }
     if let Some(held) = &ci_fix {
+        // Held on a result read an earlier way, or on a red nobody changed
+        // anything for: its checks run again first.
+        // Whatever they say now goes to the push gate, green or red. No
+        // result is none, and the step goes on as any other.
+        if let Some(notes) = &held.recheck {
+            tracing::info!(
+                run_id,
+                "The held fix's checks run again before anything else"
+            );
+            executor
+                .write_executor
+                .checks_anew
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = executor
+                .write_executor
+                .run_checks_impl(CheckScope::Branch)
+                .await;
+            let mut sandbox = executor
+                .write_executor
+                .sandbox_record
+                .lock()
+                .unwrap()
+                .clone();
+            sandbox.again = true;
+            if sandbox.failure.is_none() && !sandbox.ran.is_empty() {
+                executor
+                    .write_executor
+                    .compare_with_before(&mut sandbox, held)
+                    .await;
+                let checks = executor
+                    .write_executor
+                    .check_results
+                    .lock()
+                    .unwrap()
+                    .clone();
+                return Ok(checked_alone(notes.clone(), checks, sandbox));
+            }
+        }
         if let Some(waiting) = held.waiting.clone() {
             let head = github
                 .get_ref(&msg.repo_owner, &msg.repo_name, branch)
@@ -1123,6 +1211,10 @@ pub async fn run(
                     run_id,
                     "The fix's checks run on its last edit before the push gate"
                 );
+                executor
+                    .write_executor
+                    .checks_anew
+                    .store(held.checks_anew, std::sync::atomic::Ordering::SeqCst);
                 let _ = executor
                     .write_executor
                     .run_checks_impl(CheckScope::Branch)
@@ -1134,6 +1226,8 @@ pub async fn run(
                     .unwrap()
                     .clone();
                 sandbox = super::push_checks::after_own_step(sandbox);
+                // The second run its red was still owed.
+                sandbox.again = held.checks_anew;
                 let mut stands = false;
                 if let Some(rid) = run_id {
                     let source = crate::clients::sandbox::source_key(rid, &head);
@@ -1173,6 +1267,12 @@ pub async fn run(
         }
     }
 
+    // From here on a model codes: a step for the checks alone has no coder to
+    // read what was written.
+    if let Some(run_id) = run_id.filter(|_| !msg.answers.is_empty()) {
+        super::words::given(state, &msg.team_id, run_id, "cloud").await;
+    }
+
     // A fix round's step: its check build starts now, on the branch as the
     // step finds it, and runs while the model reads and writes. Its
     // `run_checks` on the same tree waits for that build instead of
@@ -1183,7 +1283,7 @@ pub async fn run(
 
     // Attach the ticket's design mockups as images — the implementer must SEE
     // the design, not just the plan's text rendering of it (mirrors plan.rs).
-    let prompt = format!("{prompt}{related}");
+    let prompt = format!("{prompt}{related}") + lost;
     let mut content_blocks = vec![serde_json::json!({"type": "text", "text": prompt})];
     for img in &msg.image_attachments {
         if let Some(b64) =
@@ -1774,8 +1874,10 @@ pub(crate) fn coder_system(
     format!(
         "You are the implementation engineer for the {owner}/{repo} repository. \
          {stance}Implement every task from the checklist and see it through: the change \
-         written, checked and working. Follow existing code patterns exactly.{repo_context}{team}{tests_block}",
+         written, checked and working. Follow existing code patterns exactly. \
+         {own_words}{repo_context}{team}{tests_block}",
         stance = super::ownership::coder_stance(),
+        own_words = common::steer::STAYS_HERE,
         team = super::team_instructions_block(team_instructions),
     )
 }
@@ -2326,39 +2428,6 @@ fn all_tools() -> Vec<ToolDefinition> {
     ]
 }
 
-/// The plan's checklist with the ticks the saved one already has. A task
-/// line whose text (after its box) matches a checked line of the saved
-/// checklist is checked; nothing is unchecked. A saved checklist from
-/// another plan shares no lines and changes nothing.
-pub(crate) fn carry_ticks(plan_tasks: &str, saved: Option<&str>) -> String {
-    let Some(saved) = saved.filter(|s| !s.trim().is_empty()) else {
-        return plan_tasks.to_string();
-    };
-    let checked: HashSet<&str> = saved.lines().filter_map(checked_text).collect();
-    if checked.is_empty() {
-        return plan_tasks.to_string();
-    }
-    plan_tasks
-        .lines()
-        .map(|line| match unchecked_text(line) {
-            Some(text) if checked.contains(text) => line.replacen("- [ ]", "- [x]", 1),
-            _ => line.to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn checked_text(line: &str) -> Option<&str> {
-    let l = line.trim_start();
-    l.strip_prefix("- [x]")
-        .or_else(|| l.strip_prefix("- [X]"))
-        .map(str::trim)
-}
-
-fn unchecked_text(line: &str) -> Option<&str> {
-    line.trim_start().strip_prefix("- [ ]").map(str::trim)
-}
-
 /// The checklist with every unchecked task that names one of `paths`
 /// checked, or `None` when nothing changes. Add only: a checked task is
 /// never unchecked here (only the plan check, `save_checked_tasks`, may).
@@ -2390,16 +2459,29 @@ struct TaskTracker {
     s3: aws_sdk_s3::Client,
     bucket: String,
     key: String,
+    /// The whole saved checklist.
     tasks_md: std::sync::Mutex<String>,
+    /// The round's repository and the tasks it was given.
+    repo: String,
+    round: String,
 }
 
 impl TaskTracker {
-    fn new(s3: &aws_sdk_s3::Client, bucket: &str, key: &str, tasks_md: &str) -> Self {
+    fn new(
+        s3: &aws_sdk_s3::Client,
+        bucket: &str,
+        key: &str,
+        tasks_md: &str,
+        repo: &str,
+        round: &str,
+    ) -> Self {
         Self {
             s3: s3.clone(),
             bucket: bucket.to_string(),
             key: key.to_string(),
             tasks_md: std::sync::Mutex::new(tasks_md.to_string()),
+            repo: repo.to_string(),
+            round: round.to_string(),
         }
     }
 
@@ -2407,7 +2489,8 @@ impl TaskTracker {
     async fn mark_files_done(&self, paths: &[&str]) {
         let updated = {
             let mut md = self.tasks_md.lock().unwrap();
-            let Some(new_md) = tick_files(&md, paths) else {
+            let ticked = super::plan_whole::tick_round(&md, &self.repo, &self.round, paths);
+            let Some(new_md) = ticked else {
                 return;
             };
             *md = new_md.clone();
@@ -2485,6 +2568,11 @@ struct WriteToolExecutor<'a> {
     /// run yet ⇒ no red seen); set on every run_checks so the finish path can
     /// warn when the agent stops on a red result.
     last_checks_passed: std::sync::atomic::AtomicBool,
+    /// The checks run whatever result is kept for this code, until they gave
+    /// one (`held_fix::HeldFix::recheck`).
+    checks_anew: std::sync::atomic::AtomicBool,
+    /// The trees the checks ran on in this pass.
+    trees_run: std::sync::Mutex<Vec<String>>,
     /// Derived codegen command (None when the repo has no codegen).
     codegen_cmd: Option<String>,
     /// Public per-repo codegen env (e.g. Sanity projectId/dataset) passed to the
@@ -2535,12 +2623,8 @@ struct WriteToolExecutor<'a> {
     /// Agent permissions for the sandbox: each command run_checks and
     /// run_codegen would run is asked of the gate first.
     policy: Option<common::agent_policy::Gate>,
-    /// The team's git conventions and this ticket's tokens: every commit
-    /// message follows the team's commit template.
-    commits: (
-        common::git_conventions::GitConventions,
-        common::git_conventions::Tokens,
-    ),
+    /// How its commit messages read.
+    commits: super::words::CommitWords,
 }
 
 /// How many times the generated-file guard rejects edits to the SAME path
@@ -2690,10 +2774,8 @@ fn tool_write_paths(input: &serde_json::Value) -> Vec<String> {
 }
 
 impl<'a> WriteToolExecutor<'a> {
-    /// The commit message for the agent's own `message`, in the team's
-    /// commit template when it set one.
     fn commit_message(&self, message: &str) -> String {
-        self.commits.0.commit_message(&self.commits.1, message)
+        self.commits.message(message)
     }
 
     async fn execute_tool(
@@ -4255,10 +4337,20 @@ impl<'a> WriteToolExecutor<'a> {
                 self.node_version.as_deref(),
                 self.terraform_version.as_deref(),
                 crate::clients::sandbox::step_deadline(self.deadline),
+                self.checks_anew.load(std::sync::atomic::Ordering::SeqCst),
             )
             .await
         {
-            Ok(o) if o.ran => {
+            Ok((o, kept)) if o.ran => {
+                self.checks_anew
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                let kept = {
+                    let mut here = self.trees_run.lock().unwrap();
+                    if !kept {
+                        here.push(tree.clone());
+                    }
+                    kept && !here.contains(&tree)
+                };
                 crate::clients::sandbox::NoResults::clear(run_id);
                 self.unchecked
                     .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -4270,12 +4362,14 @@ impl<'a> WriteToolExecutor<'a> {
                 // check a fix round is spent on.
                 let judged = super::check_plan::judge(&plan, &steps, &changed, &o.output);
                 let codes = judged.codes.clone();
-                let lines = judged.lines(&steps);
+                let mut lines = judged.lines(&steps);
+                lines.extend(super::checks::left_to_ci(&self.ci_commands));
                 let mut record = super::proof::SandboxRecord::from_steps(&steps, &codes);
                 record.failure = judged.unchecked_reason();
                 record.steps = super::check_plan::step_runs(&steps, &judged, &o.output);
                 record.browser = browser;
                 record.on = source.clone();
+                record.kept = kept;
                 let known = self.remember(run_id, &record).await;
                 *self.sandbox_record.lock().unwrap() = record;
                 // Record the verdict so the finish path can catch a stop-on-red.
@@ -4337,7 +4431,7 @@ impl<'a> WriteToolExecutor<'a> {
                 note(checks_outcome(passed, &codes));
                 Ok(json!(report))
             }
-            Ok(o) if o.short_of_time() => {
+            Ok((o, _)) if o.short_of_time() => {
                 note(LogOutcome::soft_fail(
                     "not finished: owed to the next step, which has its full time",
                 ));
@@ -4361,7 +4455,7 @@ impl<'a> WriteToolExecutor<'a> {
                      check passed: none has finished on these changes."
                 ))
             }
-            Ok(o) => {
+            Ok((o, _)) => {
                 if let Some((mut seen, lines)) =
                     super::push_checks::red_before_stop(&plan, &steps, &changed, &o)
                 {
@@ -6036,6 +6130,8 @@ mod task_prompt_tests {
         assert!(with.find("## Repository Instructions") < with.find("## Your team's instructions"));
         let without = coder_system("acme", "web", "", "  \n", "");
         assert!(!without.contains("team's instructions"));
+        // What people write to a run stays inside CoderHelm, for every coder.
+        assert!(without.contains(common::steer::STAYS_HERE));
         // Every coder owns the outcome, with the human-only list as its only stop.
         assert!(without.contains(&super::super::ownership::coder_stance()));
     }

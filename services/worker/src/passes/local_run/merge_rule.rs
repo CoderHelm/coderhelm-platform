@@ -8,6 +8,7 @@
 
 use common::local_runs::api::machines::Executor;
 use common::local_runs::store::RunRecord;
+use common::local_runs::wrote;
 
 use crate::clients::github::GitHubClient;
 use crate::WorkerState;
@@ -70,17 +71,17 @@ pub(crate) fn holds(f: &Facts) -> Option<String> {
             f.person_name
         ));
     }
-    if !f.person_writes {
-        return Some(format!(
-            "{} can't write to this repository now; a person with write access merges this one.",
-            f.person_name
-        ));
-    }
     // An approval can't be told from their own.
     if !f.unknown.is_empty() {
         return Some(format!(
             "CoderHelm doesn't know the GitHub account of everybody whose machine wrote some of this ({}); a person merges this one.",
             f.unknown.join(", ")
+        ));
+    }
+    if !f.person_writes {
+        return Some(format!(
+            "{} can't write to this repository now; a person with write access merges this one.",
+            f.person_name
         ));
     }
     let wrote = |l: &String| f.logins.iter().any(|w| w.eq_ignore_ascii_case(l));
@@ -94,12 +95,19 @@ pub(crate) fn holds(f: &Facts) -> Option<String> {
     }
     if !other {
         return Some(format!(
-            "Needs a review from someone other than {} before merge.",
+            "Needs a review from someone other than {} before merge. If nobody else can review it, merge it on GitHub.",
             super::multi::names(&f.writers)
         ));
     }
     None
 }
+
+/// Said of a pull request whose commits GitHub doesn't list to the end.
+const TOO_MANY: &str = "This pull request has more commits than GitHub lists, so CoderHelm can't tell whose work is in all of them; a person merges this one.";
+
+/// Said of a pull request that work came into from more others than
+/// [`MOST_FOLLOWED`].
+const TOO_FAR: &str = "Work from more pull requests is in this one than CoderHelm follows, so it can't tell whose work is in all of them; a person merges this one.";
 
 /// Whose machines wrote some of a pull request.
 #[derive(Default)]
@@ -126,28 +134,32 @@ impl Writers {
 /// CoderHelm wrote from a machine's work have that person as their author.
 async fn writers(
     state: &WorkerState,
-    github: &GitHubClient,
     team: &str,
-    (owner, repo, number): (&str, &str, u64),
     runs: &[RunRecord],
+    commits: &[serde_json::Value],
+    app: &str,
 ) -> Result<Writers, String> {
     let mut all = Writers::default();
     let mut ids: Vec<String> = runs.iter().flat_map(|r| r.writers()).collect();
     ids.sort();
     ids.dedup();
+    let mut only_named: Vec<String> = Vec::new();
     for id in &ids {
+        if let Some(name) = wrote::only_a_name(id) {
+            only_named.push(name.to_string());
+            continue;
+        }
+        if id == wrote::NOT_KNOWN {
+            all.add("somebody", "");
+            continue;
+        }
         match super::find_member(state, team, id).await? {
             Some(m) => all.add(&super::person_label(&m), &m.github_login),
             None => all.add("somebody who left the team", ""),
         }
     }
-    let said = |e: Box<dyn std::error::Error + Send + Sync>| {
-        format!("whose work is on the pull request wasn't read ({e})")
-    };
-    let app = github.app_bot_login().await.map_err(said)?;
-    let commits = github.list_pr_commits_all(owner, repo, number).await;
-    for c in commits.map_err(said)? {
-        match common::branch_commits::from_a_machine(&c, &app) {
+    for c in commits {
+        match common::branch_commits::from_a_machine(c, app) {
             Some(Ok(login)) => all.add(&login, &login),
             Some(Err(name)) if !all.names.contains(&name) => all.add(&name, ""),
             _ => {}
@@ -157,8 +169,15 @@ async fn writers(
     // is nobody's above, that person can't be told from who approved.
     for r in runs.iter().filter(|r| r.wrote.people.is_empty()) {
         let name = &r.wrote.name;
-        if !name.is_empty() && !all.names.contains(name) && !ids.contains(name) {
-            all.add(name, "");
+        if !name.is_empty() && !ids.contains(name) {
+            only_named.push(name.clone());
+        } else if name.is_empty() && r.writers().is_empty() && r.has_a_persons_work() {
+            all.add("somebody", "");
+        }
+    }
+    for name in only_named {
+        if !all.names.contains(&name) {
+            all.add(&name, "");
         }
     }
     all.unknown.sort();
@@ -166,28 +185,181 @@ async fn writers(
     Ok(all)
 }
 
-/// The rule for pull request `number`, read now. `None` for one that no
+/// The work that is in a pull request.
+#[derive(Default)]
+struct Work {
+    /// The runs that worked on the pull request itself.
+    runs: Vec<RunRecord>,
+    /// Those, the runs of every other pull request whose work came into it,
+    /// and what was written down on those.
+    all: Vec<RunRecord>,
+    commits: Vec<serde_json::Value>,
+    /// Why it can't be told whose work is in all of it.
+    not_all: Option<&'static str>,
+}
+
+fn branch(pr: &serde_json::Value, end: &str) -> String {
+    let at = pr[end]["ref"].as_str();
+    at.unwrap_or_default().to_string()
+}
+
+/// The pull requests read for one: itself and every other whose work came into
+/// it. Each is two requests to GitHub or a few more, and a gate looks about 40
+/// times an hour, of the 5,000 requests GitHub allows in one.
+const MOST_FOLLOWED: usize = 30;
+
+/// When the work in a pull request began at the latest: its oldest commit or
+/// its own beginning, and a month for commits that were written anew.
+fn since(pr: &serde_json::Value, commits: &[serde_json::Value]) -> i64 {
+    let at = |v: &serde_json::Value| {
+        let at = chrono::DateTime::parse_from_rfc3339(v.as_str()?).ok()?;
+        Some(at.timestamp())
+    };
+    let of = commits.iter().map(|c| at(&c["commit"]["author"]["date"]));
+    let all = of.chain([at(&pr["created_at"])]).flatten();
+    all.min().unwrap_or(0) - 30 * 86_400
+}
+
+/// Reads the pull request `number`, and to the end what came into it from
+/// others: those merged into its branch and not in its base yet, the one it lands again
+/// (`dead_base`), and those a run of it was built on, unless they are in its
+/// base already or it goes into them.
+async fn work_in(
+    state: &WorkerState,
+    github: &GitHubClient,
+    team: &str,
+    (owner, repo, number): (&str, &str, u64),
+    pr: &serde_json::Value,
+) -> Result<Work, String> {
+    use common::run_prs::{branch_key, pr_key};
+    let full = format!("{owner}/{repo}");
+    let t = super::tables(state);
+    let listed = t.every_run(team).await?;
+    let unread = |n: u64, e: Box<dyn std::error::Error + Send + Sync>| {
+        format!("whose work is on #{n} wasn't read ({e})")
+    };
+    let mut work = Work::default();
+    let mut seen = std::collections::BTreeSet::from([number]);
+    let mut todo = vec![(number, pr.clone())];
+    let into_base = branch(pr, "base");
+    // What is on the base already, and since when that was read.
+    let mut there = (i64::MAX, std::collections::HashSet::new());
+    while let Some((n, pr)) = todo.pop() {
+        if seen.len() > MOST_FOLLOWED {
+            work.not_all = Some(TOO_FAR);
+            break;
+        }
+        let (head, base) = (branch(&pr, "head"), branch(&pr, "base"));
+        let keys = [pr_key(&full, n), branch_key(&full, &head)];
+        let mut runs = t.runs_among(team, &listed, &keys).await?;
+        if n == number {
+            work.runs = runs.clone();
+        }
+        runs.extend(t.wrote_on(team, (&full, n)).await?);
+        let commits = github.list_pr_commits_all(owner, repo, n).await;
+        let commits = commits.map_err(|e| unread(n, e))?;
+        if commits.len() >= common::branch_commits::LISTED {
+            work.not_all = Some(TOO_MANY);
+            break;
+        }
+        // A branch of a fork has the same name as one here.
+        let here = pr["head"]["repo"]["full_name"].as_str();
+        if here.is_none_or(|h| h.eq_ignore_ascii_case(&full)) && !head.is_empty() {
+            let from = since(&pr, &commits);
+            let merged = github.pulls_merged_into(owner, repo, &head, from);
+            let merged = merged.await.map_err(|e| unread(n, e))?;
+            for into in merged {
+                // A long lived branch had others merged into it that went to
+                // the base before. One that is found in neither counts as in.
+                let sha = into["merge_commit_sha"].as_str().unwrap_or_default();
+                if !sha.is_empty() && !commits.iter().any(|c| c["sha"] == sha) {
+                    if from < there.0 {
+                        let read = github.commits_since(owner, repo, &into_base, from).await;
+                        there = (from, read.map_err(|e| unread(n, e))?);
+                    }
+                    if there.1.contains(sha) {
+                        continue;
+                    }
+                }
+                if let Some(m) = into["number"].as_u64().filter(|m| seen.insert(*m)) {
+                    todo.push((m, into));
+                }
+            }
+        }
+        work.commits.extend(commits);
+        let mut from = Vec::new();
+        let again = head.strip_prefix(crate::passes::dead_base::LAND_PREFIX);
+        from.extend(again.and_then(|n| Some((n.parse::<u64>().ok()?, false))));
+        let prefix = pr_key(&full, 0);
+        let prefix = prefix.trim_end_matches('0');
+        let on = runs.iter().flat_map(|r| &r.wrote.built_on);
+        from.extend(on.filter_map(|k| Some((k.strip_prefix(prefix)?.parse::<u64>().ok()?, true))));
+        for (other, built_on) in from {
+            if seen.contains(&other) {
+                continue;
+            }
+            let read = github.get_pull_request(owner, repo, other).await;
+            let read = read.map_err(|e| unread(other, e))?;
+            let merged = read["merged"].as_bool() == Some(true) || read["merged_at"].is_string();
+            let in_base = merged && branch(&read, "base") == base;
+            if built_on && (in_base || branch(&read, "head") == base) {
+                continue;
+            }
+            seen.insert(other);
+            todo.push((other, read));
+        }
+        work.all.extend(runs);
+    }
+    Ok(work)
+}
+
+/// What [`check`] says of a pull request.
+#[derive(Debug, Default)]
+pub(crate) struct Said {
+    /// What the merge waits for; `None` when CoderHelm may merge.
+    pub waits: Option<String>,
+    /// The logins of those whose machines wrote some of it. The last look
+    /// before the merge doesn't count their approvals
+    /// (`review_actions::lacks_somebody_else`).
+    pub writers: Vec<String>,
+}
+
+/// The rule for pull request `number`, read now. Nothing for one that no
 /// machine wrote any of. What can't be read is an error, never a yes.
+/// `approved_by`: the people whose own approval covers the change as it is
+/// (`review_actions::whose_approval_holds`), each able to write here.
 pub(crate) async fn check(
     state: &WorkerState,
     github: &GitHubClient,
     team: &str,
     (owner, repo, number): (&str, &str, u64),
-    by_app: bool,
     approved_by: &[String],
     ci_passed: bool,
-) -> Result<Option<String>, String> {
+) -> Result<Said, String> {
     let full = format!("{owner}/{repo}");
-    let runs = crate::passes::pr_holder::every_run_on(state, team, (&full, number)).await?;
-    if runs.is_empty() && !by_app {
-        return Ok(None);
+    let said = |e: Box<dyn std::error::Error + Send + Sync>| {
+        format!("whose work is on the pull request wasn't read ({e})")
+    };
+    let pr = github.get_pull_request(owner, repo, number).await;
+    let pr = pr.map_err(said)?;
+    let app = github.app_bot_login().await.map_err(said)?;
+    let on = (owner, repo, number);
+    let work = work_in(state, github, team, on, &pr).await?;
+    // Whoever's work isn't seen isn't named, and could be the one who
+    // approved: a person decides.
+    if let Some(why) = work.not_all {
+        return Ok(Said {
+            waits: Some(why.to_string()),
+            writers: Vec::new(),
+        });
     }
-    let wrote = writers(state, github, team, (owner, repo, number), &runs).await?;
+    let wrote = writers(state, team, &work.all, &work.commits, &app).await?;
+    let runs = work.runs;
     // By whose work there is, never by a round that a machine only had.
     let on_a_machine = |r: &&RunRecord| r.executor == Executor::Local || r.has_a_persons_work();
     let rec = runs.iter().find(on_a_machine);
     if rec.is_none() && wrote.names.is_empty() && wrote.unknown.is_empty() {
-        return Ok(None);
+        return Ok(Said::default());
     }
     let of_run = rec.map(|r| r.person.as_str()).unwrap_or_default();
     let (name, login) = match super::find_member(state, team, of_run).await? {
@@ -216,7 +388,7 @@ pub(crate) async fn check(
     // The repository's CI decides the rest: `await_merge` comes here only
     // with no check red or running, and `ci_passed` says one of them passed.
     let there = match rec {
-        Some(r) => super::machine_checks::load_in(state, team, &r.run_id, &full).await,
+        Some(r) => super::machine_checks::read_in(state, team, &r.run_id, &full).await?,
         None => None,
     };
     let outside = |failed: bool| -> Vec<String> {
@@ -231,7 +403,8 @@ pub(crate) async fn check(
     if !login.is_empty() {
         everybody.add(&name, &login);
     }
-    Ok(holds(&Facts {
+    let writers = everybody.logins.clone();
+    let waits = holds(&Facts {
         ci_silent: !ci_passed
             && there
                 .iter()
@@ -250,7 +423,8 @@ pub(crate) async fn check(
         logins: everybody.logins,
         unknown: everybody.unknown,
         approved_by: approved_by.to_vec(),
-    }))
+    });
+    Ok(Said { waits, writers })
 }
 
 /// Whether the upload gate flagged something on a landed round of the run.
@@ -308,7 +482,7 @@ mod tests {
         };
         assert_eq!(
             holds(&f).as_deref(),
-            Some("Needs a review from someone other than Priya Raman before merge.")
+            Some("Needs a review from someone other than Priya Raman before merge. If nobody else can review it, merge it on GitHub.")
         );
         let none = Facts {
             approved_by: vec![],

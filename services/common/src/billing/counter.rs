@@ -128,6 +128,17 @@ pub async fn link_account(table: &dyn Table, team: &str, account: u64) -> Result
     Ok(())
 }
 
+/// Takes back [`link_account`]: `team` no longer uses the account.
+pub async fn unlink_account(table: &dyn Table, team: &str, account: u64) -> Result<(), String> {
+    for (pk, sk) in [
+        (account_pk(account), account_link_sk(team)),
+        (team.to_string(), team_link_sk(account)),
+    ] {
+        table.delete(&pk, &sk).await.map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// Accounts already recorded for a team in this instance (so an event
 /// doesn't write the link again every time).
 pub fn seen_link(team: &str, account: u64) -> bool {

@@ -271,6 +271,11 @@ pub struct Round {
     pub checkpoint: String,
     /// What the last step changed, for the round's one status line.
     pub last_progress: String,
+    /// The requests on the run (`crate::steer`) the round is to answer: a round
+    /// that takes its work up answers them too.
+    pub asked: Vec<String>,
+    /// The review comments its last coder had. `None` when it isn't known.
+    pub comments: Option<Vec<String>>,
 }
 
 /// The branch a round on `pr_branch` keeps its checkpoints on: a branch of
@@ -320,6 +325,16 @@ fn get_n(m: &HashMap<String, AttributeValue>, k: &str) -> u32 {
         .unwrap_or(0)
 }
 
+fn list_of(l: &[String]) -> AttributeValue {
+    AttributeValue::L(l.iter().map(|v| s(v)).collect())
+}
+
+fn get_list(m: &HashMap<String, AttributeValue>, k: &str) -> Vec<String> {
+    let list = m.get(k).and_then(|v| v.as_l().ok());
+    let texts = list.into_iter().flatten().filter_map(|v| v.as_s().ok());
+    texts.cloned().collect()
+}
+
 /// A round's instructions as the record keeps them (at most
 /// [`MAX_FEEDBACK_CHARS`]).
 pub fn cut_feedback(text: &str) -> String {
@@ -360,6 +375,8 @@ impl Round {
             ci_only: String::new(),
             checkpoint: String::new(),
             last_progress: String::new(),
+            asked: Vec::new(),
+            comments: None,
         }
     }
 
@@ -421,7 +438,7 @@ impl Round {
     }
 
     pub fn to_attr(&self) -> AttributeValue {
-        AttributeValue::M(HashMap::from([
+        let mut m = HashMap::from([
             ("kind".to_string(), s(self.kind.as_str())),
             ("number".to_string(), n(self.number)),
             ("attempt".to_string(), n(self.attempt)),
@@ -449,7 +466,12 @@ impl Round {
                 "last_progress".to_string(),
                 s(&cut(&self.last_progress, 300)),
             ),
-        ]))
+            ("asked".to_string(), list_of(&self.asked)),
+        ]);
+        if let Some(ids) = &self.comments {
+            m.insert("comments".to_string(), list_of(ids));
+        }
+        AttributeValue::M(m)
     }
 
     pub fn from_attr(v: &AttributeValue) -> Option<Round> {
@@ -477,14 +499,12 @@ impl Round {
             last_head: get_s(m, "last_head"),
             idle: get_n(m, "idle"),
             failing: get_s(m, "failing"),
-            open: m
-                .get("open")
-                .and_then(|v| v.as_l().ok())
-                .map(|l| l.iter().filter_map(|f| f.as_s().ok().cloned()).collect())
-                .unwrap_or_default(),
+            open: get_list(m, "open"),
             ci_only: get_s(m, "ci_only"),
             checkpoint: get_s(m, "checkpoint"),
             last_progress: get_s(m, "last_progress"),
+            asked: get_list(m, "asked"),
+            comments: m.contains_key("comments").then(|| get_list(m, "comments")),
         })
     }
 
@@ -526,6 +546,8 @@ pub struct Incomplete {
     /// The round finished its work but CoderHelm's checks held it from
     /// landing; the work waits on `wip_branch`, whole.
     pub held: bool,
+    /// The requests the round was to answer ([`Round::asked`]).
+    pub asked: Vec<String>,
 }
 
 impl Incomplete {
@@ -543,6 +565,7 @@ impl Incomplete {
             wip_branch: round.wip_branch.clone(),
             base_sha: round.base_sha.clone(),
             held: false,
+            asked: round.asked.clone(),
         }
     }
 
@@ -594,6 +617,7 @@ impl Incomplete {
             ("wip_branch".to_string(), s(&self.wip_branch)),
             ("base_sha".to_string(), s(&self.base_sha)),
             ("held".to_string(), AttributeValue::Bool(self.held)),
+            ("asked".to_string(), list_of(&self.asked)),
         ]))
     }
 
@@ -635,6 +659,7 @@ impl Incomplete {
                 .and_then(|v| v.as_bool().ok())
                 .copied()
                 .unwrap_or(false),
+            asked: get_list(m, "asked"),
         })
     }
 
@@ -652,6 +677,7 @@ impl Incomplete {
             now,
         );
         r.wip_branch = self.wip_branch.clone();
+        r.asked = self.asked.clone();
         Some(r.parked(false))
     }
 
@@ -748,9 +774,10 @@ pub fn may_resume_kept(status: &str, pr_number: u64, inc: &Incomplete) -> bool {
             && matches!(status, "needs_input" | "failed"))
 }
 
-/// Set on a run when a person's Retry sends it back to its red check: the
-/// worker gives the fix loop a fresh count of cycles and stalls once, and
-/// removes it. What the earlier fixes learned (`held_fix`) stays.
+/// Set on a run when a person's Retry sends it back to its red check, or to
+/// the CI fix round that ended with its fix held: the worker gives the fix
+/// loop a fresh count of cycles and stalls once, and removes it. What the
+/// earlier fixes learned (`held_fix`) stays.
 pub const RETRY_RED_CI_FIELD: &str = "ci_retry_fresh";
 
 /// What a person's Retry of a red CI stop removes from the run record, so
@@ -768,16 +795,66 @@ pub const RETRY_RED_CI_REMOVES: [&str; 4] = [
     "round_redrives",
 ];
 
-/// The update a person's Retry of a red CI stop makes on the run record:
-/// waiting on CI again, the push, stall and cycle counts afresh
-/// ([`RETRY_RED_CI_FIELD`]) and [`RETRY_RED_CI_REMOVES`] gone. Its names
-/// and values: `#s`, `#fresh`, `:s`, `:sri`, `:p`, `:t`, `:zero`, `:no`.
-pub fn retry_red_ci_update() -> String {
-    format!(
-        "SET #s = :s, status_run_id = :sri, current_pass = :p, updated_at = :t, #fresh = :t, \
-         auto_fix_pushes = :zero, stall_count = :zero, last_fix_noop = :no REMOVE {}",
-        RETRY_RED_CI_REMOVES.join(", ")
-    )
+/// What a person's Retry of a CI fix writes on the run record: the fields it
+/// sets and those it removes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RetryUpdate {
+    pub set: Vec<(&'static str, AttributeValue)>,
+    pub remove: Vec<&'static str>,
+}
+
+/// A run that stopped on red CI, or on a CI fix it held, waits on CI again:
+/// the push, stall and cycle counts afresh ([`RETRY_RED_CI_FIELD`]) and
+/// [`RETRY_RED_CI_REMOVES`] gone. `round`: the held round, which goes on
+/// first in place of its ending.
+pub fn retry_ci_fix(run_id: &str, now: &str, round: Option<&Round>) -> RetryUpdate {
+    let mut set = vec![
+        ("status", s("awaiting_ci")),
+        (
+            "status_run_id",
+            crate::run_ending::working(crate::run_ending::Working::AwaitingCi, run_id).sri_attr(),
+        ),
+        ("current_pass", s("awaiting_ci")),
+        ("updated_at", s(now)),
+        (RETRY_RED_CI_FIELD, s(now)),
+        ("auto_fix_pushes", n(0)),
+        ("stall_count", n(0)),
+        ("last_fix_noop", AttributeValue::Bool(false)),
+    ];
+    let mut remove = RETRY_RED_CI_REMOVES.to_vec();
+    if let Some(r) = round {
+        set.push((FIELD, r.to_attr()));
+        remove.push(INCOMPLETE_FIELD);
+    }
+    RetryUpdate { set, remove }
+}
+
+impl RetryUpdate {
+    /// The update expression, over [`RetryUpdate::names`] and
+    /// [`RetryUpdate::values`].
+    pub fn expression(&self) -> String {
+        let set: Vec<String> = (0..self.set.len())
+            .map(|i| format!("#set{i} = :set{i}"))
+            .collect();
+        let gone: Vec<String> = (0..self.remove.len())
+            .map(|i| format!("#gone{i}"))
+            .collect();
+        format!("SET {} REMOVE {}", set.join(", "), gone.join(", "))
+    }
+
+    pub fn names(&self) -> Vec<(String, String)> {
+        let set = self.set.iter().enumerate();
+        let gone = self.remove.iter().enumerate();
+        set.map(|(i, (k, _))| (format!("#set{i}"), k.to_string()))
+            .chain(gone.map(|(i, k)| (format!("#gone{i}"), k.to_string())))
+            .collect()
+    }
+
+    pub fn values(&self) -> Vec<(String, AttributeValue)> {
+        let set = self.set.iter().enumerate();
+        set.map(|(i, (_, v))| (format!(":set{i}"), v.clone()))
+            .collect()
+    }
 }
 
 /// Whether Retry goes straight back to the red check on the run's own pull
@@ -987,20 +1064,36 @@ mod tests {
     /// same run; any other stop starts the ticket over as before.
     #[test]
     fn a_retry_counts_the_fix_loop_afresh_and_keeps_what_was_learned() {
-        let u = retry_red_ci_update();
-        let removes = &u[u.find(" REMOVE ").expect("removes") + 8..];
-        for field in RETRY_RED_CI_REMOVES {
-            assert!(removes.split(", ").any(|f| f == field), "{field}: {u}");
+        let round = Round::start(Kind::CiFix, 1, "abc", "Fix CI.", true, now());
+        for held in [None, Some(&round)] {
+            let u = retry_ci_fix("r1", "t", held);
+            for field in RETRY_RED_CI_REMOVES {
+                assert!(u.remove.contains(&field), "{field}: {u:?}");
+            }
+            for (field, starts) in [
+                ("auto_fix_pushes", n(0)),
+                ("stall_count", n(0)),
+                ("last_fix_noop", AttributeValue::Bool(false)),
+                (RETRY_RED_CI_FIELD, s("t")),
+            ] {
+                assert!(u.set.contains(&(field, starts)), "{field}: {u:?}");
+            }
+            assert_eq!(u.remove.contains(&INCOMPLETE_FIELD), held.is_some());
+            assert_eq!(u.set.iter().any(|(k, _)| *k == FIELD), held.is_some());
+            // What the earlier fixes learned is never touched.
+            let names = u.names();
+            assert!(!names.iter().any(|(_, field)| field == "ci_held_fix"));
+            // The table refuses a name or a value the expression doesn't use.
+            let said = format!("{} ", u.expression().replace(',', " "));
+            let values = u.values();
+            for used in names
+                .iter()
+                .map(|(k, _)| k)
+                .chain(values.iter().map(|(k, _)| k))
+            {
+                assert!(said.contains(&format!("{used} ")), "{used}: {said}");
+            }
         }
-        for counted in [
-            "auto_fix_pushes = :zero",
-            "stall_count = :zero",
-            "last_fix_noop = :no",
-        ] {
-            assert!(u.contains(counted), "{counted}: {u}");
-        }
-        // What the earlier fixes learned is never removed.
-        assert!(!u.contains("ci_held_fix"), "{u}");
     }
 
     #[test]
@@ -1028,6 +1121,26 @@ mod tests {
         assert!(may_resume_kept("completed", 7, &left));
         let resumed = kept.resume_round(now).expect("a round");
         assert_eq!(resumed.wip_branch, "coderhelm-wip/feat/cart");
+    }
+
+    /// Whoever takes up a round's work answers what the round was asked.
+    #[test]
+    fn a_round_keeps_which_requests_it_answers() {
+        let mut round = Round::start(Kind::Feedback, 1, "abc", "Say it shorter.", false, now());
+        round.wip_branch = wip_branch("feat/cart");
+        round.asked = vec!["review-comment-31".into(), "said-t-0".into()];
+        let back = Round::from_attr(&round.parked(true).to_attr()).unwrap();
+        assert_eq!(back.asked, round.asked);
+        assert_eq!(back.comments, None);
+        round.comments = Some(Vec::new());
+        let back = Round::from_attr(&round.to_attr()).unwrap();
+        assert_eq!(back.comments, round.comments);
+        let left = Incomplete::of(&back, "out of time", "t");
+        let left = Incomplete::from_attr(&left.to_attr()).unwrap();
+        assert_eq!(left.asked, round.asked);
+        assert_eq!(left.resume_round(now()).unwrap().asked, round.asked);
+        let work = crate::held_work::Outstanding::from_incomplete(&left).unwrap();
+        assert_eq!(work.asked, round.asked);
     }
 
     use super::*;

@@ -226,6 +226,7 @@ fn not_there_yet() -> &'static [regex::Regex] {
             r"\bonly (?:exists? )?(?:in|on) (?:the |an? )?(?:still )?open (?:pr|pull request)\b".to_string(),
             r"\b(?:until|once|after|when)\b[^.;]{0,60}?\b(?:merges?|(?:is|are|has|have|been) merged|lands?)\b"
                 .to_string(),
+            ON_MAIN.to_string(),
             r"\b(?:still|yet) to be (?:built|merged|created|implemented)\b".to_string(),
         ]
         .iter()
@@ -233,6 +234,10 @@ fn not_there_yet() -> &'static [regex::Regex] {
         .collect()
     })
 }
+
+/// "After #12 is on `main`": the same as after it merges.
+const ON_MAIN: &str =
+    r"\b(?:until|once|after|when)\b[^.;]{0,60}?\b(?:is|are) (?:on|in) (?:the )?`?main\b";
 
 /// Whether the cause says the ticket's target doesn't exist yet.
 pub fn target_missing(cause: &str) -> bool {
@@ -251,11 +256,12 @@ pub fn target_missing(cause: &str) -> bool {
 /// merges"), or the ticket or pull request its missing part comes from.
 /// Work for after this same pull request merges waits for nobody else.
 pub fn task_waits(item: &str) -> bool {
-    static RES: std::sync::OnceLock<[regex::Regex; 2]> = std::sync::OnceLock::new();
-    let [merge, own] = RES.get_or_init(|| {
+    static RES: std::sync::OnceLock<[regex::Regex; 3]> = std::sync::OnceLock::new();
+    let [merge, own, on_main] = RES.get_or_init(|| {
         [
             r"\b(?:until|once|after|when)\b[^.;]{0,60}?\b(?:merges?|(?:is|are|has|have|been) merged|lands?)\b",
-            r"\b(?:until|once|after|when)\s+(?:this|the)\s+(?:same\s+)?(?:pr|pull request|change|branch)\s+(?:merges?|is merged|has merged|lands?)\b",
+            r"\b(?:until|once|after|when)\s+(?:this|the)\s+(?:same\s+)?(?:pr|pull request|change|branch)\s+(?:merges?|is merged|has merged|lands?|is on `?main)\b",
+            ON_MAIN,
         ]
         .map(|p| regex::Regex::new(p).expect("a fixed pattern"))
     });
@@ -264,6 +270,7 @@ pub fn task_waits(item: &str) -> bool {
         return false;
     }
     merge.is_match(&t)
+        || on_main.is_match(&t)
         || (target_missing(item)
             && (!ticket_keys(item).is_empty() || !pull_refs(item, "own/repo").is_empty()))
 }

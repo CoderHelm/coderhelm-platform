@@ -248,6 +248,7 @@ fn duplicates_close_on_the_hourly_sweep_with_a_persons_close_steps() {
         "#s = :closed",
         "release_ticket_lock(",
         "merge_gate::stop(",
+        "await_merge::look_after_stop(",
         "may_close_own_pr(",
         "close_own_pr(",
         "conversation::jira(",

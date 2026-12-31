@@ -1396,7 +1396,8 @@ pub struct Refreshed {
 /// Checks an open pull request's redirects and links again and rewrites its
 /// section of the description, when `force` (a push, a request to merge) or
 /// when the evidence there is more than a day old. A diff with no entries
-/// drops the section. `None` when nothing was checked.
+/// drops the section. `None` when there was nothing to check; what can't be
+/// read is an error.
 #[allow(clippy::too_many_arguments)]
 pub async fn refresh_pr(
     state: &WorkerState,
@@ -1407,16 +1408,23 @@ pub async fn refresh_pr(
     pr_number: u64,
     run_id: &str,
     force: bool,
-) -> Option<Refreshed> {
-    let pr = github.get_pull_request(owner, repo, pr_number).await.ok()?;
+) -> Result<Option<Refreshed>, String> {
+    let unread = |e: Box<dyn std::error::Error + Send + Sync>| {
+        warn!(pr_number, error = %e, "The change couldn't be read for its link checks");
+        "couldn't read the change to check its redirects and links".to_string()
+    };
+    let pr = github.get_pull_request(owner, repo, pr_number).await;
+    let pr = pr.map_err(unread)?;
     let body = pr["body"].as_str().unwrap_or("").to_string();
     let had = section_of(&body).is_some();
     if had && !force && !is_stale(&body, Utc::now()) {
-        return None;
+        return Ok(None);
     }
-    let base = pr["base"]["ref"].as_str()?;
-    let head = pr["head"]["ref"].as_str()?;
-    let diff = github.get_diff(owner, repo, base, head).await.ok()?;
+    let end = |end: &str| pr[end]["ref"].as_str().ok_or("it has no branch");
+    let base = end("base").map_err(|e| unread(e.into()))?;
+    let head = end("head").map_err(|e| unread(e.into()))?;
+    let diff = github.get_diff(owner, repo, base, head).await;
+    let diff = diff.map_err(unread)?;
     let found = entries(&diff);
     if found.is_empty() {
         if had {
@@ -1431,7 +1439,7 @@ pub async fn refresh_pr(
                 warn!(pr_number, error = %e, "Could not drop the link checks from the description");
             }
         }
-        return None;
+        return Ok(None);
     }
     let sites = stored_sites(&body);
     let change = Change {
@@ -1455,8 +1463,8 @@ pub async fn refresh_pr(
         if let Err(e) =
             crate::passes::description::save(github, owner, repo, pr_number, &updated).await
         {
+            // What they found counts all the same.
             warn!(pr_number, error = %e, "Could not save the link checks to the description");
-            return None;
         }
     }
     info!(
@@ -1465,10 +1473,10 @@ pub async fn refresh_pr(
         blocking = report.blocking().len(),
         "Link and redirect checks re-run on the open PR"
     );
-    Some(Refreshed {
+    Ok(Some(Refreshed {
         checked_at: report.checked_at,
         blocking: report.blocking(),
-    })
+    }))
 }
 
 // ─── Replies ────────────────────────────────────────────────

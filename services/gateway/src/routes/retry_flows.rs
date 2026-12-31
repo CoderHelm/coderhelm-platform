@@ -216,6 +216,59 @@ async fn retry_of_a_run_the_guard_stopped_takes_up_its_plan_and_branch() {
     assert_eq!(w.f.store.sent().len(), 1, "a second run was queued");
 }
 
+/// A run that ended with its CI fix held goes back to that round, and its
+/// counts and the red that held it start again. A review round has none.
+#[tokio::test]
+async fn retry_of_a_held_ci_fix_starts_its_counts_again() {
+    use common::run_round::{self, Incomplete, Kind, Round};
+    for (kind, fresh) in [(Kind::CiFix, true), (Kind::ReviewFix, false)] {
+        let w = World::with_run_stopped_in("review").await;
+        let now = chrono::Utc::now();
+        let mut round = Round::start(kind, 1, "abc", "Fix the failing test.", true, now);
+        round.wip_branch = run_round::wip_branch(BRANCH);
+        let held = Incomplete::held(&round, "`npm test` failed", &now.to_rfc3339());
+        let text = |v: &str| AttributeValue::S(v.to_string());
+        let three = AttributeValue::N("3".into());
+        // What the ending left on the record.
+        let left = [
+            (run_round::INCOMPLETE_FIELD, held.to_attr()),
+            ("ci_end", text("fix_held")),
+            ("last_error_sig", text("total is 3")),
+            ("ci_test_fixes", text("{}")),
+            ("round_redrives", three.clone()),
+            ("stall_count", three.clone()),
+            ("auto_fix_pushes", three),
+            ("last_fix_noop", AttributeValue::Bool(true)),
+        ];
+        super::local_runs::tables(&w.state)
+            .set_run(TEAM, RUN, &left)
+            .await
+            .unwrap();
+        assert_eq!(w.retry().await.as_deref(), Ok("resuming"));
+        let row = w.f.store.rows("runs").remove(0);
+        assert_eq!(row["status"], "awaiting_ci");
+        assert_eq!(row[run_round::FIELD]["state"], "pending");
+        assert_eq!(row[run_round::FIELD]["wip_branch"], round.wip_branch);
+        assert!(row[run_round::INCOMPLETE_FIELD].is_null());
+        assert_eq!(row[run_round::RETRY_RED_CI_FIELD].is_string(), fresh);
+        for gone in run_round::RETRY_RED_CI_REMOVES {
+            assert_eq!(row[gone].is_null(), fresh, "{gone}: {row}");
+        }
+        let counts = if fresh { (0, 0) } else { (3, 2) };
+        assert_eq!(row["stall_count"], counts.0);
+        assert_eq!(row["auto_fix_pushes"], counts.1);
+        assert_eq!(row["last_fix_noop"], !fresh);
+        let sent: Vec<Value> =
+            w.f.store
+                .sent()
+                .iter()
+                .map(|m| serde_json::from_str(m).unwrap())
+                .collect();
+        let goes_on = common::messages::ResumeMessage::of_retry(TEAM, RUN, 4242);
+        assert_eq!(sent, vec![serde_json::to_value(goes_on).unwrap()]);
+    }
+}
+
 /// A comment on an issue whose plan waits for a yes goes to the worker, which
 /// says where to give it: a command to CoderHelm starts no run by itself.
 #[tokio::test]
@@ -991,4 +1044,30 @@ async fn the_worker_is_tested_with_the_messages_queued_here() {
             "run UPDATE_QUEUED=1 cargo test -p gateway queued_here, and commit it"
         );
     }
+}
+
+/// Start over never deletes the repository's default branch, whatever is on
+/// it.
+#[tokio::test]
+async fn start_over_never_deletes_the_default_branch() {
+    let w = World::with_run_stopped_in("implement").await;
+    let on_main = [
+        ("repo", json!("acme/shop")),
+        ("branch", json!("main")),
+        ("status", json!("failed")),
+    ];
+    change(&w, &on_main);
+    w.on_github(false, &[]);
+    let gh = github();
+    gh.says(
+        "GET /repos/acme/shop/git/ref/heads/main",
+        vec![(200, json!({"object": {"sha": "abc1"}}))],
+    );
+    let gone = "DELETE /repos/acme/shop/git/refs/heads/main";
+    gh.says(gone, vec![(204, json!({}))]);
+    let (code, answer) = w.start_over().await;
+    assert_eq!(code, StatusCode::CONFLICT, "{answer}");
+    let why = answer["error"].as_str().unwrap();
+    assert!(why.contains("default branch"), "{why}");
+    assert!(!gh.was_asked(gone));
 }

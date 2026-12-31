@@ -47,7 +47,8 @@ Runs
   coderhelm interrupt <run>     stop it where it is; its work is kept and it waits for you
   coderhelm continue <run>      let an interrupted run go on
   coderhelm diff <run>          what it changed so far
-  coderhelm show <run> [--json]   one run: its state, plan, question and changed files
+  coderhelm show <run> [--json]   one run: its state, plan, questions and changed files
+  coderhelm answer <run> [\"...\"] [--json]   answer what it asked and it goes on; with no words, it asks you each question
   coderhelm wait <run> [--for done|needs-me] [--timeout 30m]   come back when it ended or needs you
   coderhelm retry <run> [--here|--cloud] [--json]   try a run again that failed or was cancelled
   coderhelm cancel <run> [--yes] [--json]   end a run; it says first what that does

@@ -50,6 +50,18 @@ pub fn stream_path(run_id: &str) -> PathBuf {
     dir().join(format!("{}.stream.log", safe(run_id)))
 }
 
+/// When something was last written of a run, by it or by Claude (a Unix
+/// time), 0 when nothing was.
+pub fn heard(run_id: &str) -> i64 {
+    [path(run_id), stream_path(run_id)]
+        .iter()
+        .filter_map(|p| fs::metadata(p).ok()?.modified().ok())
+        .filter_map(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .max()
+        .unwrap_or(0)
+}
+
 /// One line of a run's log.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Line {

@@ -627,6 +627,7 @@ async fn close_duplicate(
         {
             warn!(team_id, pr = number, error = %e, "Follow-up duplicate: auto-merge not stopped");
         }
+        super::await_merge::look_after_stop(state, team_id, (owner, repo, *number)).await;
     }
     if let Some(gh) = &github {
         for p in &to_close {

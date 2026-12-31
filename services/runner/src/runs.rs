@@ -17,7 +17,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use runner_api::run::RoundKind;
-use runner_api::steer::RunRow;
+use runner_api::steer::{RunQuestion, RunRow};
 use serde::{Deserialize, Serialize};
 
 use crate::daemon::{read_status, Status};
@@ -444,6 +444,20 @@ pub enum Group {
     Recent,
 }
 
+/// Where a run stands on the live screen. [`Group`] is what the commands
+/// print; it has a run that waits for its checks among the ended ones.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Stage {
+    WithYou,
+    NeedsYou,
+    /// Something works on it now, here or elsewhere.
+    Working,
+    /// It goes on by itself once something else happened ([`Row::waits`]).
+    Waiting,
+    #[default]
+    Ended,
+}
+
 /// A state or an ending in words.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Said {
@@ -524,6 +538,8 @@ pub struct Row {
     /// Why it ended as it did, in one line, when that is known.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub reason: String,
+    /// What it waits for a person to answer (`coderhelm answer`).
+    pub questions: Vec<RunQuestion>,
     /// Nothing works on it yet: it waits for its turn.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub queued: bool,
@@ -533,6 +549,27 @@ pub struct Row {
     /// An earlier run of the ticket on the row above it.
     #[serde(skip)]
     pub earlier: bool,
+    /// Where it stands on the live screen.
+    #[serde(skip)]
+    pub stage: Stage,
+    /// What it waits for, as one sentence, while it is [`Stage::Waiting`].
+    #[serde(skip)]
+    pub waits: String,
+    /// Since when it stands there (a Unix time), 0 when that isn't known.
+    #[serde(skip)]
+    pub stood: i64,
+    /// Its place among the rounds this machine takes next, as CoderHelm says
+    /// it: 1 is the next one, 0 when it doesn't say.
+    #[serde(skip)]
+    pub turn: u32,
+    /// Its last sign of life (a Unix time), 0 when it isn't known: what was
+    /// last written of it here, else CoderHelm's last news of it.
+    #[serde(skip)]
+    pub heard: i64,
+    /// Where it works now, as [`Row::place`]. A run whose history is here
+    /// can have gone on elsewhere.
+    #[serde(skip)]
+    pub works_at: String,
 }
 
 fn unix(at: &str) -> Option<i64> {
@@ -920,6 +957,10 @@ pub fn rows(
                 } else {
                     String::new()
                 },
+                questions: match says {
+                    Some(s) if !running => s.questions.clone(),
+                    _ => Vec::new(),
+                },
                 queued: false,
                 runs: 1,
                 earlier: false,
@@ -957,9 +998,18 @@ pub fn rows(
                 place: "here".into(),
                 logged: true,
                 can_retry: held.is_none() && says.is_some_and(|s| s.can_retry),
+                stage: Stage::default(),
+                waits: String::new(),
+                stood: 0,
+                turn: 0,
+                heard: 0,
+                works_at: String::new(),
             }
         })
         .collect();
+    for r in &mut out {
+        stand(r, known.get(&r.run_id), status, now);
+    }
     // The person's runs in CoderHelm's cloud and on their other machines.
     let mut others: Vec<&RunRow> = known
         .values()
@@ -968,17 +1018,130 @@ pub fn rows(
     others.sort_by(|a, b| b.run_id.cmp(&a.run_id));
     let this = status.map(|s| s.machine.as_str()).unwrap_or_default();
     out.extend(others.into_iter().map(|r| {
+        let says = r;
         let mut r = elsewhere(r, server, now);
         // It waits for its turn on this machine.
         if !this.is_empty() && r.place == this {
             r.place = "here".into();
         }
+        stand(&mut r, Some(says), status, now);
         r
     }));
     // What waits longest is first, what ended last is first; runs that work
     // keep their places.
     in_order(&mut out);
     out
+}
+
+/// Why nothing starts on this machine now, as the end of "Waits ...".
+fn wait_here(status: Option<&Status>, now: i64) -> String {
+    let mac = crate::view::here();
+    let Some(s) = status else {
+        return format!("until CoderHelm runs on {mac} again");
+    };
+    match crate::follow::machine_state(Some(s), now) {
+        "not_running" => format!("until CoderHelm runs on {mac} again"),
+        "offline" => format!("until {mac} reaches CoderHelm again"),
+        "paused" => format!("until runs on {mac} aren't paused any more"),
+        "not_ready" if s.readiness == [runner_api::Readiness::PlanLimit] => {
+            "until your Claude plan's limit resets".to_string()
+        }
+        "not_ready" => format!("until {mac} is ready for runs again"),
+        _ if s.slots > 0 && s.runs.len() >= s.slots as usize => match s.runs.len() {
+            1 => format!("for room on {mac}: 1 run going on"),
+            n => format!("for room on {mac}: {n} runs going on"),
+        },
+        _ => format!("for {mac} to pick it up"),
+    }
+}
+
+/// Says where a run stands, what it waits for and since when.
+pub(crate) fn stand(r: &mut Row, says: Option<&RunRow>, status: Option<&Status>, now: i64) {
+    let this = status.map(|s| s.machine.as_str()).unwrap_or_default();
+    // Where CoderHelm says that it works, which can be another place than
+    // the one whose history has it.
+    let place = says.map(|s| s.machine.as_str()).unwrap_or_default();
+    let turn = || match place {
+        "" => "Waits for its turn in CoderHelm's cloud".to_string(),
+        m if m == this => format!("Waits {}", wait_here(status, now)),
+        m => format!("Waits for {m} to pick it up"),
+    };
+    let queued =
+        says.is_some_and(|s| s.queued || matches!(s.status.as_str(), "pending" | "queued"));
+    let pull = match says.map(|s| s.pr_number).unwrap_or(0) {
+        0 => "its pull request".to_string(),
+        n => format!("pull request #{n}"),
+    };
+    let reason = says.map(|s| s.reason.trim()).unwrap_or_default();
+    let with = |t: &str| {
+        if reason.is_empty() {
+            t.to_string()
+        } else {
+            format!("{t}: {reason}")
+        }
+    };
+    (r.stage, r.waits) = match (r.group, r.status.as_str()) {
+        (Group::WithYou, _) => (Stage::WithYou, String::new()),
+        (Group::NeedsYou, _) => (Stage::NeedsYou, String::new()),
+        (Group::Working, _) if r.queued => (Stage::Waiting, turn()),
+        (Group::Working, _) if r.since == 0 && says.is_some_and(|s| s.interrupted) => (
+            Stage::Waiting,
+            match place {
+                "" => "Interrupted: it waits for you".to_string(),
+                m => format!("Interrupted: it waits for you on {m}"),
+            },
+        ),
+        (Group::Working, _) if r.state == "awaiting_start" => (
+            Stage::Waiting,
+            format!(
+                "You said yes: it starts on {} in a moment",
+                crate::view::here()
+            ),
+        ),
+        // The daemon's report is old: whether it still works isn't known.
+        (Group::Working, _) => (Stage::Working, String::new()),
+        (Group::Recent, "running" | "pending" | "queued") if queued => (Stage::Waiting, turn()),
+        (Group::Recent, "running") => (Stage::Working, String::new()),
+        (Group::Recent, "awaiting_ci") => {
+            (Stage::Waiting, format!("Waits for the checks of {pull}"))
+        }
+        (Group::Recent, "awaiting_setup") => {
+            (Stage::Waiting, with("Waits for access to be set up"))
+        }
+        (Group::Recent, "awaiting_change") => {
+            (Stage::Waiting, with("Waits for another change to merge"))
+        }
+        (Group::Recent, "needs_outside_change") => (
+            Stage::Waiting,
+            with("Waits for a change that has to be made elsewhere"),
+        ),
+        (Group::Recent, "paused") => (Stage::Waiting, with("Paused")),
+        (Group::Recent, _) => (Stage::Ended, String::new()),
+    };
+    r.stood = match r.stage {
+        // A run can wait again after it worked, so only CoderHelm knows
+        // since when. One that never began waits since it was made.
+        Stage::Waiting if r.queued => says
+            .and_then(|s| unix(&s.waits_since))
+            .or_else(|| {
+                let new = matches!(r.status.as_str(), "pending" | "queued");
+                (new && r.seconds > 0).then(|| now - r.seconds as i64)
+            })
+            .unwrap_or(0),
+        _ => r.at,
+    };
+    r.turn = says
+        .filter(|_| r.stage == Stage::Waiting)
+        .map_or(0, |s| s.place);
+    r.works_at = match place {
+        _ if r.since > 0 => "here".into(),
+        "" => "cloud".into(),
+        m if m == this => "here".into(),
+        m => m.into(),
+    };
+    if r.since == 0 && r.stage == Stage::Working {
+        r.heard = says.and_then(|s| unix(&s.updated_at)).unwrap_or(0);
+    }
 }
 
 fn in_order(rows: &mut [Row]) {
@@ -1027,10 +1190,13 @@ fn with_you(
             None => say(Tone::Text, "yours now", ""),
         };
         r.group = Group::WithYou;
+        (r.stage, r.stood) = (Stage::WithYou, at);
+        r.waits.clear();
         r.state = "with_you".into();
         r.outcome = r.said.words.clone();
         r.action.clear();
         r.reason.clear();
+        r.questions.clear();
         r.place = "here".into();
         r.at = at;
         r.since = 0;
@@ -1121,9 +1287,10 @@ pub fn by_ticket(all: &[Row], open: &HashSet<String>) -> Vec<Row> {
             _ => blocks.push(vec![r]),
         }
     }
-    blocks.sort_by_key(|b| match b[0].group {
-        Group::Recent => (Group::Recent, -b[0].at),
-        g => (g, 0),
+    // What still goes on stands above what ended.
+    blocks.sort_by_key(|b| match (b[0].stage, b[0].group) {
+        (Stage::Ended, Group::Recent) => (Stage::Ended, -b[0].at),
+        (s, _) => (s, 0),
     });
     blocks.concat()
 }
@@ -1193,6 +1360,7 @@ pub fn elsewhere(r: &RunRow, server: &str, now: i64) -> Row {
         } else {
             reason_of(&Entry::default(), Some(r))
         },
+        questions: r.questions.clone(),
         queued,
         runs: 1,
         ..Default::default()
@@ -1297,6 +1465,9 @@ pub fn rows_with(known: &Known) -> Vec<Row> {
         chrono::Utc::now().timestamp(),
     );
     for r in &mut out {
+        if r.since > 0 {
+            r.heard = runlog::heard(&r.run_id).max(r.since);
+        }
         r.logged = r.logged && runlog::path(&r.run_id).exists();
         if !std::path::Path::new(&r.kept).exists() {
             r.kept.clear();
@@ -1875,6 +2046,33 @@ pub(crate) mod tests {
         assert_eq!(known()["r1"].status, "completed");
     }
 
+    /// How long a round waits is CoderHelm's to say: a run is older than
+    /// the round it waits with.
+    #[test]
+    fn a_round_waits_since_it_was_made_not_since_its_run_was() {
+        let _h = home::testenv::home("runs-line");
+        let stood = |status: &str, since: String, place: u32| {
+            let says = RunRow {
+                mine: true,
+                queued: true,
+                machine: "Priya's MacBook".into(),
+                started_at: at(180),
+                waits_since: since,
+                place,
+                ..answer("q1", status)
+            };
+            let mut r = elsewhere(&says, SERVER, NOW);
+            stand(&mut r, Some(&says), None, NOW);
+            assert_eq!(r.stage, Stage::Waiting);
+            ((NOW - r.stood) / 60, r.stood, r.turn)
+        };
+        let (minutes, _, turn) = stood("running", at(14), 2);
+        assert_eq!((minutes, turn), (14, 2));
+        // An older server says neither, so this doesn't.
+        let (_, since, turn) = stood("running", String::new(), 0);
+        assert_eq!((since, turn), (0, 0));
+    }
+
     #[test]
     fn the_persons_cloud_runs_stand_beside_this_machines_with_their_place() {
         let _h = home::testenv::home("runs-cloud");
@@ -1981,5 +2179,39 @@ pub(crate) mod tests {
             machine_line(Some(&out), NOW).starts_with("Not running tickets: Claude is signed out")
         );
         assert!(machine_line(None, NOW).contains("service isn't running"));
+    }
+
+    #[test]
+    fn what_holds_a_run_back_here_is_named() {
+        use runner_api::Readiness::{ClaudeSignedOut, PlanLimit};
+        let at = chrono::DateTime::from_timestamp(NOW, 0)
+            .unwrap()
+            .to_rfc3339();
+        let mut s = Status {
+            at,
+            connected: true,
+            slots: 2,
+            ..Default::default()
+        };
+        assert_eq!(wait_here(Some(&s), NOW), "for this Mac to pick it up");
+        s.readiness = vec![PlanLimit];
+        assert_eq!(
+            wait_here(Some(&s), NOW),
+            "until your Claude plan's limit resets"
+        );
+        s.readiness = vec![PlanLimit, ClaudeSignedOut];
+        assert_eq!(
+            wait_here(Some(&s), NOW),
+            "until this Mac is ready for runs again"
+        );
+        s.connected = false;
+        assert_eq!(
+            wait_here(Some(&s), NOW),
+            "until this Mac reaches CoderHelm again"
+        );
+        assert_eq!(
+            wait_here(None, NOW),
+            "until CoderHelm runs on this Mac again"
+        );
     }
 }

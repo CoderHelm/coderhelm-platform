@@ -16,6 +16,8 @@
 
 use serde_yaml::Value;
 
+use super::ci_shell;
+
 /// A kind of check a repository's CI runs on a pull request.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
@@ -312,7 +314,7 @@ fn words_of(cmd: &str) -> Vec<String> {
 
 /// How many of `words` are `xargs` and its own flags with their values: the
 /// command it runs starts after them (`xargs -0 -r -n 50 npx prettier`).
-fn xargs_len(words: &[String]) -> usize {
+pub(super) fn xargs_len(words: &[String]) -> usize {
     let number = |w: &str| !w.is_empty() && w.chars().all(|c| c.is_ascii_digit());
     let mut at = 1;
     while let Some(flag) = words.get(at).filter(|w| w.starts_with('-')) {
@@ -450,6 +452,16 @@ impl Step {
         }
     }
 
+    /// A step that only looks at the code: whatever it writes over is a
+    /// mistake, never what the steps after it are for.
+    fn only_looks(&self) -> bool {
+        !self.kinds.is_empty()
+            && self
+                .kinds
+                .iter()
+                .all(|k| matches!(k, CheckKind::Lint | CheckKind::Format | CheckKind::Security))
+    }
+
     /// A step whose result is reported but never holds the agent: lint and
     /// format can fail on a config quirk that has nothing to do with the
     /// change.
@@ -530,6 +542,40 @@ const TESTS_SAID: &str = r#"ch_tests() {
 }
 "#;
 
+/// Keeps the sources as a check run finds them, and puts back what a lint or
+/// format check writes over: a check that changes the code it checks makes
+/// every check after it judge something nobody wrote. What an install or a
+/// build writes is kept. The sources are every file there
+/// before the first step, in a git index of the script's own (the sandbox's
+/// archive has no `.git`). New files (a build's output) stay. Without git
+/// nothing is kept, and the checks run as before.
+const KEEPS_SOURCES: &str = r#"ch_root=$PWD; ch_kept=/tmp/coderhelm-step-sources
+ch_git() {
+  git --git-dir="$ch_kept" --work-tree="$ch_root" -C "$ch_root" -c core.autocrlf=false -c core.compression=0 -c core.excludesFile=/dev/null "$@"
+}
+ch_keep() {
+  rm -rf "$ch_kept"
+  git init -q --bare "$ch_kept" || return 0
+  mkdir -p "$ch_kept/info"; echo '* -text -filter -ident -working-tree-encoding' > "$ch_kept/info/attributes"
+  ch_git add -A -f -- . ':(exclude,glob)**/node_modules/**' || rm -rf "$ch_kept"
+}
+ch_keep_installed() {
+  if [ -f "$ch_kept/index" ]; then ch_git add -u; fi
+}
+ch_put_back() {
+  if [ ! -f "$ch_kept/index" ]; then return 0; fi
+  ch_git update-index -q --refresh > /dev/null 2>&1
+  ch_git diff-files --name-only -z > "$ch_kept/wrote" 2> /dev/null
+  if [ -s "$ch_kept/wrote" ]; then
+    echo "CoderHelm: this check wrote over files of the repository, and they were put back:"
+    tr '\0' '\n' < "$ch_kept/wrote" | head -n 20
+    ch_git checkout-index -f -u -z --stdin < "$ch_kept/wrote"
+  fi
+  return 0
+}
+ch_keep > /dev/null 2>&1
+"#;
+
 /// One shell script that runs every step on its own, so a failing step never
 /// stops or hides the next: each step's output goes to its own log, a failed
 /// step's part of it is printed (a test step's failures with their errors,
@@ -540,18 +586,35 @@ const TESTS_SAID: &str = r#"ch_tests() {
 /// when any step failed.
 pub fn script(steps: &[Step]) -> String {
     let tests = |s: &Step| s.kinds.contains(&CheckKind::Tests);
-    let mut out = String::new();
+    let mut out = String::from(KEEPS_SOURCES);
     if steps.iter().any(tests) {
         out.push_str(TESTS_SAID);
     }
     for (i, s) in steps.iter().enumerate() {
         let n = i + 1;
+        let dirs = ci_shell::report_dirs(&s.cmd);
+        if !dirs.is_empty() {
+            out.push_str(&format!("mkdir -p '{}'\n", dirs.join("' '")));
+        }
         out.push_str(&format!(
             "( {} ) > /tmp/coderhelm-step-{n}.log 2>&1; ch_s{n}=$?\n\
+             {after} >> /tmp/coderhelm-step-{n}.log 2>&1\n\
              echo \"{STEP_MARK} {n} $ch_s{n}\"\n\
              if [ $ch_s{n} -ne 0 ]; then echo \"{SO_FAR} {n} $ch_s{n} {label}\"; {print}; echo; \
              echo \"{SO_FAR_END}\"; fi\n",
-            s.cmd,
+            // Each of CI's commands finds the sources as the change has them.
+            if s.only_looks() {
+                s.cmd.replace(CMD_JOIN, " &&\nch_put_back &&\n")
+            } else {
+                s.cmd.clone()
+            },
+            // What an install or a build writes (a generated client, a
+            // committed `dist/`) is what the checks after it run on.
+            after = if s.only_looks() {
+                "ch_put_back"
+            } else {
+                "ch_keep_installed"
+            },
             label = s.label(),
             print = if tests(s) {
                 format!("ch_tests /tmp/coderhelm-step-{n}.log {SO_FAR_BYTES}")
@@ -599,10 +662,17 @@ pub fn script(steps: &[Step]) -> String {
     out
 }
 
+/// [`script`] in a folder of its own: what it puts back is never a file
+/// somebody is writing in this repository.
+#[cfg(test)]
+pub(crate) fn script_apart(steps: &[Step]) -> String {
+    format!("cd \"$(mktemp -d)\" || exit 1\n{}", script_here(steps))
+}
+
 /// [`script`] with logs of its own. A sandbox runs one script at a time;
 /// tests run side by side and would read each other's logs.
 #[cfg(test)]
-pub(crate) fn script_apart(steps: &[Step]) -> String {
+pub(crate) fn script_here(steps: &[Step]) -> String {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static RUNS: AtomicUsize = AtomicUsize::new(0);
     let run = RUNS.fetch_add(1, Ordering::Relaxed);
@@ -803,9 +873,47 @@ pub struct CiCommand {
     pub dir: Option<String>,
     /// The sandbox can run it as it is (see [`Tool::sandbox`]).
     pub sandbox: bool,
+    /// How the sandbox runs it, read from its step (`ci_shell`).
+    #[serde(default)]
+    pub runs: ci_shell::Runs,
 }
 
 impl CiCommand {
+    /// The command with the values its workflow gives it, or what only CI
+    /// knows of it.
+    fn resolved(&self) -> Result<String, String> {
+        if !self.runs.read {
+            return ci_shell::alone(&self.cmd);
+        }
+        self.runs
+            .cmd
+            .clone()
+            .ok_or_else(|| self.runs.why_not.clone())
+    }
+
+    /// `cmd` in the folder CI runs it in.
+    fn in_folder(&self, cmd: String) -> Result<String, String> {
+        match &self.dir {
+            Some(d) if is_plain_path(d) => Ok(format!("(cd '{d}' && {cmd})")),
+            Some(d) => Err(format!("only CI knows the folder `{d}`")),
+            None => Ok(cmd),
+        }
+    }
+
+    /// What the sandbox runs for it: the command, or its step's whole
+    /// script when that decides the result. `Err` when the sandbox can't
+    /// run it as CI does, and why.
+    pub fn in_sandbox(&self) -> Result<String, String> {
+        if !self.runs.why_not.is_empty() {
+            return Err(self.runs.why_not.clone());
+        }
+        let cmd = match &self.runs.script {
+            Some(s) => s.clone(),
+            None => self.resolved()?,
+        };
+        self.in_folder(cmd)
+    }
+
     /// The command as people read it: `cmd` (in `dir`).
     pub fn display(&self) -> String {
         match &self.dir {
@@ -984,7 +1092,12 @@ fn commands_of(
 ) -> Vec<CiCommand> {
     let mut nested: Vec<CiCommand> = Vec::new();
     let file = wf.path.rsplit('/').next().unwrap_or(&wf.path).to_string();
-    let mut found: Vec<(String, Option<String>, String)> = Vec::new();
+    let mut found: Vec<(String, ci_shell::JobCommand)> = Vec::new();
+    let alone = |cmd: String| ci_shell::JobCommand {
+        dir: None,
+        cmd,
+        runs: ci_shell::Runs::default(),
+    };
     match serde_yaml::from_str::<Value>(&wf.text) {
         Ok(doc) => {
             let Some(on) = get(&doc, "on") else {
@@ -996,13 +1109,9 @@ fn commands_of(
             let Some(jobs) = get(&doc, "jobs").and_then(Value::as_mapping) else {
                 return Vec::new();
             };
+            let vars = ci_shell::workflow_vars(&doc);
             for (name, job) in jobs {
                 let job_name = name.as_str().unwrap_or_default().to_string();
-                let job_dir = get(job, "defaults")
-                    .and_then(|d| get(d, "run"))
-                    .and_then(|r| get(r, "working-directory"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
                 // A job that is another workflow file of this repository runs
                 // that file's jobs.
                 if let Some(called) = get(job, "uses")
@@ -1014,20 +1123,8 @@ fn commands_of(
                     nested.extend(commands_of(called, None, all, depth + 1));
                     continue;
                 }
-                let Some(steps) = get(job, "steps").and_then(Value::as_sequence) else {
-                    continue;
-                };
-                for step in steps {
-                    let Some(run) = get(step, "run").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    let dir = get(step, "working-directory")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                        .or_else(|| job_dir.clone());
-                    for cmd in script_commands(run) {
-                        found.push((job_name.clone(), dir.clone(), cmd));
-                    }
+                for c in ci_shell::job_commands(&doc, job, &vars) {
+                    found.push((job_name.clone(), c));
                 }
             }
         }
@@ -1036,18 +1133,19 @@ fn commands_of(
                 let line = raw.trim().trim_start_matches("- ").trim();
                 let Some(run) = line.strip_prefix("run:") else {
                     // A line of a `run: |` block: read as a command itself.
-                    found.push((String::new(), None, line.to_string()));
+                    found.push((String::new(), alone(line.to_string())));
                     continue;
                 };
                 let run = run.trim().trim_matches(|c| c == '"' || c == '\'');
                 for cmd in script_commands(run) {
-                    found.push((String::new(), None, cmd));
+                    found.push((String::new(), alone(cmd)));
                 }
             }
         }
         Err(_) => {}
     }
-    let own = found.into_iter().filter_map(|(job, dir, cmd)| {
+    let own = found.into_iter().filter_map(|(job, c)| {
+        let ci_shell::JobCommand { dir, cmd, runs } = c;
         let m = classify_command(&cmd)?;
         Some(CiCommand {
             id: String::new(),
@@ -1058,6 +1156,7 @@ fn commands_of(
             job,
             dir: dir.filter(|d| !d.trim().is_empty() && d.trim() != "."),
             sandbox: m.sandbox,
+            runs,
         })
     });
     let mut out: Vec<CiCommand> = own.collect();
@@ -1142,87 +1241,6 @@ pub const CHANGED_FILES: &str = "\"$CODERHELM_CHANGED_FILES\"";
 /// inside the linter reads no other file.
 pub const CHANGED_CODE: &str = "\"$CODERHELM_CHANGED_CODE\"";
 
-/// Flags whose value is a setting, never a list of files.
-const SETTING_FLAGS: &[&str] = &[
-    "--config",
-    "--ignore-path",
-    "--ignore-pattern",
-    "--parser",
-    "--format",
-    "--max-warnings",
-    "--ext",
-    "--cache-location",
-    "--exclude",
-    "--select",
-];
-
-/// CI's command as the sandbox can run it. One that takes its files from
-/// elsewhere (`git diff … | xargs prettier --check`, `prettier --check
-/// $FILES`, `… ${{ steps.changed.outputs.files }}`) gets [`CHANGED_FILES`]
-/// in their place: run as written it has no file to check, so the sandbox
-/// passed formatting that CI then failed. Any other command as it is.
-/// `None` when a setting of it comes from a variable only CI knows.
-pub fn runnable(cmd: &str) -> Option<String> {
-    let mut words: Vec<String> = Vec::new();
-    // `${{ a.b }}` and `$(a b)` are one word each.
-    let mut open: Option<&str> = None;
-    for w in cmd.split_whitespace() {
-        if let Some(end) = open {
-            if let Some(last) = words.last_mut() {
-                last.push(' ');
-                last.push_str(w);
-            }
-            if w.contains(end) {
-                open = None;
-            }
-            continue;
-        }
-        if w.contains("${{") && !w.contains("}}") {
-            open = Some("}}");
-        } else if w.contains("$(") && !w.contains(')') {
-            open = Some(")");
-        }
-        words.push(w.to_string());
-    }
-    let mut fed = false;
-    let bare = |w: &String| w.trim_matches(['"', '\'']).to_string();
-    if let Some(at) = words.iter().position(|w| bare(w) == "xargs") {
-        let lower: Vec<String> = words[at..].iter().map(|w| bare(w).to_lowercase()).collect();
-        words.drain(..at + xargs_len(&lower));
-        fed = true;
-    }
-    let mut out: Vec<String> = Vec::new();
-    for w in words {
-        let b = bare(&w);
-        if !(b.starts_with('$') || b.starts_with("{}")) {
-            out.push(w);
-            continue;
-        }
-        if out
-            .last()
-            .is_some_and(|p| SETTING_FLAGS.contains(&p.to_lowercase().as_str()))
-        {
-            return None;
-        }
-        fed = true;
-    }
-    while out
-        .first()
-        .is_some_and(|w| matches!(w.as_str(), "do" | "then" | "else" | "!"))
-    {
-        out.remove(0);
-    }
-    if out.is_empty() {
-        return None;
-    }
-    let cmd = out.join(" ");
-    Some(if fed {
-        format!("{cmd} {CHANGED_FILES}")
-    } else {
-        cmd
-    })
-}
-
 /// Files of a branch a command line carries at most.
 const MAX_FED_FILES: usize = 400;
 
@@ -1306,10 +1324,10 @@ pub fn with_changed_files(steps: &[Step], changed: &[String]) -> Vec<Step> {
 }
 
 /// Between two of CI's commands in one step.
-const CMD_JOIN: &str = " &&\n";
+pub(super) const CMD_JOIN: &str = " &&\n";
 
 /// A command [`mirrored_steps`] runs in a folder, taken apart.
-fn in_dir(cmd: &str) -> (Option<&str>, &str) {
+pub(super) fn in_dir(cmd: &str) -> (Option<&str>, &str) {
     cmd.strip_prefix("(cd '")
         .and_then(|r| r.split_once("' && "))
         .and_then(|(d, c)| Some((Some(d), c.strip_suffix(')')?)))
@@ -1322,8 +1340,13 @@ pub fn node_dirs(steps: &[Step]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for cmd in steps.iter().flat_map(|s| s.cmd.split(CMD_JOIN)) {
         let (dir, inner) = in_dir(cmd);
-        let word = inner.split_whitespace().next().unwrap_or("");
-        if !matches!(word, "npm" | "pnpm" | "yarn" | "npx" | "bun" | "bunx") {
+        // A step's whole script holds its command further in.
+        let whole = inner.starts_with("bash ") && inner.contains(" -c '");
+        let node = inner
+            .split([' ', '\n', ';', '\''])
+            .take(if whole { usize::MAX } else { 1 })
+            .any(|w| matches!(w, "npm" | "pnpm" | "yarn" | "npx" | "bun" | "bunx"));
+        if !node {
             continue;
         }
         let dir = dir.unwrap_or("").trim_start_matches("./").trim_matches('/');
@@ -1335,13 +1358,32 @@ pub fn node_dirs(steps: &[Step]) -> Vec<String> {
     out
 }
 
-/// CI's command where CI runs it, fit for the sandbox ([`runnable`]).
+/// CI's command where CI runs it, with the values its workflow gives it.
+/// `None` when only CI knows one of them.
 pub fn placed(c: &CiCommand) -> Option<String> {
-    let cmd = runnable(&c.cmd)?;
-    match &c.dir {
-        Some(d) if is_plain_path(d) => Some(format!("(cd '{d}' && {cmd})")),
-        _ => Some(cmd),
-    }
+    c.in_folder(c.resolved().ok()?).ok()
+}
+
+/// [`placed`] without its folder.
+pub fn runnable(c: &CiCommand) -> Option<String> {
+    c.resolved().ok()
+}
+
+/// CI's format and lint commands the sandbox has the tool for and can't run
+/// as CI does, a line each with why: left to CI, never run some other way.
+pub fn left_to_ci(commands: &[CiCommand]) -> Vec<String> {
+    commands
+        .iter()
+        .filter(|c| matches!(c.kind, Format | Lint) && c.sandbox)
+        .filter_map(|c| {
+            let why = c.in_sandbox().err()?;
+            Some(format!(
+                "- {}: not run here, CI runs it on the pull request: `{}` ({why})",
+                c.kind.name(),
+                common::truncate_str(&c.cmd, 200)
+            ))
+        })
+        .collect()
 }
 
 /// The sandbox steps that run CI's own format and lint commands, as CI
@@ -1351,14 +1393,19 @@ pub fn placed(c: &CiCommand) -> Option<String> {
 /// CI feeds the changed files holds [`CHANGED_FILES`] until
 /// [`with_changed_files`] names them.
 pub fn mirrored_steps(commands: &[CiCommand]) -> Vec<Step> {
-    let mut steps = Vec::new();
+    let mut steps: Vec<Step> = Vec::new();
     for kind in [CheckKind::Format, CheckKind::Lint] {
         let mut cmds: Vec<String> = Vec::new();
         for cmd in commands
             .iter()
             .filter(|c| c.kind == kind && c.sandbox)
-            .filter_map(placed)
+            .filter_map(|c| c.in_sandbox().ok())
         {
+            // One script that checks both runs once.
+            if let Some(s) = steps.iter_mut().find(|s: &&mut Step| s.cmd == cmd) {
+                s.kinds.push(kind);
+                continue;
+            }
             if !cmds.contains(&cmd) {
                 cmds.push(cmd);
             }
@@ -1518,6 +1565,7 @@ pub fn scripted_formats(commands: &[CiCommand], manifests: &[(String, String)]) 
                 cmd,
                 dir: (!dir.is_empty()).then(|| dir.clone()),
                 sandbox: true,
+                runs: ci_shell::Runs::default(),
                 ..c.clone()
             };
             if !commands
@@ -1965,6 +2013,72 @@ jobs:
         // A suite that names no failing test prints its end.
         let crash = ran(&[step(&[CheckKind::Tests], "echo 'config not found'; exit 2")]);
         assert!(crash.contains("config not found"), "{crash}");
+    }
+
+    /// A check that writes over the sources: the next command, the next step
+    /// and the tests find them as the change has them. What a check adds
+    /// stays, and what an install or a build writes is kept.
+    #[test]
+    fn a_check_never_changes_what_the_next_one_reads() {
+        let dir = std::env::temp_dir().join(format!("ch-sources-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a b.js"), "code\r\n").unwrap();
+        std::fs::write(dir.join("src/gone.js"), "code\r\n").unwrap();
+        std::fs::write(dir.join("lock"), "old").unwrap();
+        std::fs::write(dir.join(".gitignore"), "src\n").unwrap();
+        let same = "grep -q '^code' 'src/a b.js' && grep -q '^code' src/gone.js";
+        let steps = [
+            step(&[], "echo new > lock"),
+            step(
+                &[CheckKind::Lint],
+                &format!("echo report > 'src/a b.js'{CMD_JOIN}{same}"),
+            ),
+            step(
+                &[CheckKind::Build],
+                "grep -q new lock && echo x > built; echo y > lock",
+            ),
+            step(
+                &[CheckKind::Format],
+                "rm src/gone.js; echo z > lock; exit 3",
+            ),
+            step(
+                &[CheckKind::Tests],
+                &format!("{same} && grep -q y lock && [ -f built ]"),
+            ),
+        ];
+        let out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(script_here(&steps))
+            .current_dir(&dir)
+            .output()
+            .expect("bash runs");
+        let out = String::from_utf8_lossy(&out.stdout).to_string();
+        let now = std::fs::read_to_string(dir.join("src/a b.js")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            step_results(&out, 5),
+            vec![Some(0), Some(0), Some(0), Some(3), Some(0)],
+            "{out}"
+        );
+        assert_eq!(now, "code\r\n");
+        // The red one says what it wrote over.
+        assert!(
+            out.contains("they were put back:\nlock\nsrc/gone.js"),
+            "{out}"
+        );
+    }
+
+    /// CI made the folder in another step.
+    #[test]
+    fn a_report_has_its_folder() {
+        let at = format!("/tmp/ch-reports-{}/deep", std::process::id());
+        let out = ran(&[step(
+            &[CheckKind::Lint],
+            &format!("echo x > \"{at}/r.json\""),
+        )]);
+        let _ = std::fs::remove_dir_all(at.trim_end_matches("/deep"));
+        assert_eq!(step_results(&out, 1), vec![Some(0)], "{out}");
     }
 
     #[test]

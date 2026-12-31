@@ -215,6 +215,8 @@ pub struct Assertion {
 pub struct Leg {
     /// The scenario ran (some of it may have been cut).
     pub ran: bool,
+    /// Left out on purpose: the team proves only the pull request.
+    pub skipped: bool,
     /// Why it didn't run, or was cut, one line.
     pub why: String,
     pub assertions: Vec<Assertion>,
@@ -280,6 +282,8 @@ pub enum Verdict {
     Shown,
     /// Passes on the head and on the base: true before the change too.
     AlreadyTrue,
+    /// Passes on the head; the base was left out on purpose.
+    Works,
     /// Passes on the head; the base couldn't be run (why).
     HeadOnly(String),
     /// Fails on the head: the change doesn't do it yet (what failed).
@@ -293,7 +297,7 @@ impl Verdict {
     pub fn passes(&self) -> bool {
         matches!(
             self,
-            Verdict::Shown | Verdict::AlreadyTrue | Verdict::HeadOnly(_)
+            Verdict::Shown | Verdict::AlreadyTrue | Verdict::Works | Verdict::HeadOnly(_)
         )
     }
 }
@@ -328,6 +332,9 @@ impl CriterionProof {
         }
         if self.head.assertions.is_empty() {
             return Verdict::Unverified("the scenario asserts nothing".into());
+        }
+        if self.base.skipped {
+            return Verdict::Works;
         }
         if !self.base.ran {
             return Verdict::HeadOnly(if self.base.why.is_empty() {
@@ -373,6 +380,9 @@ pub struct State {
     /// Frames, videos and traces the redaction dropped, one line each
     /// naming which and why.
     pub dropped: Vec<String>,
+    /// The page of the hosted simulator's session, with its video ("" when
+    /// there is none).
+    pub session: String,
     /// The repository requires the proof ("UI proof required").
     pub required: bool,
     pub secs: f32,
@@ -391,6 +401,11 @@ impl State {
     /// Each criterion's verdict.
     pub fn verdicts(&self) -> Vec<(&CriterionProof, Verdict)> {
         self.criteria.iter().map(|c| (c, c.verdict())).collect()
+    }
+
+    /// Only the pull request was proved, on purpose.
+    pub fn after_only(&self) -> bool {
+        self.criteria.iter().any(|c| c.base.skipped)
     }
 
     /// The criteria that fail on the head.

@@ -1146,6 +1146,87 @@
         }
       }
     },
+    "/api/runner/runs/{run_id}/answer": {
+      "post": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "`POST /api/runner/runs/{run_id}/answer`: answers a run's questions, as\nthe run page does and checked the same way.",
+        "operationId": "answer",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AnswerPost"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnswerDone"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/runner/start": {
       "post": {
         "tags": [
@@ -3928,6 +4009,40 @@
           }
         }
       },
+      "AnswerDone": {
+        "type": "object",
+        "description": "The answer to [`AnswerPost`].",
+        "required": [
+          "status",
+          "run_id"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "description": "`continuing`."
+          },
+          "run_id": {
+            "type": "string",
+            "description": "The run that goes on with the answers."
+          }
+        }
+      },
+      "AnswerPost": {
+        "type": "object",
+        "description": "`POST /api/runner/runs/{run_id}/answer`: answers to a run's questions.",
+        "required": [
+          "answers"
+        ],
+        "properties": {
+          "answers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GivenAnswer"
+            },
+            "description": "One for each question answered; one left out or blank stays open."
+          }
+        }
+      },
       "Answered": {
         "type": "object",
         "description": "A question asked earlier in the run, and its answer.",
@@ -6353,6 +6468,22 @@
           "older",
           "not"
         ]
+      },
+      "GivenAnswer": {
+        "type": "object",
+        "description": "The answer to one [`RunQuestion`].",
+        "required": [
+          "question_id",
+          "answer"
+        ],
+        "properties": {
+          "question_id": {
+            "type": "string"
+          },
+          "answer": {
+            "type": "string"
+          }
+        }
       },
       "Grant": {
         "type": "object",
@@ -11658,6 +11789,45 @@
           }
         }
       },
+      "RunQuestion": {
+        "type": "object",
+        "description": "A question a run waits on (`coderhelm show`).",
+        "required": [
+          "id",
+          "question"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Stable within the run: `q1`, `q2`, ..."
+          },
+          "question": {
+            "type": "string"
+          },
+          "why": {
+            "type": "string",
+            "description": "Why it matters: what it blocks. Empty when the run didn't say."
+          },
+          "suggestions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Answers the run found in the code or the data."
+          },
+          "changes": {
+            "type": "string",
+            "description": "How the work differs with the answer."
+          },
+          "checked": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "What the run looked at before it asked."
+          }
+        }
+      },
       "RunRef": {
         "type": "object",
         "description": "A run named by its ticket.",
@@ -11811,6 +11981,23 @@
           "takes_back": {
             "type": "boolean",
             "description": "It is being planned, and changes made after a takeover can be given\nback. Said, never left to guess: a row without it (from a server that\ncan't take them) means that they may not."
+          },
+          "questions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RunQuestion"
+            },
+            "description": "What it waits for a person to answer, empty when nothing can be\nanswered now."
+          },
+          "waits_since": {
+            "type": "string",
+            "description": "Since when its round waits for one of the person's machines (RFC\n3339). Empty when none waits; an older server never says it."
+          },
+          "place": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Its place among the rounds the machine that asks takes next: 1 is the\nnext one. 0 when it has none there, or an older server doesn't say.",
+            "minimum": 0
           }
         }
       },

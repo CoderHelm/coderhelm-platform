@@ -24,6 +24,16 @@ pub async fn resolve_team_by_installation(
     state: &AppState,
     installation_id: u64,
 ) -> Option<String> {
+    installation_owner_of(state, installation_id)
+        .await
+        .unwrap_or_default()
+}
+
+/// The same, with a read that failed told apart from "no team has it".
+pub async fn installation_owner_of(
+    state: &AppState,
+    installation_id: u64,
+) -> Result<Option<String>, String> {
     let result = match state
         .dynamo
         .query()
@@ -41,7 +51,7 @@ pub async fn resolve_team_by_installation(
         Ok(r) => r,
         Err(e) => {
             tracing::error!(installation_id, error = %e, "Failed to query teams table for installation");
-            return None;
+            return Err("the installation's teams weren't read".into());
         }
     };
 
@@ -60,7 +70,9 @@ pub async fn resolve_team_by_installation(
         let recorded = super::installation_owner::recorded(state, installation_id).await;
         if let Some(owner) = super::installation_owner::choose(&team_ids, recorded.as_deref(), None)
         {
-            return Some(owner);
+            super::installation_owner::release_others(state, installation_id, &owner, &team_ids)
+                .await;
+            return Ok(Some(owner));
         }
         let mut candidates: Vec<InstallationCandidate> = items
             .iter()
@@ -95,7 +107,7 @@ pub async fn resolve_team_by_installation(
                     Ok(r) => r.count,
                     Err(e) => {
                         tracing::error!(installation_id, team_id = %c.team_id, error = %e, "Could not count team members — not routing this delivery");
-                        return None;
+                        return Err("a team's members weren't counted".into());
                     }
                 };
             }
@@ -122,12 +134,12 @@ pub async fn resolve_team_by_installation(
                 "Installation is linked to several teams: routing to its recorded owner; the other links are stale (Teams page in admin)"
             );
         }
-        return owner;
+        return Ok(owner);
     }
 
-    items
+    Ok(items
         .first()
-        .and_then(|item| item.get("team_id").and_then(|v| v.as_s().ok()).cloned())
+        .and_then(|item| item.get("team_id").and_then(|v| v.as_s().ok()).cloned()))
 }
 
 /// One team that carries an installation, as the owner choice sees it.
@@ -307,6 +319,10 @@ pub async fn handle(
     )
     .await
     {
+        // An installation has one team here too, though its events are
+        // handled elsewhere. Asked after the event is on its way: what comes
+        // of it never holds the event up.
+        let _ = installation_owner_of(&state, installation_id).await;
         return Ok(code);
     }
 
@@ -412,6 +428,17 @@ pub(crate) async fn process(
     r
 }
 
+/// Asks for the team's open pull requests to be read once, in the background.
+async fn ask_for_open_prs(state: &AppState, team: &str, installation_id: u64) {
+    let sync = WorkerMessage::PrRecordsSync(common::messages::PrRecordsSyncMessage {
+        team_id: team.to_string(),
+        installation_id,
+    });
+    if let Err(e) = send_to_queue(state, &state.config.ticket_queue_url, &sync).await {
+        warn!(error = ?e, "Could not ask for the team's open pull requests to be read");
+    }
+}
+
 /// Routes a verified event; returns the result and the team it went to.
 async fn route(
     state: &AppState,
@@ -422,6 +449,25 @@ async fn route(
 ) -> (Result<StatusCode, StatusCode>, String) {
     // Installation events handle their own team resolution/creation
     if event_type == "installation" || event_type == "installation_repositories" {
+        // Nobody has it yet: it joins the team of whoever installed the app,
+        // with its repositories, and there is nothing more to handle.
+        if resolve_team_by_installation(state, installation_id)
+            .await
+            .is_none()
+        {
+            if let Some(team) = super::installation_link::link_for_sender(
+                state,
+                event_type,
+                payload,
+                installation_id,
+            )
+            .await
+            {
+                ask_for_open_prs(state, &team, installation_id).await;
+                d.target = team.clone();
+                return (Ok(StatusCode::CREATED), team);
+            }
+        }
         let r = if event_type == "installation" {
             handle_installation(state, payload, installation_id).await
         } else {
@@ -453,13 +499,7 @@ async fn route(
                 Some("created" | "added" | "new_permissions_accepted" | "unsuspend")
             )
         {
-            let sync = WorkerMessage::PrRecordsSync(common::messages::PrRecordsSyncMessage {
-                team_id: team.clone(),
-                installation_id,
-            });
-            if let Err(e) = send_to_queue(state, &state.config.ticket_queue_url, &sync).await {
-                warn!(error = ?e, "Could not ask for the team's open pull requests to be read");
-            }
+            ask_for_open_prs(state, &team, installation_id).await;
         }
         d.target = team.clone();
         return (r, team);
@@ -725,6 +765,14 @@ async fn handle_issue_event(
                 repo_name: pr.repo_name.clone(),
                 pr_number: pr.pr_number,
                 review_id: 0,
+                // An app's edit is this round's alone.
+                said: common::standing::is_persons(&payload["sender"])
+                    .then(|| {
+                        let by = payload["sender"]["login"].as_str().unwrap_or("");
+                        common::messages::Said::now(by, &note)
+                    })
+                    .into_iter()
+                    .collect(),
                 review_body: note,
                 comments: vec![],
                 trigger_author: String::new(),
@@ -1034,6 +1082,7 @@ async fn handle_review_comment(
                 thread_root_id: Some(root),
                 mentioned: ask.is_some(),
                 requested_by: commenter.to_string(),
+                by_person: common::standing::is_persons(&payload["comment"]["user"]),
                 // A reply that addressed CoderHelm is a command: seen, then
                 // answered. One that didn't may not be for CoderHelm.
                 ack: ask
@@ -1072,6 +1121,7 @@ async fn handle_review_comment(
                 reply_to_comment_id: Some(comment_id),
                 mentioned: true,
                 requested_by: commenter.to_string(),
+                by_person: common::standing::is_persons(&payload["comment"]["user"]),
                 ..Default::default()
             }
         }
@@ -1273,6 +1323,7 @@ async fn handle_quote_reply(
         trigger: "quote_reply".to_string(),
         dedup_key: format!("quote#{comment_id}#{}", reply_fingerprint(body)),
         requested_by: commenter.to_string(),
+        by_person: common::standing::is_persons(&payload["comment"]["user"]),
         ..Default::default()
     };
     send_review_job(state, message, "", 0).await
@@ -1595,10 +1646,20 @@ async fn handle_issue_comment(
 
             // The comment is part of the run's conversation too, beside
             // what people said on the run page, the CLI or their editor.
-            if ask.is_some() {
-                super::run_messages::keep_pr_comment(state, team_id, &run_id, commenter, body)
-                    .await;
-            }
+            let kept = if ask.is_some() {
+                let user = &payload["comment"]["user"];
+                super::run_messages::keep_pr_comment(state, team_id, &run_id, user, body).await
+            } else {
+                super::run_messages::keep_pr_request(
+                    state,
+                    (team_id, &run_id),
+                    &payload["comment"]["user"],
+                    body,
+                    &format!("pr-comment-{}", payload["comment"]["id"]),
+                    payload["comment"]["created_at"].as_str().unwrap_or(""),
+                )
+                .await
+            };
 
             info!(pr_number, commenter, "PR comment: feedback queue");
             let message = WorkerMessage::Feedback(FeedbackMessage {
@@ -1618,6 +1679,7 @@ async fn handle_issue_comment(
                 } else {
                     String::new()
                 },
+                asked: kept.into_iter().collect(),
                 ..Default::default()
             });
             // Budget gate — the review-feedback path checks this, but the comment
@@ -1681,6 +1743,7 @@ async fn handle_issue_comment(
                     dedup_key,
                     reply_to_comment_id: None,
                     requested_by: commenter.to_string(),
+                    by_person: common::standing::is_persons(&payload["comment"]["user"]),
                     outstanding_work: outstanding.as_ref().map(|(_, w)| w.note()),
                     // Seen (👀) before it is queued, answered (🚀) when the
                     // review posts.
@@ -3274,6 +3337,7 @@ async fn handle_pr_review(
                     dedup_key: format!("review#{review_id}"),
                     reply_to_comment_id: None,
                     requested_by: reviewer.to_string(),
+                    by_person: common::standing::is_persons(&payload["review"]["user"]),
                     ..Default::default()
                 };
                 let head = payload["pull_request"]["head"]["sha"]
@@ -3328,6 +3392,16 @@ async fn handle_pr_review(
     )
     .await;
 
+    let kept = super::run_messages::keep_pr_request(
+        state,
+        (team_id, &run_id),
+        &payload["review"]["user"],
+        &review_body,
+        &format!("review-{review_id}"),
+        payload["review"]["submitted_at"].as_str().unwrap_or(""),
+    )
+    .await;
+
     // Also send to feedback queue for immediate processing
     let message = WorkerMessage::Feedback(FeedbackMessage {
         team_id: team_id.to_string(),
@@ -3347,6 +3421,7 @@ async fn handle_pr_review(
         },
         review_body,
         comments: vec![],
+        asked: kept.into_iter().collect(),
         ..Default::default()
     });
 
@@ -3728,11 +3803,10 @@ async fn handle_installation(
             info!(installation_id, org, "GitHub App installed");
 
             // Only a team that already holds this installation (a reinstall)
-            // is synced here. A new installation is never linked from a
-            // webhook: who sent it, or which team once added a repo from the
-            // same org, says nothing about which team may have it. It is
-            // linked when an admin signs in with GitHub and GitHub confirms
-            // they can access it (auth::github_callback).
+            // is synced here. A new one joined its installer's team before
+            // this (`installation_link::link_for_sender`) or, when CoderHelm
+            // can't tell which team is theirs, waits for an admin to connect
+            // GitHub in the dashboard. An organization's name never decides.
             let team_id = resolve_team_by_installation(state, installation_id).await;
             if team_id.is_none() {
                 info!(
@@ -3751,21 +3825,8 @@ async fn handle_installation(
                 let now = chrono::Utc::now().to_rfc3339();
                 for repo in &repos {
                     let full = format!("{}/{}", repo.owner, repo.name);
-                    let _ = state
-                        .dynamo
-                        .put_item()
-                        .table_name(&state.config.repos_table_name)
-                        .item("pk", attr_s(&team_id))
-                        .item("sk", attr_s(&format!("REPO#{full}")))
-                        .item("repo_name", attr_s(&full))
-                        .item(
-                            "enabled",
-                            aws_sdk_dynamodb::types::AttributeValue::Bool(false),
-                        )
-                        .item("ticket_source", attr_s("github"))
-                        .item("created_at", attr_s(&now))
-                        .send()
-                        .await;
+                    // One that is there already keeps its settings.
+                    super::installation_link::list_repo(state, &team_id, &full, &now).await;
                 }
 
                 if !repos.is_empty() {
@@ -3789,38 +3850,17 @@ async fn handle_installation(
 
             // Find ALL teams linked to this installation and remove the link
             let team_ids = resolve_all_teams_by_installation(state, installation_id).await;
-            let now = chrono::Utc::now().to_rfc3339();
             for team_id in &team_ids {
-                // Remove from teams table
-                let _ = state
-                    .dynamo
-                    .update_item()
-                    .table_name(&state.config.teams_table_name)
-                    .key("team_id", attr_s(team_id))
-                    .key("sk", attr_s("META"))
-                    .update_expression(
-                        "REMOVE github_installation_id, github_org SET updated_at = :t",
-                    )
-                    .expression_attribute_values(":t", attr_s(&now))
-                    .send()
-                    .await;
-
-                // Remove from main table
-                let _ = state
-                    .dynamo
-                    .update_item()
-                    .table_name(&state.config.table_name)
-                    .key("pk", attr_s(team_id))
-                    .key("sk", attr_s("META"))
-                    .update_expression("REMOVE github_install_id, github_org SET updated_at = :t")
-                    .expression_attribute_values(":t", attr_s(&now))
-                    .send()
-                    .await;
-
-                info!(
-                    team_id,
-                    "GitHub installation unlinked from team (both tables)"
-                );
+                // Only while the team still has this one: it may have moved to
+                // another account since.
+                match super::installation_owner::unlink(state, team_id, installation_id, true).await
+                {
+                    Ok(true) => info!(team_id, "GitHub installation unlinked from team"),
+                    Ok(false) => info!(team_id, "The team has another GitHub installation; kept"),
+                    Err(e) => {
+                        error!(team_id, error = %e, "An uninstalled GitHub app stayed on the team")
+                    }
+                }
             }
             if team_ids.is_empty() {
                 info!(
@@ -3906,21 +3946,8 @@ async fn handle_installation_repos(
     let now = chrono::Utc::now().to_rfc3339();
     for repo in &repos {
         let full = format!("{}/{}", repo.owner, repo.name);
-        let _ = state
-            .dynamo
-            .put_item()
-            .table_name(&state.config.repos_table_name)
-            .item("pk", attr_s(&team_id))
-            .item("sk", attr_s(&format!("REPO#{full}")))
-            .item("repo_name", attr_s(&full))
-            .item(
-                "enabled",
-                aws_sdk_dynamodb::types::AttributeValue::Bool(false),
-            )
-            .item("ticket_source", attr_s("github"))
-            .item("created_at", attr_s(&now))
-            .send()
-            .await;
+        // One that is there already keeps its settings.
+        super::installation_link::list_repo(state, &team_id, &full, &now).await;
     }
 
     let onboard = WorkerMessage::Onboard(OnboardMessage {
@@ -4484,80 +4511,61 @@ async fn handle_repository_event(
 }
 
 /// Fetch repos for an installation via GitHub API (used when "All repositories" is selected
-/// and the webhook payload doesn't include the repo list).
+/// and the webhook payload doesn't include the repo list). None when it can't be read.
 pub async fn fetch_installation_repos(state: &AppState, installation_id: u64) -> Vec<OnboardRepo> {
-    let token = match crate::auth::github_app::get_installation_token(state, installation_id).await
-    {
-        Ok(t) => t,
-        Err(e) => {
-            error!("Failed to get installation token for repo fetch: {e}");
-            return vec![];
-        }
-    };
+    read_installation_repos(state, installation_id)
+        .await
+        .unwrap_or_else(|e| {
+            error!(installation_id, error = %e, "GitHub's list of the installation's repositories not read");
+            Vec::new()
+        })
+}
 
+/// Every repository the installation can reach, as GitHub lists them; an
+/// error when any page of it can't be read.
+pub async fn read_installation_repos(
+    state: &AppState,
+    installation_id: u64,
+) -> Result<Vec<OnboardRepo>, String> {
+    let token = crate::auth::github_app::get_installation_token(state, installation_id)
+        .await
+        .map_err(|e| format!("no installation token: {e}"))?;
     let mut repos = Vec::new();
     let mut page = 1u32;
     loop {
-        let url =
-            format!("https://api.github.com/installation/repositories?per_page=100&page={page}");
-        let resp = state
+        let body: Value = state
             .http
-            .get(&url)
+            .get(format!(
+                "https://api.github.com/installation/repositories?per_page=100&page={page}"
+            ))
             .header("Authorization", format!("Bearer {token}"))
             .header("Accept", "application/vnd.github+json")
             .header("User-Agent", "Coderhelm-bot")
             .send()
-            .await;
-
-        let body: Value = match resp {
-            Ok(r) => match r.error_for_status() {
-                Ok(r) => match r.json().await {
-                    Ok(v) => v,
-                    Err(e) => {
-                        error!("Failed to parse installation repos response: {e}");
-                        break;
-                    }
-                },
-                Err(e) => {
-                    error!("GitHub API error fetching installation repos: {e}");
-                    break;
-                }
-            },
-            Err(e) => {
-                error!("HTTP error fetching installation repos: {e}");
-                break;
-            }
-        };
-
-        let page_repos = body["repositories"].as_array();
-        if let Some(arr) = page_repos {
-            for r in arr {
-                if let Some(full_name) = r["full_name"].as_str() {
-                    let parts: Vec<&str> = full_name.splitn(2, '/').collect();
-                    if parts.len() == 2 {
-                        repos.push(OnboardRepo {
-                            owner: parts[0].to_string(),
-                            name: parts[1].to_string(),
-                            default_branch: r["default_branch"]
-                                .as_str()
-                                .unwrap_or("main")
-                                .to_string(),
-                        });
-                    }
-                }
-            }
-            // Stop when we got fewer than a full page
-            if arr.len() < 100 {
-                break;
-            }
-        } else {
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        let listed = body["repositories"]
+            .as_array()
+            .ok_or("an answer without repositories")?;
+        repos.extend(listed.iter().filter_map(|r| {
+            let (owner, name) = r["full_name"].as_str()?.split_once('/')?;
+            Some(OnboardRepo {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                default_branch: r["default_branch"].as_str().unwrap_or("main").to_string(),
+            })
+        }));
+        if listed.len() < 100 {
             break;
         }
         page += 1;
     }
-
     info!(count = repos.len(), "Fetched repos from GitHub API");
-    repos
+    Ok(repos)
 }
 
 fn extract_repos_from_installation(payload: &Value) -> Vec<OnboardRepo> {

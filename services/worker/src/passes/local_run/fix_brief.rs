@@ -388,7 +388,8 @@ pub(crate) async fn plan_for_fix(
         .ok()
         .flatten();
     if let Some(b) = first.filter(|b| !b.plan.is_empty() || !b.plan_summary.is_empty()) {
-        return (b.plan_summary, b.plan);
+        let summary = common::steer::plain_summary(&b.plan_summary);
+        return (summary.to_string(), b.plan);
     }
     let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
     for prefix in common::course_facts::openspec_prefixes(&msg.team_id, &msg.ticket_id, &repo) {
