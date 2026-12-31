@@ -37,7 +37,20 @@ pub fn without_secrets(text: &str) -> String {
 
 /// [`without_secrets`] for a review comment on the file `path`: a suggestion
 /// in it is that file's code, so a test's made up keys stay in one.
+///
+/// CoderHelm's own marker at its end stays as it is: its texts are clean, and
+/// it is JSON, which a line of text cleaned in it would break.
 pub fn without_secrets_on(text: &str, path: Option<&str>) -> String {
+    let (text, marker) = crate::conversation::split_own_marker(text);
+    cleaned(text, path) + marker
+}
+
+/// Whether nothing in `text` looks like a secret.
+pub(crate) fn is_clean(text: &str) -> bool {
+    taken_out(text, None).is_none()
+}
+
+fn cleaned(text: &str, path: Option<&str>) -> String {
     let Some(out) = taken_out(text, path) else {
         return text.to_string();
     };
