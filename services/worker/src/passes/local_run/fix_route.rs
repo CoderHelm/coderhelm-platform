@@ -268,10 +268,39 @@ pub(crate) async fn route_round(
     if looked && matches!(routed, Routed::Cloud) {
         ended_to_the_cloud(state, &t, (team, run_id), ended.as_ref(), again, &now).await;
     }
+    if !matches!(routed, Routed::Busy) {
+        chosen_is_over(state, &t, (team, run_id), looked && routed == Routed::Cloud).await;
+    }
     if let Err(e) = t.unlock_rounds(team, run_id, &mine).await {
         warn!(run_id, error = %e, "Local runs: the run's rounds stay locked for a few minutes");
     }
     routed
+}
+
+/// The round is placed: the one machine chosen for it (`local_fix_pending`)
+/// is no later round's, and neither is "Run the next round on my machine"
+/// when the cloud took this one (`cloud`).
+async fn chosen_is_over(
+    state: &WorkerState,
+    t: &Tables,
+    (team, run_id): (&str, &str),
+    cloud: bool,
+) {
+    let mut sets = Vec::new();
+    let pending = super::land::rec_text(state, team, run_id, "local_fix_pending").await;
+    if chosen_machine(&pending).is_some() {
+        sets.push(("local_fix_pending", s("")));
+    }
+    let choice = super::land::rec_text(state, team, run_id, "local_follow_choice").await;
+    if cloud && choice == RunChoice::LocalOnce.as_str() {
+        sets.push(("local_follow_choice", s("")));
+    }
+    if sets.is_empty() {
+        return;
+    }
+    if let Err(e) = t.set_run(team, run_id, &sets).await {
+        warn!(run_id, error = %e, "Local runs: a choice for one round stays on the run");
+    }
 }
 
 /// How long placing one trigger may take before another may begin, in
@@ -302,9 +331,54 @@ async fn later(state: &WorkerState, run_id: &str, again: &WorkerMessage) {
     }
 }
 
+/// Since when a round's place can't be read, and when that was last tried
+/// (`<since> <last>`, Unix seconds).
+const UNREAD_FIELD: &str = "local_place_unread";
+/// How long it is tried before the cloud takes the round, and how long
+/// without a try means that it was read meanwhile.
+const UNREAD_SECS: i64 = 600;
+const UNREAD_APART_SECS: i64 = 300;
+
+/// Since when the place can't be read, from what the run says.
+fn unread_since(kept: &str, now: i64) -> i64 {
+    let times = kept.split_once(' ');
+    let times = times.and_then(|(a, b)| Some((a.parse().ok()?, b.parse::<i64>().ok()?)));
+    match times {
+        Some((since, last)) if now - last <= UNREAD_APART_SECS => since,
+        _ => now,
+    }
+}
+
 /// Something the round's place depends on couldn't be read: that decides
-/// nothing, and the message comes again.
-async fn unread(state: &WorkerState, run_id: &str, again: &WorkerMessage, why: &str) -> Routed {
+/// nothing, and the message comes again. After about ten minutes the cloud
+/// takes the round, and the run says so.
+async fn unread(
+    state: &WorkerState,
+    (team, run_id): (&str, &str),
+    again: &WorkerMessage,
+    why: &str,
+) -> Routed {
+    let now = super::now();
+    let kept = super::land::rec_text(state, team, run_id, UNREAD_FIELD).await;
+    let since = unread_since(&kept, now);
+    let over = now - since >= UNREAD_SECS;
+    let note = if over {
+        String::new()
+    } else {
+        format!("{since} {now}")
+    };
+    let kept = tables(state)
+        .set_run(team, run_id, &[(UNREAD_FIELD, s(&note))])
+        .await;
+    if let Err(e) = kept {
+        warn!(run_id, error = %e, "Local runs: since when the place can't be read wasn't kept");
+    }
+    if over {
+        warn!(run_id, error = %why, "Local runs: where the round goes still can't be read; the cloud runs it");
+        let line = "CoderHelm couldn't read where this round should run for ten minutes, so it runs in the cloud.";
+        crate::passes::add_progress_note(state, team, run_id, line).await;
+        return Routed::Cloud;
+    }
     warn!(run_id, error = %why, "Local runs: where the round goes couldn't be read; this comes again");
     later(state, run_id, again).await;
     Routed::Busy
@@ -439,15 +513,10 @@ async fn place_round(
     // gateway checked who chose it and the owner's consent).
     let chosen = chosen_machine(&pending);
     let chosen_now = chosen.is_some();
-    if chosen_now {
-        let _ = t
-            .set_run(team, run_id, &[("local_fix_pending", s(""))])
-            .await;
-    }
     let rec = match t.run_local(team, run_id).await {
         Ok(Some(rec)) => rec,
         Ok(None) => return Routed::Cloud,
-        Err(e) => return unread(state, run_id, again, &e).await,
+        Err(e) => return unread(state, (team, run_id), again, &e).await,
     };
     // "Where work runs": a run that started in the cloud goes by the
     // team's row for CI fixes and review rounds when it names a machine.
@@ -589,6 +658,7 @@ async fn place_round(
         Merge::New => {}
         Merge::Covered => {
             info!(run_id, "Local runs: the open round already covers this");
+            chosen_is_over(state, &t, (team, run_id), false).await;
             return if open.as_ref().is_some_and(|w| w.state == "claimed") {
                 Routed::Busy
             } else {
@@ -631,11 +701,11 @@ async fn place_round(
     // Not read is never "no machine": the message comes again.
     let settings = match t.settings_of(team, &person_id).await {
         Ok(v) => v,
-        Err(e) => return unread(state, run_id, again, &e).await,
+        Err(e) => return unread(state, (team, run_id), again, &e).await,
     };
     let mut devices = match t.devices(team).await {
         Ok(v) => v,
-        Err(e) => return unread(state, run_id, again, &e).await,
+        Err(e) => return unread(state, (team, run_id), again, &e).await,
     };
     if kind == conflict {
         // A runner from before these rounds is never offered one.
@@ -650,7 +720,7 @@ async fn place_round(
     }
     let works = match t.team_works(team).await {
         Ok(v) => v,
-        Err(e) => return unread(state, run_id, again, &e).await,
+        Err(e) => return unread(state, (team, run_id), again, &e).await,
     };
     // The pull request's rounds today, on machines and in the cloud: the cap
     // follows the run, so moving between executors never resets it.
@@ -701,6 +771,46 @@ async fn place_round(
         now: super::now(),
     };
     let step = follow::decide(&input);
+    // Their word for this one round doesn't turn on what they switched off:
+    // no machine of theirs would be offered it.
+    if input.run_choice == RunChoice::LocalOnce
+        && team_work.is_none()
+        && !matches!(
+            step,
+            Step::Cloud(_) | Step::AssigneeRule(RouteReason::Reassigned)
+        )
+    {
+        if let Some(why) = common::local_runs::route::closed_by(&settings, input.repo) {
+            use common::local_runs::api::machines::WhereWhy;
+            let person = first_name(&rec.person_name);
+            let why = match why {
+                WhereWhy::RepoNotPicked => "didn't pick this repository to run on their machine",
+                _ => "switched off or paused runs on their machine",
+            };
+            let line = format!("This round runs in the cloud: {person} {why}.");
+            crate::passes::add_progress_note(state, team, run_id, &line).await;
+            if rec.origin_executor == "local" {
+                note_cloud(
+                    state,
+                    team,
+                    run_id,
+                    &rec,
+                    RouteReason::RoundCloudOnly,
+                    &what,
+                )
+                .await;
+                tell_cloud_round(state, team, run_id, &person_id, &rec, kind).await;
+            }
+            count_cloud_round(state, team, run_id, kind, cloud_today).await;
+            return Routed::Cloud;
+        }
+    }
+    // Waiting for a machine that works on other rounds, not for one that is off.
+    let full = input.device.as_ref().is_some_and(|m| {
+        m.working > 0
+            && !m.paused
+            && input.now - m.last_seen <= common::local_runs::route::ONLINE_SECS
+    });
     // A run that started in the cloud stays there, unless the team routes
     // CI fixes and review rounds to a machine: that machine, if it can now.
     let step = match (&ci_row, &team_work, &step) {
@@ -741,12 +851,10 @@ async fn place_round(
             return Routed::Cloud;
         }
         Step::AssigneeRule(reason) => {
-            // Their own word for this one round goes before what they
-            // switched off or didn't pick.
             let own = *reason == RouteReason::OverrideLocal;
             let to = if own { &person_id } else { &assignee };
-            let over = own.then_some(common::local_runs::route::Override::Local);
-            let a = super::assign(state, github, team, owner, repo, to, "", None, over, own).await;
+            let a =
+                super::assign(state, github, team, owner, repo, to, "", None, None, false).await;
             let (mut d, Some(m)) = (a.decision.clone(), a.member.clone()) else {
                 return Routed::Cloud;
             };
@@ -776,7 +884,7 @@ async fn place_round(
             let m = match super::find_member(state, team, &person_id).await {
                 Ok(Some(m)) => m,
                 Ok(None) => return Routed::Cloud,
-                Err(e) => return unread(state, run_id, again, &e).await,
+                Err(e) => return unread(state, (team, run_id), again, &e).await,
             };
             let wait = match &step {
                 Step::Queue { minutes, .. } => Some(Some(*minutes)),
@@ -954,6 +1062,9 @@ async fn place_round(
     let line = match &step {
         Step::Queue { .. } => format!(
             "Round {round} waits for {label}'s machine, busy with another ticket; it goes ahead of new tickets."
+        ),
+        Step::Wait { .. } if full => format!(
+            "Round {round} waits for {label}'s machine, which works on other tickets; {label}'s choice for it decides when the cloud takes it."
         ),
         Step::Wait { .. } => format!(
             "Round {round} waits for {label}'s machine, which is off; {label}'s choice for it decides when the cloud takes it."

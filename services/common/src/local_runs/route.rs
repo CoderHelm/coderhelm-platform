@@ -428,14 +428,9 @@ pub fn decide(i: &Input<'_>) -> Decision {
     }
     if !local_asked {
         let off = match i.settings {
-            Some(s) if s.on && !s.paused => None,
-            _ => Some(W::SwitchedOff),
-        }
-        .or_else(|| {
-            let s = i.settings?;
-            (!s.repos.is_empty() && !s.repos.iter().any(|r| r.eq_ignore_ascii_case(i.repo)))
-                .then_some(W::RepoNotPicked)
-        });
+            Some(s) => closed_by(s, i.repo),
+            None => Some(W::SwitchedOff),
+        };
         if let Some(why) = off {
             return Decision::cloud(RouteReason::NoRunner, why);
         }
@@ -537,6 +532,21 @@ pub fn decide(i: &Input<'_>) -> Decision {
             why: not_now,
         },
     }
+}
+
+/// What a person's settings say against running `repo` on their machines:
+/// runs there are switched off or paused, or the repository isn't picked.
+/// No machine of theirs takes a round then.
+pub fn closed_by(
+    s: &runner_api::machines::PersonSettings,
+    repo: &str,
+) -> Option<runner_api::machines::WhereWhy> {
+    use runner_api::machines::WhereWhy as W;
+    if !s.on || s.paused {
+        return Some(W::SwitchedOff);
+    }
+    let picked = s.repos.is_empty() || s.repos.iter().any(|r| r.eq_ignore_ascii_case(repo));
+    (!picked).then_some(W::RepoNotPicked)
 }
 
 #[cfg(test)]

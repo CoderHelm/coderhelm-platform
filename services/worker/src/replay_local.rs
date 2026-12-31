@@ -11774,19 +11774,28 @@ fn a_round_waits_for_what_couldnt_be_read() {
     });
 }
 
-/// "Run the next round on my machine" is this one round's: what its person
-/// chose for all of them, or switched off since, doesn't send it away.
+/// "Run the next round on my machine" is this one round's: it goes before
+/// what its person chose for all fixes. What they switched off, or didn't
+/// pick, stays so: the cloud runs the round at once and the run says why.
 #[test]
 fn the_next_round_on_my_machine_goes_there() {
     use crate::passes::local_run::fix_route::Routed;
     use common::local_runs::api::machines::FixChoice;
     deep(|| async {
         for cloud in [false, true] {
-            for once in [true, false] {
+            for (once, on, picked) in [
+                (true, true, true),
+                (false, true, true),
+                (true, false, true),
+                (true, true, false),
+            ] {
                 let r = Replay::first_round_landed().await;
                 r.ana_chose(|s| {
                     s.fixes = FixChoice::Never;
-                    s.on = !cloud;
+                    s.on = on;
+                    if !picked {
+                        s.repos = vec!["fernway/other".into()];
+                    }
                 })
                 .await;
                 let mut sets = vec![(
@@ -11800,8 +11809,48 @@ fn the_next_round_on_my_machine_goes_there() {
                 r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
                 let routed = r.a_comment_is_routed(9).await;
                 let story = r.whole_story();
-                assert_eq!(matches!(routed, Routed::Local), once, "{cloud} {story}");
+                let there = once && on && picked;
+                assert_eq!(matches!(routed, Routed::Local), there, "{cloud} {story}");
+                let row = r.row();
+                assert_eq!(row["local_follow_choice"], json!(""), "{story}");
+                let said = row.to_string().contains("This round runs in the cloud: ");
+                assert_eq!(said, once && !there, "{story}");
             }
         }
+    });
+}
+
+/// A round's place that can't be read for ten minutes: the cloud takes the
+/// round, and the run says so. The machine chosen for it stays chosen until
+/// the round is placed.
+#[test]
+fn a_place_that_cant_be_read_sends_the_round_to_the_cloud_in_the_end() {
+    use crate::passes::local_run::fix_route::Routed;
+    deep(|| async {
+        let r = Replay::first_round_landed().await;
+        let route = common::local_runs::team_route::machine_route("mbp", "Ana Moreau");
+        let chosen = [("local_fix_pending", text(&route))];
+        r.tables().set_run(TEAM, &r.run, &chosen).await.unwrap();
+        // Her saved settings don't read.
+        let key = format!("{}{ANA}", common::local_runs::store::PERSON_PREFIX);
+        let broken = [
+            ("pk", json!(TEAM)),
+            ("sk", json!(key)),
+            ("data", json!("{")),
+        ];
+        r.aws.store.put("settings", &broken);
+        let routed = r.a_comment_is_routed(9).await;
+        assert!(matches!(routed, Routed::Busy), "{}", r.whole_story());
+        assert_eq!(r.row()["local_fix_pending"], json!(route));
+        let now = chrono::Utc::now().timestamp();
+        let long = format!("{} {}", now - 601, now - 60);
+        let since = [("local_place_unread", text(&long))];
+        r.tables().set_run(TEAM, &r.run, &since).await.unwrap();
+        let routed = r.a_comment_is_routed(9).await;
+        assert!(matches!(routed, Routed::Cloud), "{}", r.whole_story());
+        let row = r.row();
+        assert_eq!(row["local_fix_pending"], json!(""));
+        assert_eq!(row["local_place_unread"], json!(""));
+        assert!(row.to_string().contains("couldn't read where this round"));
     });
 }

@@ -2016,6 +2016,79 @@ async fn a_round_that_waits_for_the_machine_is_offered_as_soon_as_it_is_ready() 
     assert_eq!(v["offers"][0]["run_id"], "RUNH1", "{v}");
 }
 
+/// "Run the next round on my machine" is taken while a machine of theirs would
+/// be offered the round, and refused in one sentence while none would.
+#[tokio::test]
+async fn the_next_round_on_my_machine_is_offered_and_taken() {
+    use runner_api::machines::{FollowAction, FollowRequest, PersonSettings};
+    let (f, state) = setup().await;
+    let t = tables(&state);
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    seed_run(&f, &state, "RUN1", "SHOP-1").await;
+    let waiting = t.work(TEAM, PRIYA, "RUN1").await.unwrap().unwrap();
+    t.delete_work(TEAM, PRIYA, "RUN1").await.unwrap();
+    let choose = || async {
+        read(
+            super::follow::run_follow_up(
+                State(state.clone()),
+                Extension(claims(PRIYA, "member", Some("priya-raman"))),
+                Path("RUN1".into()),
+                Json(FollowRequest {
+                    action: FollowAction::NextOnMyMachine,
+                }),
+            )
+            .await,
+        )
+        .await
+    };
+    let chosen = || async {
+        let rec = t.run_local(TEAM, "RUN1").await.unwrap().unwrap();
+        rec.follow_choice
+    };
+    let settings = |on: bool, repo: &str| PersonSettings {
+        on,
+        repos: vec![repo.to_string()],
+        ..Default::default()
+    };
+    for (n, on, repo, says) in [
+        (1, false, REPO, "switched off"),
+        (2, true, "larkspur/other", "didn't pick this repository"),
+    ] {
+        let saved = t.save_settings(TEAM, PRIYA, &settings(on, repo), n).await;
+        assert_eq!(saved.unwrap(), Write::Done);
+        let (s, v) = choose().await;
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+        assert!(v["message"].as_str().unwrap().contains(says), "{v}");
+        assert_eq!(chosen().await, "");
+    }
+    let saved = t.save_settings(TEAM, PRIYA, &settings(true, REPO), 3).await;
+    assert_eq!(saved.unwrap(), Write::Done);
+    let (s, v) = choose().await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(chosen().await, "local_once");
+    // The round, as it is placed for a run that began in the cloud.
+    let round = Work {
+        follow_up: true,
+        ..waiting
+    };
+    t.put_work(&round).await.unwrap();
+    let (_, v) = poll(&state, &tok, beat()).await;
+    let offer = v["offers"][0]["offer_id"].as_str().expect("an offer");
+    let (s, v) = read(
+        runner::claim(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUN1".into()),
+            Json(ClaimRequest {
+                offer_id: offer.to_string(),
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+}
+
 /// A machine with two places that works on one round is offered a second, and
 /// no third.
 #[tokio::test]
