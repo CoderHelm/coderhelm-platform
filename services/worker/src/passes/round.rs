@@ -505,18 +505,91 @@ pub(crate) async fn stopped(
     }
 }
 
+/// The unfinished round's request went on with a round that keeps it: the run
+/// no longer says that it waits.
+pub(crate) async fn taken_up(state: &WorkerState, team_id: &str, run_id: &str) {
+    let gone = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .update_expression("REMOVE #inc")
+        .expression_attribute_names("#inc", run_round::INCOMPLETE_FIELD)
+        .send()
+        .await;
+    if let Err(e) = gone {
+        warn!(run_id, error = %e, "The unfinished round is still on the run");
+    }
+}
+
+/// Whether `text` has `what` as lines of its own.
+pub(crate) fn says(text: &str, what: &str) -> bool {
+    let (text, what) = (text.trim(), what.trim());
+    !what.is_empty() && format!("\n{text}\n").contains(&format!("\n{what}\n"))
+}
+
+/// The unfinished round a run is left with when its step failed: the round on
+/// the record, else the earlier one that waits there (`before`) with its work
+/// and its request. What a comment (`asked`) said and neither has yet goes
+/// with it, so Resume has it when the step failed before its own round was on
+/// the record.
+fn left_by(
+    round: Option<&Round>,
+    before: Option<Incomplete>,
+    kind: Kind,
+    error: &str,
+    asked: Option<&crate::models::FeedbackMessage>,
+    now: &str,
+) -> Incomplete {
+    let mut inc = match (round, before) {
+        (Some(r), _) => Incomplete::of(r, &run_round::errored(r.kind, error), now),
+        (None, Some(old)) => Incomplete {
+            reason: run_round::errored(kind, error),
+            at: now.to_string(),
+            ..old
+        },
+        (None, None) => {
+            let none = Round::start(kind, 0, "", "", true, chrono::Utc::now());
+            Incomplete::of(&none, &run_round::errored(kind, error), now)
+        }
+    };
+    let Some(msg) = asked else {
+        return inc;
+    };
+    let ask = super::feedback::ask_of(msg, &inc.feedback);
+    if !ask.is_empty() {
+        inc.feedback = match inc.feedback.trim() {
+            // Asked nothing in words before.
+            "" => ask,
+            _ if inc.scoped && inc.kind == Some(Kind::Feedback) => ask,
+            had => format!("{had}\n\n{ask}"),
+        };
+        // A person's comments are what Resume goes on with.
+        inc.kind = Some(Kind::Feedback);
+        inc.scoped = false;
+    }
+    for id in &msg.asked {
+        if !inc.asked.contains(id) {
+            inc.asked.push(id.clone());
+        }
+    }
+    inc
+}
+
 /// After a round's worker failed outright (an error the pass returned):
 /// when the run has an open pull request, it is left completed with the
 /// round named as not finished instead of failed. Returns false when the
 /// run has no pull request (a real failure, for the caller to record) or
-/// was ended already.
+/// was ended already. `asked`: the comment whose round failed; without one
+/// only a run that is running ends here.
 pub(crate) async fn end_unfinished(
     state: &WorkerState,
     team_id: &str,
     run_id: &str,
     kind: Kind,
     error: &str,
-    only_running: bool,
+    asked: Option<&crate::models::FeedbackMessage>,
 ) -> bool {
     let item = match state
         .dynamo
@@ -543,7 +616,7 @@ pub(crate) async fn end_unfinished(
         .cloned()
         .unwrap_or_default();
     if num("pr_number") == 0
-        || (only_running && status != common::run_status::RUNNING)
+        || (asked.is_none() && status != common::run_status::RUNNING)
         || matches!(
             status.as_str(),
             "merged" | "cancelled" | "closed" | "retried" | "archived" | "failed"
@@ -551,10 +624,10 @@ pub(crate) async fn end_unfinished(
     {
         return false;
     }
-    let round = Round::from_item(&item)
-        .unwrap_or_else(|| Round::start(kind, 0, "", "", true, chrono::Utc::now()));
     let now = chrono::Utc::now().to_rfc3339();
-    let inc = Incomplete::of(&round, &run_round::errored(round.kind, error), &now);
+    let round = Round::from_item(&item);
+    let before = Incomplete::from_item(&item);
+    let inc = left_by(round.as_ref(), before, kind, error, asked, &now);
     if write_incomplete(state, team_id, run_id, &inc).await {
         super::webhooks::emit_run(state, team_id, run_id, "completed").await;
     }
@@ -1438,6 +1511,41 @@ mod tests {
             check_left: true,
             ..Default::default()
         }
+    }
+
+    /// A comment whose step failed stays on the run for Resume, beside what an
+    /// earlier round left there.
+    #[test]
+    fn a_failed_step_leaves_what_it_was_asked() {
+        let msg = crate::models::FeedbackMessage {
+            review_body: "Say it shorter.".into(),
+            asked: vec!["m2".into()],
+            ..Default::default()
+        };
+        let (kind, why, at) = (Kind::Feedback, "no branch", "2030-01-02T00:00:00Z");
+        let first = left_by(None, None, kind, why, Some(&msg), at);
+        assert!(first.feedback.contains("Say it shorter."));
+        assert_eq!((first.kind, first.scoped), (Some(kind), false));
+        assert_eq!(first.asked, ["m2"]);
+        // Resume says nothing new, and failing again takes nothing away.
+        let resume = crate::models::FeedbackMessage::default();
+        let again = left_by(None, Some(first.clone()), kind, why, Some(&resume), at);
+        assert_eq!(again.feedback, first.feedback);
+        assert_eq!(again.asked, first.asked);
+        // Work that waits on its branch keeps its place, with both asks.
+        let mut round = Round::start(kind, 1, "abc", "Name it.", false, chrono::Utc::now());
+        round.wip_branch = "coderhelm-wip/x".into();
+        let held = Incomplete::held(&round, "a check failed", at);
+        let both = left_by(None, Some(held.clone()), kind, why, Some(&msg), at);
+        assert!(both.held && both.wip_branch == held.wip_branch && both.base_sha == "abc");
+        assert!(both.feedback.contains("Name it.") && both.feedback.contains("Say it shorter."));
+        // The round on the record already has the comment.
+        round.feedback = first.feedback.clone();
+        let own = left_by(Some(&round), None, kind, why, Some(&msg), at);
+        assert_eq!(own.feedback, first.feedback);
+        // A look at the checks that fails leaves the held fix as it was.
+        let looked = left_by(None, Some(held.clone()), Kind::ReviewFix, why, None, at);
+        assert_eq!((looked.feedback, looked.kind), (held.feedback, held.kind));
     }
 
     /// What a round was asked for isn't done while its files aren't there.

@@ -1019,11 +1019,13 @@ def incomplete_reason(kind, pass_name):
 
 
 def incomplete_record(run, pass_name, now_iso):
-    """The `round_incomplete` map for a stuck run whose pull request is open."""
-    rnd = run.get(ROUND_FIELD) or {}
+    """The `round_incomplete` map for a stuck run whose pull request is open.
+    A run without a round on it was resuming the unfinished one it already
+    names: what that one was asked, and its work, stay with it."""
+    rnd = run.get(ROUND_FIELD) or run.get(INCOMPLETE_FIELD) or {}
     if not isinstance(rnd, dict):
         rnd = {}
-    kind = round_kind(run, pass_name)
+    kind = round_kind({ROUND_FIELD: rnd}, pass_name)
     return {
         "kind": kind,
         "number": rnd.get("number", 0),
@@ -1036,6 +1038,8 @@ def incomplete_record(run, pass_name, now_iso):
         # The round's work so far stays on its WIP branch, never the PR's.
         "wip_branch": rnd.get("wip_branch", ""),
         "base_sha": rnd.get("base_sha", ""),
+        "held": bool(rnd.get("held")),
+        "asked": rnd.get("asked") or [],
     }
 
 

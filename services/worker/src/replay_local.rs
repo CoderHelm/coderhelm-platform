@@ -9469,6 +9469,106 @@ fn comments_round(base: &str, at: chrono::DateTime<chrono::Utc>) -> common::run_
     Round::start(Kind::Feedback, 1, base, "Say it shorter.", false, at)
 }
 
+impl Replay {
+    /// Whether a model was asked for `words` since call number `from`.
+    fn was_asked(&self, from: usize, words: &str) -> bool {
+        let calls = self.calls.lock().unwrap();
+        calls[from..].iter().any(|c| c.asked.contains(words))
+    }
+}
+
+/// Resume on a comment's unfinished round, as the run's page sends it. `pass`
+/// is what the run says it works on.
+async fn press_resume(
+    r: &Replay,
+    pass: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let running = [("status", text("running")), ("current_pass", text(pass))];
+    r.tables().set_run(TEAM, &r.run, &running).await.unwrap();
+    let mut resume = comment_on(r, 0);
+    resume.review_body.clear();
+    resume.trigger_author.clear();
+    Box::pin(crate::passes::feedback::run(&r.state, resume)).await
+}
+
+/// A comment whose round couldn't begin stays on the run, and Resume answers
+/// it.
+#[test]
+fn a_comment_whose_round_couldnt_begin_is_answered_by_resume() {
+    use crate::passes::{feedback, round};
+    use common::run_round::Kind::Feedback;
+    deep(|| async {
+        let r = Replay::on_its_pull_request().await;
+        let sets = [
+            ("local_follow_choice", text("cloud")),
+            ("status", text("completed")),
+        ];
+        r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+        r.git.lock().unwrap().refuses = Some("/git/refs");
+        let comment = comment_on(&r, 2);
+        let began = Box::pin(feedback::run(&r.state, comment.clone())).await;
+        let why = began.expect_err("no branch for its work").to_string();
+        // As `handle_message_inner` ends it.
+        let left = Some(&comment);
+        assert!(round::end_unfinished(&r.state, TEAM, &r.run, Feedback, &why, left).await);
+        let inc = r.row()["round_incomplete"].clone();
+        assert!(inc["feedback"].to_string().contains("Say it shorter."));
+        // Resume that fails the same way still has it.
+        let again = press_resume(&r, "feedback").await;
+        let why = again.expect_err("no branch for its work").to_string();
+        let resume = common::messages::FeedbackMessage::default();
+        let left = Some(&resume);
+        assert!(round::end_unfinished(&r.state, TEAM, &r.run, Feedback, &why, left).await);
+        assert_eq!(r.row()["round_incomplete"]["feedback"], inc["feedback"]);
+        r.git.lock().unwrap().refuses = None;
+        let from = r.called();
+        press_resume(&r, "feedback").await.unwrap();
+        let story = r.whole_story();
+        assert!(r.was_asked(from, "Say it shorter."), "{story}");
+        let row = r.row();
+        assert_eq!(row["status"], json!("completed"), "{row:#}");
+        assert!(row["round_incomplete"].is_null(), "{row:#}");
+    });
+}
+
+/// Resume with nothing left to do puts the run back and says why; a run that
+/// something else works on is left to it.
+#[test]
+fn a_resume_with_nothing_to_do_puts_the_run_back() {
+    deep(|| async {
+        for (pass, unfinished) in [("feedback", true), ("feedback", false), ("implement", true)] {
+            let r = Replay::on_its_pull_request().await;
+            if unfinished {
+                let mut round = comments_round("", chrono::Utc::now());
+                round.feedback.clear();
+                let inc = common::run_round::Incomplete::of(&round, "its time was over", "");
+                let sets = [("round_incomplete", inc.to_attr())];
+                r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+            }
+            press_resume(&r, pass).await.unwrap();
+            let (row, story) = (r.row(), r.whole_story());
+            let back = pass == "feedback";
+            let status = if back { "completed" } else { "running" };
+            assert_eq!(row["status"], json!(status), "{story}");
+            assert_eq!(row["round_incomplete"].is_null(), !unfinished, "{row:#}");
+            let says = story.contains("No comment on the pull request waits for an answer");
+            assert_eq!(says, back, "{story}");
+        }
+    });
+}
+
+/// Comments that can't be read aren't taken for answered ones.
+#[test]
+fn a_resume_that_cant_read_the_comments_says_so() {
+    deep(|| async {
+        let r = Replay::on_its_pull_request().await;
+        r.git.lock().unwrap().refuses = Some("/pulls/1/comments?per_page=100&page=1");
+        assert!(press_resume(&r, "feedback").await.is_err());
+        let story = r.whole_story();
+        assert!(!story.contains("waits for an answer"), "{story}");
+    });
+}
+
 /// A comment's round that ended before it wrote anything, or whose next step
 /// never came: what was asked stays on the run for Resume, and the owed round
 /// for planned work comes once that is answered.
@@ -9479,6 +9579,8 @@ fn an_unfinished_comment_is_resumed_before_the_owed_round() {
     deep(|| async {
         for never_came in [false, true] {
             let r = Replay::on_its_pull_request().await;
+            let cloud = [("local_follow_choice", text("cloud"))];
+            r.tables().set_run(TEAM, &r.run, &cloud).await.unwrap();
             let (branch, head) = (r.branch_of_its_pull(), r.git.lock().unwrap().head());
             let verdict = proof::PlannedVerdict {
                 head: head.clone(),
@@ -9525,21 +9627,12 @@ fn an_unfinished_comment_is_resumed_before_the_owed_round() {
             assert_eq!(left["kind"], json!("feedback"), "{row:#}");
             assert_eq!(left["feedback"], json!("Say it shorter."), "{row:#}");
             // Resumed, the comment is answered, and then the owed round begins.
-            let resumed = [("status", text("running"))];
-            r.tables().set_run(TEAM, &r.run, &resumed).await.unwrap();
-            let mut round = comments_round(&head, now);
-            round.wip_branch = wip;
-            assert!(round::record(&r.state, TEAM, &r.run, &round).await);
-            let mut last = comment_on(&r, 2);
-            last.round_attempt = 1;
-            last.checks_only = "It is as short as it can be.".into();
-            crate::passes::feedback::run(&r.state, last).await.unwrap();
-            assert_eq!(
-                r.row()["status"],
-                json!("awaiting_ci"),
-                "{}",
-                r.whole_story()
-            );
+            let from = r.called();
+            press_resume(&r, "feedback").await.unwrap();
+            assert!(r.was_asked(from, "Say it shorter."), "{}", r.whole_story());
+            let row = r.row();
+            assert_eq!(row["status"], json!("awaiting_ci"), "{row:#}");
+            assert!(row["round_incomplete"].is_null(), "{row:#}");
             r.looks_again().await;
             let row = r.row();
             assert_eq!(row["round"]["kind"], json!("planned_work"), "{row:#}");

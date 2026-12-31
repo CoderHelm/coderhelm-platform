@@ -703,7 +703,7 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
                     &run_id,
                     common::run_round::Kind::Feedback,
                     &reason,
-                    false,
+                    Some(&retry_msg),
                 )
                 .await
                 {
@@ -900,7 +900,7 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
                     &run_id,
                     common::run_round::Kind::ReviewFix,
                     &reason,
-                    true,
+                    None,
                 )
                 .await;
             }

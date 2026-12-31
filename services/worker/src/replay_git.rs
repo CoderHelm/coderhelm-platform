@@ -1010,6 +1010,7 @@ impl Git {
                 self.said.push(s("body"));
                 Some((201, json!({"id": self.said.len(), "body": s("body")})))
             }
+            ("GET", ["pulls", "1", "comments"]) => Some((200, json!([]))),
             ("GET", ["issues", "7", "comments"]) => {
                 let list = self.said.iter().enumerate().map(|(i, body)| {
                     json!({"id": i + 1, "body": body, "created_at": "2026-12-01T10:00:00Z",

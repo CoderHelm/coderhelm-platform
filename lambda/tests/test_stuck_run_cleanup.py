@@ -203,6 +203,25 @@ class Rounds(unittest.TestCase):
         self.assertTrue(line.startswith("Pull request open; the last fix round didn't finish:"))
         self.assertNotIn("failed", line.lower())
 
+    def test_a_stuck_resume_keeps_what_the_unfinished_round_was_asked(self):
+        left = {
+            "kind": "feedback",
+            "feedback": "Say it shorter",
+            "scoped": False,
+            "wip_branch": "coderhelm-wip/feature/x",
+            "base_sha": "abc",
+            "held": True,
+            "asked": ["m2"],
+        }
+        run = {"pr_number": 4, "current_pass": "feedback", "round_incomplete": left}
+        rec = sweep.incomplete_record(run, "feedback", "2026-10-26T15:00:00+00:00")
+        self.assertEqual({k: rec[k] for k in left}, left)
+        # A round of its own on the run is the one that stopped.
+        run["round"] = {"kind": "review_fix", "feedback": "Add the button"}
+        rec = sweep.incomplete_record(run, "feedback", "2026-10-26T15:00:00+00:00")
+        self.assertEqual((rec["kind"], rec["feedback"]), ("review_fix", "Add the button"))
+        self.assertFalse(rec["held"])
+
     def test_the_round_kind_falls_back_to_the_pass(self):
         self.assertEqual(sweep.round_kind({}, "ci_fix:2"), "ci_fix")
         self.assertEqual(sweep.round_kind({}, "feedback"), "feedback")
