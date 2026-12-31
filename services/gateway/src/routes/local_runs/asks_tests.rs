@@ -433,3 +433,188 @@ async fn only_the_machines_owner_answers_and_the_run_knows_whose_ticket_it_is() 
         }
     }
 }
+
+/// A round of `run` that Priya's machine holds: the machine's token and the
+/// ask it made of `subject`.
+async fn asked(
+    f: &crate::fake_aws::Fake,
+    state: &super::Shared,
+    run: &str,
+    subject: &str,
+) -> (String, AskPost, String) {
+    let (tok, _, _) = enrol(state, "Priya's MacBook").await;
+    seed_run(f, state, run, "SHOP-430").await;
+    let (_, v) = poll(state, &tok, beat()).await;
+    let offer_id = v["offers"][0]["offer_id"].as_str().unwrap().to_string();
+    let claimed = runner::claim(
+        State(state.clone()),
+        bearer(&tok),
+        Path(run.into()),
+        Json(ClaimRequest { offer_id }),
+    );
+    let (s, claimed) = read(claimed.await).await;
+    assert_eq!(s, StatusCode::OK, "{claimed}");
+    let post = AskPost {
+        round: 1,
+        epoch: claimed["epoch"].as_u64().unwrap(),
+        kind: AskKind::Command,
+        subject: subject.into(),
+        learned: false,
+    };
+    let (s, a) = put(state, &tok, run, &post).await;
+    assert_eq!(s, StatusCode::OK, "{a}");
+    (tok, post, a["ask_id"].as_str().unwrap().into())
+}
+
+async fn put(
+    state: &super::Shared,
+    tok: &str,
+    run: &str,
+    post: &AskPost,
+) -> (StatusCode, serde_json::Value) {
+    let to = Path(run.to_string());
+    read(asks::ask(State(state.clone()), bearer(tok), to, Json(post.clone())).await).await
+}
+
+/// Priya answers on the run page.
+async fn says(
+    state: &super::Shared,
+    run: &str,
+    id: &str,
+    answer: AskAnswer,
+) -> (StatusCode, serde_json::Value) {
+    let answered = asks::run_answer(
+        State(state.clone()),
+        Extension(claims(PRIYA, "member", Some("priya-raman"))),
+        Path((run.into(), id.into())),
+        Json(AskAnswerBody { answer }),
+    );
+    read(answered.await).await
+}
+
+async fn status(state: &super::Shared, tok: &str, run: &str, id: &str) -> serde_json::Value {
+    let to = Path((run.to_string(), id.to_string()));
+    let (s, a) = read(asks::ask_status(State(state.clone()), bearer(tok), to).await).await;
+    assert_eq!(s, StatusCode::OK, "{a}");
+    a
+}
+
+/// `first` is about to be written when `then` happens.
+async fn overtaken<T>(
+    f: &crate::fake_aws::Fake,
+    first: impl std::future::Future<Output = (StatusCode, serde_json::Value)> + Send + 'static,
+    then: impl std::future::Future<Output = T>,
+) -> ((StatusCode, serde_json::Value), T) {
+    let held = f.store.stop_object_write("/asks.json");
+    let first = tokio::spawn(first);
+    held.came.notified().await;
+    let then = then.await;
+    held.go.notify_one();
+    (first.await.unwrap(), then)
+}
+
+#[tokio::test]
+async fn of_two_answers_at_once_one_counts_and_the_other_is_told() {
+    let (f, state) = setup().await;
+    let (tok, _, id) = asked(&f, &state, "RUN21", "pnpm test:e2e").await;
+    let (st, i) = (state.clone(), id.clone());
+    let yes = async move { says(&st, "RUN21", &i, AskAnswer::Once).await };
+    let no = says(&state, "RUN21", &id, AskAnswer::Deny);
+    let ((yes, why), (no, _)) = overtaken(&f, yes, no).await;
+    assert_eq!((yes, no), (StatusCode::CONFLICT, StatusCode::OK), "{why}");
+    assert_eq!(why["message"], "This ask is already answered.");
+    assert_eq!(status(&state, &tok, "RUN21", &id).await["answer"], "deny");
+}
+
+#[tokio::test]
+async fn an_ask_that_comes_during_an_answer_stays_and_so_does_the_answer() {
+    let (f, state) = setup().await;
+    let (tok, post, id) = asked(&f, &state, "RUN22", "pnpm test:e2e").await;
+    let next = AskPost {
+        subject: "pnpm build".into(),
+        ..post
+    };
+    // The answer is overtaken by the ask, then an ask by an answer.
+    let (st, i) = (state.clone(), id.clone());
+    let yes = async move { says(&st, "RUN22", &i, AskAnswer::Once).await };
+    let ((s, a), (s2, second)) = overtaken(&f, yes, put(&state, &tok, "RUN22", &next)).await;
+    assert_eq!((s, s2), (StatusCode::OK, StatusCode::OK), "{a} {second}");
+    let second = second["ask_id"].as_str().unwrap().to_string();
+    let (st, t) = (state.clone(), tok.clone());
+    let third = async move { put(&st, &t, "RUN22", &next).await };
+    let no = says(&state, "RUN22", &second, AskAnswer::Deny);
+    let ((s, third), (s2, a)) = overtaken(&f, third, no).await;
+    assert_eq!((s, s2), (StatusCode::OK, StatusCode::OK), "{third} {a}");
+    let third = third["ask_id"].as_str().unwrap();
+    for (id, answer) in [(&*id, "once"), (&*second, "deny"), (third, "pending")] {
+        assert_eq!(status(&state, &tok, "RUN22", id).await["answer"], answer);
+    }
+}
+
+#[tokio::test]
+async fn an_always_that_a_no_overtakes_leaves_no_rule() {
+    let (f, state) = setup().await;
+    let (tok, _, id) = asked(&f, &state, "RUN23", "pnpm test:e2e").await;
+    let (st, i) = (state.clone(), id.clone());
+    let always = async move { says(&st, "RUN23", &i, AskAnswer::Always).await };
+    let no = says(&state, "RUN23", &id, AskAnswer::Deny);
+    let ((always, why), (no, _)) = overtaken(&f, always, no).await;
+    assert_eq!(
+        (always, no),
+        (StatusCode::CONFLICT, StatusCode::OK),
+        "{why}"
+    );
+    let set = super::tables(&state)
+        .settings_of(TEAM, PRIYA)
+        .await
+        .unwrap();
+    assert!(
+        set.allowed_commands.is_empty(),
+        "{:?}",
+        set.allowed_commands
+    );
+    assert_eq!(status(&state, &tok, "RUN23", &id).await["answer"], "deny");
+}
+
+#[tokio::test]
+async fn an_always_whose_rule_cannot_be_saved_allows_it_once_and_says_so() {
+    let (f, state) = setup().await;
+    let (tok, _, id) = asked(&f, &state, "RUN24", "pnpm test:e2e").await;
+    let (st, i) = (state.clone(), id.clone());
+    let always = async move { says(&st, "RUN24", &i, AskAnswer::Always).await };
+    // The answer counts, then the person's settings can't be read.
+    let table = state.config.settings_table_name.clone();
+    let breaks = async { f.store.fail_reads(&table, TEAM) };
+    let ((s, a), ()) = overtaken(&f, always, breaks).await;
+    f.store.works_again();
+    assert_eq!((s, &a["answer"]), (StatusCode::OK, &"once".into()), "{a}");
+    assert!(a["note"].as_str().unwrap().contains("Allowed once"), "{a}");
+    let kept = status(&state, &tok, "RUN24", &id).await;
+    assert_eq!((&kept["answer"], &kept["note"]), (&a["answer"], &a["note"]));
+    let set = super::tables(&state)
+        .settings_of(TEAM, PRIYA)
+        .await
+        .unwrap();
+    assert!(set.allowed_commands.is_empty());
+}
+
+/// The second line runs too, whatever the comment before it says.
+#[tokio::test]
+async fn a_command_of_two_lines_is_shown_as_two_and_never_becomes_a_rule() {
+    let (f, state) = setup().await;
+    let two = "pnpm test # quick check\nnode clean.js --all";
+    let (tok, _, id) = asked(&f, &state, "RUN25", two).await;
+    let a = status(&state, &tok, "RUN25", &id).await;
+    assert_eq!(
+        a["subject"],
+        "pnpm test # quick check [new line] node clean.js --all"
+    );
+    assert_eq!(a["can_always"], false);
+    let (s, a) = says(&state, "RUN25", &id, AskAnswer::Always).await;
+    assert_eq!((s, &a["answer"]), (StatusCode::OK, &"once".into()), "{a}");
+    let set = super::tables(&state)
+        .settings_of(TEAM, PRIYA)
+        .await
+        .unwrap();
+    assert!(set.allowed_commands.is_empty());
+}

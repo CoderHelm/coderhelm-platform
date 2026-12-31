@@ -2665,7 +2665,8 @@ impl GitHubClient {
             .map(|files| {
                 files
                     .iter()
-                    .filter_map(|f| f.get("filename").and_then(|v| v.as_str()))
+                    .flat_map(|f| [f.get("filename"), f.get("previous_filename")])
+                    .filter_map(|p| p.and_then(|v| v.as_str()))
                     .map(|s| s.to_string())
                     .collect()
             })
@@ -5054,6 +5055,35 @@ impl GitHubClient {
         files: &[FileOp],
         sources: &HashMap<String, GitEntry>,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        self.write_all(owner, repo, branch, message, files, (sources, None))
+            .await
+    }
+
+    /// [`Self::batch_write`] of files written for the branch as it stood at
+    /// `seen`: refused when one of them changed there since.
+    pub async fn batch_write_since(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        message: &str,
+        files: &[FileOp],
+        seen: &str,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        let from = (&HashMap::new(), Some(seen));
+        self.write_all(owner, repo, branch, message, files, from)
+            .await
+    }
+
+    async fn write_all(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        message: &str,
+        files: &[FileOp],
+        (sources, seen): (&HashMap<String, GitEntry>, Option<&str>),
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
         // A person's lines on the branch stay theirs: a write that
         // would undo one is not committed (`hold_for_people`).
         let held = self
@@ -5103,7 +5133,8 @@ impl GitHubClient {
         let mut landed_modes = Vec::new();
         for attempt in 0..6u32 {
             let branch_sha = self.get_ref(owner, repo, branch).await?;
-            if let Some(expected) = self.snapshot_base_sha(owner, repo, branch).await {
+            let stamp = self.snapshot_base_sha(owner, repo, branch).await;
+            for expected in stamp.into_iter().chain(seen.map(String::from)) {
                 if branch_sha != expected {
                     let foreign = self
                         .changed_files_between(owner, repo, &expected, &branch_sha)

@@ -199,7 +199,7 @@ fn red_checks_never_roll_the_branch_back_over_a_persons_files() {
 #[test]
 fn every_write_is_held_and_a_persons_round_is_their_answer() {
     let gh = include_str!("../../clients/github.rs");
-    for f in ["pub async fn write_file(", "pub async fn batch_write("] {
+    for f in ["pub async fn write_file(", "async fn write_all("] {
         let at = gh.find(f).unwrap();
         let body = &gh[at..at + 1200];
         assert!(body.contains(".hold_for_people("), "{f}");

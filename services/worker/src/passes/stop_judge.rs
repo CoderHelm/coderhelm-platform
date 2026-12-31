@@ -1749,6 +1749,11 @@ mod tests {
             "duplicate-helper check",
         ),
         (
+            "passes/planned_cases.rs",
+            "pub async fn judge(",
+            "which test cases nobody asked for",
+        ),
+        (
             "passes/security.rs",
             "pub async fn run(",
             "the security review",

@@ -312,7 +312,7 @@ impl World {
                 ..Default::default()
             },
         );
-        let shared = Arc::new(shared_of(run_id));
+        let shared = Arc::new(shared_for_tests(run_id));
         if let Some((at, s)) = self.heard.taken.lock().unwrap().as_mut() {
             *s = shared.clone();
             ctx.person.local_review = true;
@@ -358,27 +358,6 @@ impl World {
             uploads: to("/upload"),
             asks: to("/asks"),
         }
-    }
-}
-
-fn shared_of(run_id: &str) -> Shared {
-    Shared {
-        run_id: run_id.into(),
-        ticket_key: "SHOP-412".into(),
-        repo: REPO.into(),
-        round: 1,
-        epoch: AtomicU64::new(1),
-        token: Arc::new(Mutex::new("rt".into())),
-        signal: Mutex::new(None),
-        alive: AtomicBool::new(false),
-        interrupted: AtomicBool::new(false),
-        done: AtomicBool::new(false),
-        acked_seq: AtomicU64::new(0),
-        started: Instant::now(),
-        task: Mutex::new(String::new()),
-        checkpoint_now: AtomicBool::new(false),
-        inbox: Mutex::new(Vec::new()),
-        heard: Mutex::new(Default::default()),
     }
 }
 
@@ -585,7 +564,7 @@ fn a_takeover_while_the_round_finishes_keeps_its_copy() {
         ("run_3", "/upload"),
         ("run_4", "/finish"),
     ] {
-        let nobody = Arc::new(shared_of("x"));
+        let nobody = Arc::new(shared_for_tests("x"));
         *w.heard.taken.lock().unwrap() = Some((at, nobody));
         let began = Instant::now();
         w.round(run, &w.main, "", json!({}), "");

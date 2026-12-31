@@ -430,9 +430,10 @@ impl ForgeJira {
         format!("{}/browse/{key}", self.site)
     }
 
-    /// The body sent for one operation (no secret in the operation itself).
+    /// The body sent for one operation (no secret in the operation itself:
+    /// what looks like one is taken out of its texts).
     pub fn body(&self, op: &Value) -> Value {
-        json!({ "forge_secret": self.secret, "voyage": op })
+        json!({ "forge_secret": self.secret, "voyage": crate::left_out::clean(op) })
     }
 
     async fn op(&self, op: Value) -> Result<Value, TrackerError> {

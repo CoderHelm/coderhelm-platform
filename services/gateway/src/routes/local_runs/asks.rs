@@ -40,8 +40,46 @@ async fn read(t: &Tables, team: &str, run: &str) -> Result<Vec<Ask>, String> {
         .unwrap_or_default())
 }
 
-async fn keep(t: &Tables, team: &str, run: &str, asks: Vec<Ask>) -> Result<(), String> {
-    t.put_blob(&key(team, run), &AskList { asks }).await
+/// What a change made of a run's asks.
+enum Did<T> {
+    /// It changed them: they are to be kept.
+    Changed(T),
+    /// They stay as they are.
+    Nothing(T),
+}
+
+/// How often a change is tried while others write the same run's asks.
+const TRIES: u32 = 6;
+
+/// Changes a run's asks. Every write of them goes through here: `f` gets
+/// them as they are now, and what it makes of them is kept only when nobody
+/// wrote in between. Else it gets the new ones and decides again.
+async fn change<T>(
+    t: &Tables,
+    team: &str,
+    run: &str,
+    mut f: impl FnMut(&mut Vec<Ask>) -> Result<Did<T>, Response>,
+) -> Result<T, Response> {
+    let key = key(team, run);
+    for i in 0..TRIES {
+        let (list, tag) = match t.blob_at::<AskList>(&key).await {
+            Ok(l) => l,
+            Err(e) => return Err(unavailable("Asks not read", e)),
+        };
+        let mut asks = list.map(|l| l.asks).unwrap_or_default();
+        let done = match f(&mut asks)? {
+            Did::Nothing(v) => return Ok(v),
+            Did::Changed(v) => v,
+        };
+        match t.put_blob_if(&key, &AskList { asks }, tag.as_deref()).await {
+            Ok(Write::Done) => return Ok(done),
+            Ok(Write::Refused) => {
+                tokio::time::sleep(std::time::Duration::from_millis(40 * u64::from(i + 1))).await;
+            }
+            Err(e) => return Err(unavailable("Asks not kept", e)),
+        }
+    }
+    Err(unavailable("Asks not kept", "they changed each time"))
 }
 
 /// Each ask with its answer as of now (a pending one past its deadline
@@ -66,7 +104,9 @@ fn not_found(m: &str) -> Response {
 pub fn can_always(kind: AskKind, subject: &str) -> bool {
     match kind {
         AskKind::Command => {
-            runner_api::commands::denied_first_word(subject).is_none()
+            // A rule is only for what was read whole.
+            runner_api::asks::shown_whole(subject)
+                && runner_api::commands::denied_first_word(subject).is_none()
                 && !subject.contains(['|', ';', '&', '>', '<', '`', '$', '(', ')'])
                 && !subject
                     .split_whitespace()
@@ -125,20 +165,6 @@ pub async fn ask(
     };
     let team = c.device.team_id.clone();
     let t = tables(&state);
-    let mut asks = match read(&t, &team, &run_id).await {
-        Ok(a) => a,
-        Err(e) => return unavailable("Asks not read", e),
-    };
-    if req.learned {
-        if let Some(same) = as_of(asks.clone()).into_iter().find(|a| {
-            a.learned
-                && a.subject == subject
-                && !a.answer.settled()
-                && a.device_id == c.device.device_id
-        }) {
-            return ok(same);
-        }
-    }
     let at = now();
     let a = Ask {
         ask_id: ulid::Ulid::new().to_string(),
@@ -164,13 +190,30 @@ pub async fn ask(
         answered_in: String::new(),
         note: String::new(),
     };
-    asks.push(a.clone());
-    if asks.len() > MAX_ASKS {
-        let cut = asks.len() - MAX_ASKS;
+    let kept = change(&t, &team, &run_id, |asks| {
+        // The answer to an earlier try got lost: it is there.
+        if asks.iter().any(|x| x.ask_id == a.ask_id) {
+            return Ok(Did::Nothing(None));
+        }
+        if a.learned {
+            if let Some(same) = as_of(asks.clone()).into_iter().find(|x| {
+                x.learned
+                    && x.subject == a.subject
+                    && !x.answer.settled()
+                    && x.device_id == a.device_id
+            }) {
+                return Ok(Did::Nothing(Some(same)));
+            }
+        }
+        asks.push(a.clone());
+        let cut = asks.len().saturating_sub(MAX_ASKS);
         asks.drain(..cut);
-    }
-    if let Err(e) = keep(&t, &team, &run_id, asks).await {
-        return unavailable("Ask not kept", e);
+        Ok(Did::Changed(None))
+    });
+    match kept.await {
+        Ok(None) => {}
+        Ok(Some(same)) => return ok(same),
+        Err(r) => return r,
     }
     super::dash::notify(
         &state,
@@ -402,7 +445,8 @@ async fn person_asks(state: &AppState, team: &str, person: &str) -> Result<Vec<A
     Ok(out)
 }
 
-/// Records the person's answer; "always" writes their settings.
+/// Records the person's answer; "always" writes their settings. An ask gets
+/// one answer: the first to arrive counts, and only that one makes a rule.
 async fn answer(
     state: &AppState,
     team: &str,
@@ -436,15 +480,15 @@ async fn answer(
             "Only the person whose machine runs it answers its asks.",
         );
     }
-    let mut asks = match read(&t, team, run_id).await {
+    let asks = match read(&t, team, run_id).await {
         Ok(a) => as_of(a),
         Err(e) => return unavailable("Asks not read", e),
     };
-    let Some(i) = asks.iter().position(|a| a.ask_id == ask_id) else {
+    let Some(asked) = asks.into_iter().find(|a| a.ask_id == ask_id) else {
         return not_found("There's no such ask on this run.");
     };
     // It runs with the machine owner's own access: only they answer.
-    let machines = match t.device(team, &asks[i].device_id).await {
+    let machines = match t.device(team, &asked.device_id).await {
         Ok(d) => d.map(|d| d.person_id).unwrap_or_default(),
         Err(e) => return unavailable("Machine not read", e),
     };
@@ -455,26 +499,13 @@ async fn answer(
             "Only the machine's owner can answer this.",
         );
     }
-    if asks[i].answer.settled() {
-        return fail(
-            StatusCode::CONFLICT,
-            ErrorCode::Invalid,
-            match asks[i].answer {
-                AskAnswer::Expired => "No answer came in time, so the run went on without it.",
-                _ => "This ask is already answered.",
-            },
-        );
-    }
-    if choice == AskAnswer::Once && asks[i].learned {
-        return invalid(
-            "The run already went on without it: allow it in this repo, or keep it blocked.",
-        );
-    }
-    let mut settled = choice;
-    if choice == AskAnswer::Always {
-        if !asks[i].can_always {
+    // What it comes to, before it counts: "always" may be "once" only.
+    let (mut settled, mut note) = (choice, String::new());
+    if choice == AskAnswer::Always && !asked.answer.settled() {
+        // One kept by an older version is looked at as today's are.
+        if !asked.can_always || !can_always(asked.kind, &asked.subject) {
             settled = AskAnswer::Once;
-            asks[i].note = match asks[i].kind {
+            note = match asked.kind {
                 AskKind::Domain => {
                     "Allowed once: a host that looks like production is never added for good."
                         .into()
@@ -483,25 +514,89 @@ async fn answer(
                 AskKind::Tool => "Allowed once: that tool can't be kept for good.".into(),
                 AskKind::Setup => "Allowed once, for this commit.".into(),
             };
-        } else if let Some(only) = match asks[i].kind {
-            AskKind::Command => team_narrows(state, team, &shape_of(&asks[i].subject)).await,
-            AskKind::Domain | AskKind::Tool | AskKind::Setup => None,
-        } {
-            settled = AskAnswer::Once;
-            asks[i].note = narrowed_note(&only);
-        } else if let Err(r) = remember(state, team, person, &asks[i]).await {
-            return r;
+        } else if asked.kind == AskKind::Command {
+            if let Some(only) = team_narrows(state, team, &shape_of(&asked.subject)).await {
+                settled = AskAnswer::Once;
+                note = narrowed_note(&only);
+            }
         }
     }
-    asks[i].answer = settled;
-    asks[i].answered_at = rfc(now());
-    asks[i].answered_in = from.into();
-    let a = asks[i].clone();
-    if let Err(e) = keep(&t, team, run_id, asks).await {
-        return unavailable("Answer not kept", e);
+    // To the microsecond, so that this answer is known from another one.
+    let at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+    let ours = |a: &Ask| a.answered_at == at && a.answered_in == from;
+    let won = change(&t, team, run_id, |asks| {
+        let Some(a) = asks.iter_mut().find(|a| a.ask_id == ask_id) else {
+            return Err(not_found("There's no such ask on this run."));
+        };
+        // The answer to an earlier try got lost: this one counts.
+        if ours(a) {
+            return Ok(Did::Nothing(a.clone()));
+        }
+        match a.answer_at(&rfc(now())) {
+            AskAnswer::Pending => {}
+            AskAnswer::Expired => {
+                return Err(fail(
+                    StatusCode::CONFLICT,
+                    ErrorCode::Invalid,
+                    "No answer came in time, so the run went on without it.",
+                ))
+            }
+            _ => {
+                return Err(fail(
+                    StatusCode::CONFLICT,
+                    ErrorCode::Invalid,
+                    "This ask is already answered.",
+                ))
+            }
+        }
+        if choice == AskAnswer::Once && a.learned {
+            return Err(invalid(
+                "The run already went on without it: allow it in this repo, or keep it blocked.",
+            ));
+        }
+        a.answer = settled;
+        a.note.clone_from(&note);
+        a.answered_at.clone_from(&at);
+        a.answered_in = from.into();
+        Ok(Did::Changed(a.clone()))
+    });
+    let mut a = match won.await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    if a.answer != AskAnswer::Always {
+        return ok(a);
     }
-    ok(a)
+    let Err(no) = remember(state, team, person, &a).await else {
+        return ok(a);
+    };
+    // The rule wasn't kept. The run goes on with this one; a question that
+    // nothing waits for is open again.
+    if a.learned {
+        (a.answer, a.answered_at, a.answered_in) = Default::default();
+    } else {
+        a.answer = AskAnswer::Once;
+        a.note = NOT_KEPT.into();
+    }
+    let mended = change(&t, team, run_id, |asks| {
+        match asks.iter_mut().find(|x| x.ask_id == ask_id && ours(x)) {
+            Some(x) => {
+                x.clone_from(&a);
+                Ok(Did::Changed(()))
+            }
+            None => Ok(Did::Nothing(())),
+        }
+    });
+    match mended.await {
+        Err(r) => r,
+        Ok(()) if a.learned => no,
+        Ok(()) => ok(a),
+    }
 }
+
+/// The note on an "Always" whose rule couldn't be saved.
+const NOT_KEPT: &str =
+    "Allowed once: it couldn't be kept for good right now. Try Always again on the next ask.";
 
 /// When the team's list of commands people may allow leaves `shape` out,
 /// the list in words ("your team allows only ..."); `None` when the shape
@@ -707,6 +802,13 @@ mod tests {
         assert!(!can_always(AskKind::Command, "curl https://x.example"));
         assert!(!can_always(AskKind::Command, "FOO=1 npm test"));
         assert!(!can_always(AskKind::Command, "npm test | tee out"));
+        // Only a command that was read whole becomes a rule.
+        let two = runner_api::asks::subject("npm test # quick\nnode clean.js");
+        assert!(!can_always(AskKind::Command, &two));
+        let long = runner_api::asks::subject(&format!("npm test {}", "a ".repeat(400)));
+        assert!(!can_always(AskKind::Command, &long));
+        let left_out = runner_api::asks::subject("npm test \u{202e}x");
+        assert!(!can_always(AskKind::Command, &left_out));
         assert!(can_always(AskKind::Domain, "registry.larkspur.example"));
         assert!(!can_always(AskKind::Domain, "db.prod.larkspur.example"));
     }

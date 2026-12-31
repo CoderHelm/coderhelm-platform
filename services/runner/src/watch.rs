@@ -1247,7 +1247,7 @@ impl App {
             Mode::Always(a) => Foot::Confirm {
                 ask: format!(
                     "Allow {} in every run of {} from now on?",
-                    crate::style::clean(&a.subject),
+                    crate::style::clean(&a.shown()),
                     a.repo
                 ),
                 hints: vec![("y", "always allow it"), ("n", "not that")],

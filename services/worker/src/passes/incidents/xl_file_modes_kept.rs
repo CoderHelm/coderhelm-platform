@@ -288,7 +288,13 @@ fn every_writer_reads_the_mode_it_writes() {
     assert!(
         plain.contains(".batch_write_from(owner, repo, branch, message, files, &HashMap::new())")
     );
-    let batch = fn_src(gh, "pub async fn batch_write_from(");
+    for f in [
+        "pub async fn batch_write_from(",
+        "pub async fn batch_write_since(",
+    ] {
+        assert!(fn_src(gh, f).contains(".write_all("), "{f}");
+    }
+    let batch = fn_src(gh, "async fn write_all(");
     assert!(batch.contains(".entries_at(owner, repo, &branch_sha, &write_paths)"));
     assert!(batch.contains("git_mode::overlay("));
     assert!(batch.contains("git_mode::with_trailer("));

@@ -74,6 +74,29 @@ pub struct Shared {
     pub heard: Mutex<std::collections::HashSet<String>>,
 }
 
+/// What a round shares, for a test of one of its parts.
+#[cfg(test)]
+pub(crate) fn shared_for_tests(run_id: &str) -> Shared {
+    Shared {
+        run_id: run_id.into(),
+        ticket_key: "SHOP-412".into(),
+        repo: "larkspur/checkout".into(),
+        round: 1,
+        epoch: AtomicU64::new(1),
+        token: Arc::new(Mutex::new("rt".into())),
+        signal: Mutex::new(None),
+        alive: AtomicBool::new(false),
+        interrupted: AtomicBool::new(false),
+        done: AtomicBool::new(false),
+        acked_seq: AtomicU64::new(0),
+        started: Instant::now(),
+        task: Mutex::new(String::new()),
+        checkpoint_now: AtomicBool::new(false),
+        inbox: Mutex::new(Vec::new()),
+        heard: Mutex::new(Default::default()),
+    }
+}
+
 impl Shared {
     pub fn signal(&self, s: Signal) {
         let mut g = self.signal.lock().unwrap_or_else(|e| e.into_inner());
