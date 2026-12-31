@@ -10890,6 +10890,29 @@ mod who_approves {
                 matches!(&hold, Ok(Some(why)) if why.contains("SHOP-90")),
                 "{hold:?}"
             );
+            // An issue of this repository, which its run knows as GH-12.
+            let issue = Draft {
+                subject_key: "fernway/shop#12".into(),
+                ..after
+            };
+            let rule = draft_to_rule(&issue, Source::Person, true, "ana", 1).unwrap();
+            let row = [
+                ("pk", json!(TEAM)),
+                ("sk", json!(format!("{SK_PREFIX}{}", rule.id))),
+                ("doc", json!(serde_json::to_string(&rule).unwrap())),
+            ];
+            r.aws.store.put("settings", &row);
+            let on = [
+                ("ticket_id", json!("GH-12")),
+                ("team_repo", json!(format!("{TEAM}#fernway/shop"))),
+                ("pr_number", json!(1)),
+            ];
+            has_another_run(&r, "01ISSUE", &on);
+            let hold = merge_hold(&r.state, &msg, &r.github()).await;
+            assert!(
+                matches!(&hold, Ok(Some(why)) if why.contains("shop#12")),
+                "{hold:?}"
+            );
         });
     }
 
