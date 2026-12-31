@@ -25,6 +25,16 @@ fn sent(seen: &Seen, end: &str) -> Vec<String> {
     to.map(|(_, b)| b.clone()).collect()
 }
 
+/// `m` talks to a CoderHelm with these `answers` from now on.
+fn moves_to(m: &Machine, answers: Vec<(&'static str, Value)>) -> Seen {
+    let (url, seen) = serve(answers);
+    let p = m.home.join(".coderhelm/config.json");
+    let mut c: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+    c["server"] = url.into();
+    std::fs::write(&p, c.to_string()).unwrap();
+    seen
+}
+
 #[test]
 fn a_program_lists_what_waits_and_answers_a_permission() {
     let (m, seen) = afternoon("j-allow");
@@ -62,12 +72,8 @@ fn a_late_yes_says_what_became_of_the_question() {
     let one = asks()["asks"][0].clone();
     let old = with(one.clone(), json!({"answer": "deny"}));
     let new = with(one, json!({"ask_id": "a2"}));
-    let (url, seen) = serve(vec![("/api/runner/asks", json!({"asks": [new, old]}))]);
     let (m, _) = afternoon("j-late");
-    let p = m.home.join(".coderhelm/config.json");
-    let mut c: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
-    c["server"] = url.into();
-    std::fs::write(&p, c.to_string()).unwrap();
+    let seen = moves_to(&m, vec![("/api/runner/asks", json!({"asks": [new, old]}))]);
     let r = program(&m, &["allow", "a1", "once", "--json"]);
     assert_eq!(r.code, Some(5), "{}", r.err);
     assert!(r.err.contains("answered already: denied"), "{}", r.err);
@@ -123,4 +129,66 @@ fn a_program_interrupts_goes_on_retries_and_cancels() {
     asks(&["cancel", "FERN-999", "--yes", "--json"], 4);
     asks(&["retry", "FERN-999", "--json"], 4);
     assert_eq!(sent(&seen, "/cancel").len(), 1);
+}
+
+/// Nothing is picked for the person, and nothing goes out for a run that
+/// isn't there or is over.
+#[test]
+fn a_program_names_the_run_when_a_ticket_has_several() {
+    let (m, _) = afternoon("j-which");
+    let of = |id: &str, ticket: &str, status: &str| {
+        json!({"run_id": id, "status": status, "mine": true, "ticket": ticket, "repo": "fernway/shop",
+            "can_retry": status == "failed"})
+    };
+    let runs = json!({"runs": [
+        of("c1", "FERN-150", "running"), of("c2", "FERN-150", "running"),
+        of("c3", "FERN-151", "failed"), of("c4", "FERN-151", "failed"),
+        of("c5", "FERN-152", "failed"), of("c6", "FERN-152", "completed"),
+        of("c7", "FERN-153", "running"), of("c8", "FERN-153", "completed"),
+        of("r3", "FERN-133", "cancelled"),
+    ]});
+    let seen = moves_to(
+        &m,
+        vec![
+            ("/api/runner/team-runs", runs),
+            ("/api/runner/runs/c7/cancel", json!({"status": "cancelled"})),
+            ("/api/runner/runs/c6/retry", json!({"status": "retrying"})),
+        ],
+    );
+    let old = "01JAAAAAAAAAAAAAAAAAAAAAAA";
+    for (args, code, words) in [
+        (vec!["cancel", "FERN-150", "--yes", "--json"], 2, "c1"),
+        (vec!["retry", "fern-151", "--json"], 2, "c3"),
+        (vec!["cancel", old, "--yes", "--json"], 4, "No run"),
+        (vec!["retry", old, "--json"], 4, "No run"),
+    ] {
+        let r = program(&m, &args);
+        assert_eq!(r.code, Some(code), "{args:?} {}", r.err);
+        assert!(r.v.is_null() && r.err.contains(words), "{args:?} {}", r.err);
+    }
+    assert!(sent(&seen, "/cancel").is_empty() && sent(&seen, "/retry").is_empty());
+    // One of them works, so the ticket means that one.
+    let r = program(&m, &["cancel", "FERN-153", "--yes", "--json"]);
+    assert_eq!(
+        (r.code, &r.v["run_id"]),
+        (Some(0), &json!("c7")),
+        "{}",
+        r.err
+    );
+    // The newest one is over in a good way: an older one isn't tried instead.
+    let r = program(&m, &["retry", "FERN-152", "--json"]);
+    assert_eq!(
+        (r.code, &r.v["run_id"]),
+        (Some(0), &json!("c6")),
+        "{}",
+        r.err
+    );
+    // This machine learns that the run it kept a yes for is over.
+    let r = program(&m, &["runs", "--json"]);
+    assert_eq!(r.code, Some(0), "{}", r.err);
+    for args in [vec!["continue", "r3", "--json"], vec!["continue", "r3"]] {
+        let r = program(&m, &args);
+        assert_eq!(r.code, Some(5), "{args:?} {}", r.err);
+        assert!(r.err.contains("any more"), "{args:?} {}", r.err);
+    }
 }

@@ -582,6 +582,21 @@ mod tests {
         }
     }
 
+    /// The person said yes to it: nothing is left to allow.
+    #[test]
+    fn a_setup_that_runs_works_and_asks_nothing() {
+        let e = Entry {
+            state: "setting up".into(),
+            action: "Setup is running: npm ci".into(),
+            ..coding()
+        };
+        let r = row(&e, true, None);
+        let n = both(&r, Some(&e), None, Some(&RunNow::default()));
+        assert_eq!((n.working, n.needs_you), (true, false));
+        assert_eq!(n.now, "Setup is running: npm ci");
+        assert!(n.can.is_empty(), "{:?}", n.can);
+    }
+
     /// The round here is over: CoderHelm knows how the run goes on.
     #[test]
     fn a_run_that_went_on_elsewhere_says_what_it_does_there() {

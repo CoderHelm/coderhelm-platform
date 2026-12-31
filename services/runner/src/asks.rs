@@ -173,6 +173,54 @@ pub enum Waiting {
     Asked(String),
     /// It was answered (or not, in time): the stall timer starts over.
     Settled(String),
+    /// The setup the person said yes to runs: the stall timer pauses, and
+    /// nothing waits for the person.
+    Works(String),
+    /// That setup is over.
+    Worked,
+}
+
+/// What a round's asks and its setup make of the round's state. They can
+/// overlap: Claude may ask while the setup runs.
+#[derive(Debug, Default)]
+pub struct Waits {
+    asks: u32,
+    setup: Option<String>,
+}
+
+impl Waits {
+    /// Whether Claude waits for one of them.
+    pub fn any(&self) -> bool {
+        self.asks > 0 || self.setup.is_some()
+    }
+
+    /// The state and what it does, once `w` came; `None`: as it was.
+    pub fn heard(&mut self, w: Waiting) -> Option<(&'static str, String)> {
+        let asked = match w {
+            Waiting::Asked(line) => {
+                self.asks += 1;
+                Some(line)
+            }
+            Waiting::Settled(_) => {
+                self.asks = self.asks.saturating_sub(1);
+                None
+            }
+            Waiting::Works(line) => {
+                self.setup = Some(line);
+                None
+            }
+            Waiting::Worked => {
+                self.setup = None;
+                None
+            }
+        };
+        match (asked, self.asks, &self.setup) {
+            (Some(line), ..) => Some(("asking", line)),
+            (None, 1.., _) => None,
+            (None, 0, Some(line)) => Some(("setting up", line.clone())),
+            (None, 0, None) => Some(("running", String::new())),
+        }
+    }
 }
 
 /// One round's asker, on the MCP bridge.
@@ -637,6 +685,25 @@ mod tests {
             ]
         );
         assert!(refused_hosts(r#"{"type":"assistant"}"#).is_empty());
+    }
+
+    #[test]
+    fn a_setup_that_runs_asks_nothing() {
+        let mut w = Waits::default();
+        let line = |s: &str| s.to_string();
+        let is = |s: &'static str, l: &str| Some((s, line(l)));
+        assert_eq!(w.heard(Waiting::Asked(line("Q"))), is("asking", "Q"));
+        assert_eq!(w.heard(Waiting::Settled(line("Q"))), is("running", ""));
+        assert!(!w.any());
+        assert_eq!(w.heard(Waiting::Works(line("S"))), is("setting up", "S"));
+        assert!(w.any(), "the stall timer waits for it");
+        // Claude asks while it runs: the question stands until its answer.
+        assert_eq!(w.heard(Waiting::Asked(line("Q"))), is("asking", "Q"));
+        assert_eq!(w.heard(Waiting::Settled(line("Q"))), is("setting up", "S"));
+        assert_eq!(w.heard(Waiting::Asked(line("Q"))), is("asking", "Q"));
+        assert_eq!(w.heard(Waiting::Worked), None);
+        assert_eq!(w.heard(Waiting::Settled(line("Q"))), is("running", ""));
+        assert!(!w.any());
     }
 
     #[test]

@@ -23,9 +23,20 @@ fn choice(a: AskAnswer) -> &'static str {
     }
 }
 
-/// Why the permission can't be answered from here now. `rows`: the runs
-/// this machine knows; `device`: this machine.
-fn closed(a: &Ask, rows: &[Row], device: &str, now: &str) -> Option<String> {
+/// Of `asks`, whether a run waits with this one: its newest. An older one
+/// that nobody answered was asked again, or its round was stopped.
+fn stands(a: &Ask, asks: &[Ask]) -> bool {
+    let newer = |b: &Ask| {
+        let of = |x: &Ask| (x.asked_at.clone(), x.ask_id.clone());
+        b.run_id == a.run_id && !b.learned && of(b) > of(a)
+    };
+    !asks.iter().any(newer)
+}
+
+/// Why the permission can't be answered from here now. `asks`: the ones
+/// CoderHelm told of; `rows`: the runs this machine knows; `device`: this
+/// machine.
+fn closed(a: &Ask, asks: &[Ask], rows: &[Row], device: &str, now: &str) -> Option<String> {
     let over = match a.answer_at(now) {
         AskAnswer::Pending => None,
         AskAnswer::Expired => Some("That question ran out of time, so it was denied."),
@@ -38,6 +49,11 @@ fn closed(a: &Ask, rows: &[Row], device: &str, now: &str) -> Option<String> {
     }
     if a.learned {
         return Some("The run went on without it, so nothing waits for this answer.".into());
+    }
+    if !stands(a, asks) {
+        return Some(
+            "The run doesn't wait for this answer any more: it asked something later.".into(),
+        );
     }
     if a.device_id != device {
         let there = match a.machine_name.trim() {
@@ -58,8 +74,8 @@ fn choices(a: &Ask) -> &'static [&'static str] {
     }
 }
 
-fn permission(a: &Ask, rows: &[Row], device: &str, now: &str) -> Value {
-    let open = closed(a, rows, device, now).is_none();
+fn permission(a: &Ask, asks: &[Ask], rows: &[Row], device: &str, now: &str) -> Value {
+    let open = closed(a, asks, rows, device, now).is_none();
     let mut v = json!({
         "run_id": a.run_id,
         "id": a.ask_id,
@@ -111,9 +127,13 @@ fn questions(r: &RunRow) -> Vec<Value> {
 
 /// All of it, what waits longest first; what doesn't say since when is last.
 fn all(asks: &[Ask], runs: &[RunRow], rows: &[Row], device: &str, now: &str) -> Vec<Value> {
-    let open = |a: &&Ask| !a.learned && !a.answer_at(now).settled();
-    let asks = asks.iter().filter(open);
-    let mut v: Vec<Value> = asks.map(|a| permission(a, rows, device, now)).collect();
+    // One asked here that Claude doesn't wait with any more isn't there.
+    let open = |a: &&Ask| match a.device_id == device {
+        true => closed(a, asks, rows, device, now).is_none(),
+        false => !a.learned && !a.answer_at(now).settled() && stands(a, asks),
+    };
+    let one = |a: &Ask| permission(a, asks, rows, device, now);
+    let mut v: Vec<Value> = asks.iter().filter(open).map(one).collect();
     v.extend(runs.iter().filter(|r| r.mine).flat_map(questions));
     v.sort_by_key(|v| {
         let at = v["since"].as_str().unwrap_or_default();
@@ -188,7 +208,7 @@ fn allowed(args: &[String]) -> Result<Value, Failed> {
         return Err((why.into(), 4));
     };
     let rows = runs::rows_with(&runs::known());
-    if let Some(why) = closed(a, &rows, &r.dev, &now()) {
+    if let Some(why) = closed(a, &asks, &rows, &r.dev, &now()) {
         return Err((why, 5));
     }
     if !choices(a).contains(&choice(answer)) {
@@ -233,15 +253,51 @@ mod tests {
     }
 
     fn rows(state: &str) -> Vec<Row> {
-        let live = status(vec![held("r1", "FERN-12")]);
+        let live = status(vec![held("r1", "FERN-12"), held("r2", "FERN-14")]);
         let live = (state != "done").then_some(&live);
         let known = runs::Known::new();
-        runs::rows(&[entry("r1", "FERN-12", state)], live, &known, SERVER, NOW)
+        let both = [entry("r1", "FERN-12", state), entry("r2", "FERN-14", state)];
+        runs::rows(&both, live, &known, SERVER, NOW)
+    }
+
+    /// Asked again after its answer got lost, or left by a round that was
+    /// stopped: only what Claude waits with is there.
+    #[test]
+    fn a_permission_the_run_left_behind_is_neither_listed_nor_answered() {
+        let old = ask(json!({"asked_at": "2026-12-18T14:57:00Z"}));
+        let new = ask(json!({"ask_id": "01JASK2"}));
+        let learned = ask(json!({"ask_id": "01JASK9", "learned": true,
+            "asked_at": "2026-12-18T14:59:00Z"}));
+        let asks = [learned, new, old];
+        let ids = |asks: &[Ask], state: &str| -> Vec<String> {
+            let v = all(asks, &[], &rows(state), HERE, AT);
+            v.iter().map(|a| a["id"].as_str().unwrap().into()).collect()
+        };
+        assert_eq!(ids(&asks, "asking"), ["01JASK2"]);
+        let why = |a: &Ask, state: &str| closed(a, &asks, &rows(state), HERE, AT);
+        assert_eq!(why(&asks[1], "asking"), None);
+        assert!(why(&asks[2], "asking").unwrap().contains("something later"));
+        // The round was stopped and the next one codes.
+        assert!(ids(&asks[1..2], "running").is_empty());
+        assert!(why(&asks[1], "running").unwrap().contains("any more"));
+        // The same goes for one asked on another machine.
+        let there: Vec<Ask> = asks[1..]
+            .iter()
+            .cloned()
+            .map(|a| Ask {
+                device_id: "dev_oak".into(),
+                ..a
+            })
+            .collect();
+        assert_eq!(ids(&there, "running"), ["01JASK2"]);
     }
 
     #[test]
     fn only_a_permission_claude_waits_with_here_is_answered() {
-        let why = |more: Value, state: &str| closed(&ask(more), &rows(state), HERE, AT);
+        let why = |more: Value, state: &str| {
+            let a = ask(more);
+            closed(&a, std::slice::from_ref(&a), &rows(state), HERE, AT)
+        };
         assert_eq!(why(json!({}), "asking"), None);
         let elsewhere = json!({"device_id": "dev_oak", "machine_name": "Studio"});
         let late = json!({"deadline": "2026-12-18T14:59:00Z"});
@@ -251,7 +307,7 @@ mod tests {
             (json!({"answer": "once"}), "asking", "already: allowed once"),
             (elsewhere, "asking", "on Studio"),
             (json!({"learned": true}), "asking", "went on without it"),
-            (json!({"run_id": "r2"}), "asking", "any more"),
+            (json!({"run_id": "r5"}), "asking", "any more"),
             (json!({}), "running", "any more"),
             (json!({}), "done", "any more"),
         ] {
@@ -265,14 +321,17 @@ mod tests {
         let asks = [
             ask(json!({})),
             ask(
-                json!({"ask_id": "01JASK2", "kind": "domain", "can_always": false,
+                json!({"ask_id": "01JASK2", "run_id": "r2", "kind": "domain", "can_always": false,
                 "subject": "live.fernway.example", "asked_at": "2026-12-18T14:57:00Z"}),
             ),
             ask(
-                json!({"ask_id": "01JASK3", "device_id": "dev_oak", "machine_name": "Studio",
+                json!({"ask_id": "01JASK3", "run_id": "r3", "device_id": "dev_oak", "machine_name": "Studio",
                 "asked_at": "2026-12-18T14:59:00Z"}),
             ),
-            ask(json!({"ask_id": "01JOVER", "answer": "once"})),
+            ask(
+                json!({"ask_id": "01JOVER", "run_id": "r2", "answer": "once",
+                "asked_at": "2026-12-18T14:50:00Z"}),
+            ),
             ask(json!({"ask_id": "01JLEARNED", "learned": true})),
         ];
         let run = |id: &str, mine: bool, live: Value| -> RunRow {
@@ -291,7 +350,7 @@ mod tests {
         ];
         let v = all(&asks, &runs, &rows("asking"), HERE, AT);
         let ids: Vec<&str> = v.iter().map(|x| x["run_id"].as_str().unwrap()).collect();
-        assert_eq!(ids, ["r9", "r1", "r1", "r1", "r7"]);
+        assert_eq!(ids, ["r9", "r2", "r1", "r3", "r7"]);
         assert_eq!(
             v[0],
             json!({"run_id": "r9", "id": "q1", "kind": "question", "text": "Which stores?",

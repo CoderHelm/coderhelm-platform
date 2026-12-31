@@ -107,9 +107,9 @@ impl Again {
         };
         let run = if yes {
             let line = format!("Setup is running: {}", self.command);
-            waiting(Waiting::Asked(line.clone()));
+            waiting(Waiting::Works(line));
             let r = self.carry_out();
-            waiting(Waiting::Settled(line));
+            waiting(Waiting::Worked);
             r
         } else {
             self.not_run("not run for this round's commit: no yes from the machine's owner")

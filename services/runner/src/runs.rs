@@ -327,7 +327,8 @@ impl Live {
         self.doing = doing.to_string();
         self.tokens = tokens;
         update(run_id, |e| {
-            if e.state != "asking" {
+            // Those say what Claude waits for.
+            if !matches!(e.state.as_str(), "asking" | "setting up") {
                 e.action = runlog::clean(doing);
             }
             e.tokens = e.tokens.max(e.tokens_before + tokens);

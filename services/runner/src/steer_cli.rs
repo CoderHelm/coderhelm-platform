@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use runner_api::asks::{Ask, AskAnswer, AskAnswerBody, AskList};
+use runner_api::run_now::CANCEL;
 use runner_api::steer::{Conversation, RunRow, RunRows, SayAnswer, SayPost};
 
 use crate::api::{Api, ApiError};
@@ -574,13 +575,19 @@ pub fn cmd_cancel(args: &[String]) -> i32 {
         Ok(r) => r,
         Err(c) => return c,
     };
-    let asked = r.runs();
+    let asked = found(&r, key);
     let trouble = asked.as_ref().err().cloned();
     let team = asked.unwrap_or_default();
-    let run = resolve(&team, key);
-    // A whole id goes as it is: the run may be older than those.
-    let found = run.len() == 26
-        || team.iter().any(|x| x.run_id == run)
+    let works = |x: &RunRow| {
+        let can = x.live.as_ref().map(|l| l.can.iter().any(|c| c == CANCEL));
+        can.unwrap_or(x.status == "running") || crate::handover::mine(&x.run_id).is_some()
+    };
+    let run = match of_ticket(&team, key, works)[..] {
+        [] => resolve(&team, key),
+        [one] => one.run_id.clone(),
+        ref more => return which(key, "can be cancelled", ids_of(more)),
+    };
+    let found = team.iter().any(|x| x.run_id == run)
         || crate::runs::list().iter().any(|e| e.run_id == run)
         || crate::handover::mine(&run).is_some();
     if !found {
@@ -640,11 +647,38 @@ fn newest_of(rows: &[RunRow], key: &str) -> Option<RunRow> {
     rows.iter()
         .filter(|r| {
             r.ticket.to_lowercase() == k
+                || r.run_id.to_lowercase() == k
                 || (k.len() >= 6 && r.run_id.to_lowercase().starts_with(&k))
         })
         // Run ids sort by when they were made.
         .max_by(|a, b| a.run_id.cmp(&b.run_id))
         .cloned()
+}
+
+/// The runs of the ticket `key` that `fits` holds for, the newest first.
+fn of_ticket<'a>(rows: &'a [RunRow], key: &str, fits: impl Fn(&RunRow) -> bool) -> Vec<&'a RunRow> {
+    let named = |r: &&RunRow| r.ticket.eq_ignore_ascii_case(key.trim()) && fits(r);
+    let mut v: Vec<&RunRow> = rows.iter().filter(named).collect();
+    v.sort_by(|a, b| b.run_id.cmp(&a.run_id));
+    v.dedup_by(|a, b| a.run_id == b.run_id);
+    v
+}
+
+fn ids_of<'a>(rows: &[&'a RunRow]) -> Vec<(&'a str, &'a str)> {
+    let one = |r: &&'a RunRow| (r.run_id.as_str(), r.repo.as_str());
+    rows.iter().map(one).collect()
+}
+
+/// That a ticket's name isn't enough: its runs that `what`, by id and
+/// repository.
+pub(crate) fn name_one(key: &str, what: &str, runs: &[(&str, &str)]) -> String {
+    let each = runs.iter().map(|(id, repo)| format!("\n  {id}  {repo}"));
+    let why = format!("{key} has {} runs that {what}. Name one:", runs.len());
+    why + &each.collect::<String>()
+}
+
+fn which(key: &str, what: &str, runs: Vec<(&str, &str)>) -> i32 {
+    crate::talk::failed((name_one(key, what, &runs), 2))
 }
 
 /// `coderhelm retry <run> [--here|--cloud] [--json]`.
@@ -667,7 +701,7 @@ pub fn cmd_retry(args: &[String]) -> i32 {
         Ok(r) => r,
         Err(c) => return c,
     };
-    let rows = r.matching(key).map(|mut rows| {
+    let rows = found(&r, key).map(|mut rows| {
         // The runs this machine worked on, whatever the search answers.
         rows.extend(crate::runs::list().into_iter().map(|e| RunRow {
             run_id: e.run_id,
@@ -676,10 +710,16 @@ pub fn cmd_retry(args: &[String]) -> i32 {
         }));
         rows
     });
+    if let Ok(rows) = &rows {
+        // The newest one goes, unless an older one could go as well.
+        let can = of_ticket(rows, key, |x| x.can_retry);
+        let newest = newest_of(rows, key).is_some_and(|x| can.iter().any(|c| c.run_id == x.run_id));
+        if newest && can.len() > 1 {
+            return which(key, "can be tried again", ids_of(&can));
+        }
+    }
     let (run, ticket) = match rows.as_ref().map(|rows| newest_of(rows, key)) {
         Ok(Some(x)) => (x.run_id, x.ticket),
-        // An older run, by its whole id.
-        Ok(None) if key.len() == 26 => (key.clone(), key.clone()),
         Ok(None) => {
             eprintln!("No run of {key} found. An older one goes by the id at the end of its page's address.");
             return 4;
@@ -926,6 +966,38 @@ fn on_this_machine(
     by_id.or_else(|| standing(here.iter().filter(|r| worked.contains(&r.run_id)).cloned()))
 }
 
+/// [`named`] for a command that does something with a run on this machine:
+/// the one of a ticket's runs here that `fits`, which it `what`.
+fn one_that(
+    key: Option<&String>,
+    usage: &str,
+    what: &str,
+    fits: fn(&crate::runs::Row) -> bool,
+) -> Result<crate::runs::Row, i32> {
+    let ticket = key.map(|k| k.trim()).unwrap_or_default();
+    let mut here = crate::runs::rows_with(&crate::runs::known());
+    here.retain(|r| !ticket.is_empty() && r.ticket.eq_ignore_ascii_case(ticket) && fits(r));
+    match &here[..] {
+        [] => named(key, usage),
+        [one] => Ok(one.clone()),
+        more => {
+            let ids = more.iter().map(|r| (r.run_id.as_str(), r.repo.as_str()));
+            Err(which(ticket, what, ids.collect()))
+        }
+    }
+}
+
+/// Claude codes on it here, so it can be interrupted.
+fn codes(r: &crate::runs::Row) -> bool {
+    r.since > 0 && r.state == "running"
+}
+
+/// It waits here for the person's word to begin or go on, as `can` has it.
+fn may_go_on(r: &crate::runs::Row) -> bool {
+    r.group == crate::runs::Group::NeedsYou
+        && matches!(r.state.as_str(), "awaiting_start" | "interrupted")
+}
+
 fn one_named(key: Option<&String>, usage: &str, here_first: bool) -> Result<crate::runs::Row, i32> {
     let Some(key) = key.map(|k| k.trim()) else {
         eprintln!("Which run? {usage} (coderhelm runs lists them)");
@@ -1008,11 +1080,12 @@ fn reaches(run: &str, state: &str, most: std::time::Duration) -> bool {
 /// `coderhelm interrupt <run>`: its turn ends, its work is kept, it waits.
 pub fn cmd_interrupt(args: &[String]) -> i32 {
     let (key, json) = split(args);
-    let row = match named(key, "coderhelm interrupt FERN-12") {
+    let usage = "coderhelm interrupt FERN-12";
+    let row = match one_that(key, usage, "can be interrupted", codes) {
         Ok(r) => r,
         Err(c) => return c,
     };
-    if row.since == 0 || row.state != "running" {
+    if !codes(&row) {
         let why = if row.state == "interrupted" {
             format!("{} is interrupted already.", row.ticket)
         } else if row.since > 0 {
@@ -1057,18 +1130,23 @@ pub fn cmd_interrupt(args: &[String]) -> i32 {
 /// `coderhelm continue <run>`: an interrupted run goes on.
 pub fn cmd_continue(args: &[String]) -> i32 {
     let (key, json) = split(args);
-    let row = match named(key, "coderhelm continue FERN-12") {
+    let usage = "coderhelm continue FERN-12";
+    let row = match one_that(key, usage, "can go on", may_go_on) {
         Ok(r) => r,
         Err(c) => return c,
     };
+    if !may_go_on(&row) {
+        let why = match row.state.as_str() {
+            // It is over, or CoderHelm took it elsewhere.
+            "awaiting_start" => format!("{} doesn't wait for your yes any more.", row.ticket),
+            _ => format!("{} isn't interrupted.", row.ticket),
+        };
+        return went_here(&row, json, Err((why, 5)));
+    }
     if row.state == "awaiting_start" {
         let done = crate::cli::keep_yes(&row.ticket);
         let done = done.map(|said| ("starting", said));
         return went_here(&row, json, done.map_err(|why| (why, 1)));
-    }
-    if row.state != "interrupted" {
-        let why = format!("{} isn't interrupted.", row.ticket);
-        return went_here(&row, json, Err((why, 5)));
     }
     let done = crate::orders::give(&row.run_id, &crate::orders::Order::GoOn)
         .map(|_| ("continuing", format!("{} goes on.", row.ticket)))
@@ -1465,6 +1543,30 @@ mod tests {
             status: status.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_ticket_stands_for_the_runs_that_fit() {
+        let mut rows = vec![
+            row("01JRUNAAAAAA", "SHOP-411", "running"),
+            row("01JRUNBBBBBB", "SHOP-411", "running"),
+            row("01JRUNBBBBBB", "shop-411", "running"),
+            row("01JRUNCCCCCC", "SHOP-411", "completed"),
+            row("01JRUNDDDDDD", "SHOP-412", "running"),
+        ];
+        rows[0].repo = "larkspur/web".into();
+        let works = |r: &RunRow| r.status == "running";
+        let two = of_ticket(&rows, " shop-411", works);
+        let ids = ids_of(&two);
+        assert_eq!(ids[0].0, "01JRUNBBBBBB");
+        assert_eq!(ids[1], ("01JRUNAAAAAA", "larkspur/web"));
+        assert_eq!(ids.len(), 2);
+        let why = name_one("SHOP-411", "can be cancelled", &ids);
+        assert!(why.starts_with("SHOP-411 has 2 runs that can be cancelled. Name one:"));
+        assert!(why.ends_with("\n  01JRUNAAAAAA  larkspur/web"));
+        assert!(of_ticket(&rows, "01JRUNAAAAAA", works).is_empty());
+        let one = newest_of(&rows, "01jrunaaaaaa").unwrap();
+        assert_eq!(one.run_id, "01JRUNAAAAAA");
     }
 
     /// The person's newer run in the cloud is known here too: interrupt

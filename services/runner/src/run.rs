@@ -1888,8 +1888,9 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     let mut asked_at: Option<Instant> = None;
     let mut stopped: Option<End> = None;
     let mut eof = false;
-    // Permission asks waiting on the person: the stall timer waits too.
-    let mut asks_waiting = 0u32;
+    // Permission asks waiting on the person, and a setup they said yes to:
+    // the stall timer waits too.
+    let mut waits = crate::asks::Waits::default();
     let mut checkpoints = crate::checkpoint::Clock::new(Instant::now());
     let mut disk_checked = Instant::now();
     // The turns sent to the session: the prompt, then people's messages.
@@ -1945,7 +1946,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                     }
                     crate::steer_io::Heard::Interrupted => {
                         waits_since = Some(Instant::now());
-                        asks_waiting = 0;
+                        waits = Default::default();
                         shared.interrupted.store(true, Ordering::SeqCst);
                         journal.interrupted = true;
                         write_journal(&journal);
@@ -2036,26 +2037,22 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                     last_progress = Instant::now();
                     ob.push(sum, true);
                 }
-                mcp::Seen::Waiting(w) => match w {
-                    crate::asks::Waiting::Asked(line) => {
-                        asks_waiting += 1;
-                        crate::runs::update(&c.run_id, |e| {
-                            e.state = "asking".into();
-                            e.action = crate::runlog::clean(&line);
-                        });
-                        log::event("ask", &[("run", &c.run_id), ("line", &line)]);
-                    }
-                    crate::asks::Waiting::Settled(_) => {
-                        asks_waiting = asks_waiting.saturating_sub(1);
-                        if asks_waiting == 0 && !turns.waiting {
-                            crate::runs::update(&c.run_id, |e| {
-                                e.state = "running".into();
-                                e.action.clear();
-                            });
-                        }
+                mcp::Seen::Waiting(w) => {
+                    if let crate::asks::Waiting::Asked(line) = &w {
+                        log::event("ask", &[("run", &c.run_id), ("line", line)]);
+                    } else {
                         last_progress = Instant::now();
                     }
-                },
+                    let now = waits.heard(w);
+                    // An interrupted round stays so until it goes on.
+                    let now = now.filter(|(state, _)| *state != "running" || !turns.waiting);
+                    if let Some((state, action)) = now {
+                        crate::runs::update(&c.run_id, |e| {
+                            e.state = state.into();
+                            e.action = crate::runlog::clean(&action);
+                        });
+                    }
+                }
                 mcp::Seen::Setup(r) => {
                     last_progress = Instant::now();
                     ready.used.setup = Some(r);
@@ -2225,7 +2222,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 "R-WALL-TIME",
                 Some(UploadKind::Checkpoint),
             ))
-        } else if asks_waiting == 0 && last_progress.elapsed() > stall {
+        } else if !waits.any() && last_progress.elapsed() > stall {
             ob.push(
                 Summary::Stall {
                     minutes: (last_progress.elapsed().as_secs() / 60) as u32,
