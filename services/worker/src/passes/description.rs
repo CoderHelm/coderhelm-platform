@@ -1399,7 +1399,9 @@ pub async fn reconcile_moved(state: &WorkerState, team_id: Option<&str>) {
         let stop = common::run_stop::Stop::new(&run_id, 0);
         let written = common::run_stop::scope(
             std::sync::Arc::clone(&stop),
-            reconcile_run(state, &github, team_id, &run_id, &m.owner, &m.repo, number),
+            Box::pin(reconcile_run(
+                state, &github, team_id, &run_id, &m.owner, &m.repo, number,
+            )),
         )
         .await;
         super::run_stop::say_left_out(state, team_id, &run_id, &stop).await;

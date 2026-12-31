@@ -9818,7 +9818,10 @@ fn a_secret_in_a_runs_texts_is_left_out() {
             let on_ticket = wrote.lock().unwrap().clone();
             assert!(!on_ticket.is_empty());
             for c in &on_ticket {
-                assert!(c["comment"].as_str().unwrap().contains(&want), "{c}");
+                // A ticket is told no commit hashes, so that text is shorter there.
+                let there = c["comment"].as_str().unwrap();
+                assert!(there.starts_with("Signs in with"), "{c}");
+                assert_eq!(there.contains(LEFT_OUT), held, "{c}");
             }
             let page = r.row()["progress_notes"].to_string();
             assert_eq!(page.matches(PAGE_LINE).count(), usize::from(held), "{page}");
