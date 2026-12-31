@@ -58,7 +58,7 @@ pub fn wipe(reason: &str, everything: bool) {
     if everything {
         remove(&home::root());
         if !alone {
-            forget_signin();
+            forget_late_signin();
         }
         return;
     }
@@ -80,6 +80,14 @@ pub fn wipe(reason: &str, everything: bool) {
     // A refresh it didn't wait for may have saved its tokens just before the
     // settings said that there is no machine any more.
     if !alone {
+        forget_late_signin();
+    }
+}
+
+/// The sign-in saved since, while the settings name no machine. One that was
+/// set up in the meantime keeps its own.
+fn forget_late_signin() {
+    if home::Config::try_load().is_ok_and(|c| !c.enrolled()) {
         forget_signin();
     }
 }
@@ -141,6 +149,26 @@ mod tests {
         let after = home::Config::load();
         assert!(!after.enrolled());
         assert_eq!(after.server, "https://coderhelm.larkspur.example");
+    }
+
+    /// A setup in another window was done before the wipe ended.
+    #[test]
+    fn a_machine_set_up_meanwhile_keeps_its_sign_in() {
+        let _h = home::testenv::home("wipelate");
+        home::ensure().unwrap();
+        for (device, kept) in [("dev_oak", true), ("", false)] {
+            keystore::set(keystore::REFRESH, "rt").unwrap();
+            keystore::set(keystore::ACCESS, "at").unwrap();
+            let c = home::Config {
+                device_id: device.into(),
+                ..Default::default()
+            };
+            c.save().unwrap();
+            forget_late_signin();
+            for name in [keystore::REFRESH, keystore::ACCESS] {
+                assert_eq!(keystore::get(name).is_some(), kept, "{name}");
+            }
+        }
     }
 
     /// A machine that lost its access keeps no code, a copy a person took
