@@ -483,6 +483,8 @@ fn covers(cmd: &str, path: &str) -> bool {
             .filter(|w| !w.starts_with(['-', '!', '$', '{']))
             .filter(|w| w.contains('/') || w.contains('*') || *w == ".")
             .filter(|w| !w.contains("node_modules") && !w.ends_with("/prettier"))
+            // Where a report or a cache goes, never what is checked.
+            .filter(|w| !w.starts_with("/tmp/"))
             .collect();
         let in_scope = scoped.is_empty() || scoped.iter().any(|s| glob_covers(s, &lower));
         return any(&js) && in_scope;
@@ -663,6 +665,9 @@ mod tests {
         let ci = vec!["pnpm --filter web exec prettier --check apps/web".to_string()];
         assert!(ci_formats(&ci, "apps/web/src/a.tsx"));
         assert!(!ci_formats(&ci, "e2e/pages/a.ts"));
+        // Where a cache goes says nothing of what is checked.
+        let cached = "npx prettier --check --cache-location /tmp/cache/p".to_string();
+        assert!(ci_formats(&[cached], "src/a.ts"));
         assert!(ci_formats(
             &["cargo fmt --all -- --check".into()],
             "services/a.rs"

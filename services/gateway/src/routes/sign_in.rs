@@ -2293,20 +2293,28 @@ pub fn session_ended(why: Ended) -> Response {
 /// The middleware's check of one session against the member's record, read
 /// fresh on every request. A read that fails refuses the request.
 pub async fn check_member_session(state: &AppState, claims: &Claims) -> Result<(), Response> {
-    let item = match state
-        .dynamo
-        .get_item()
-        .table_name(&state.config.users_table_name)
-        .key("pk", attr_s(&claims.team_id))
-        .key("sk", attr_s(&claims.sub))
-        .projection_expression(
-            "pk, #st, #va, okta_issuer, okta_sub, okta_valid_after, ms_tid, ms_oid, ms_valid_after",
-        )
-        .expression_attribute_names("#st", "status")
-        .expression_attribute_names("#va", VALID_AFTER)
-        .send()
-        .await
-    {
+    let read = |settled: bool| {
+        state
+            .dynamo
+            .get_item()
+            .table_name(&state.config.users_table_name)
+            .key("pk", attr_s(&claims.team_id))
+            .key("sk", attr_s(&claims.sub))
+            .projection_expression(
+                "pk, #st, #va, okta_issuer, okta_sub, okta_valid_after, ms_tid, ms_oid, ms_valid_after",
+            )
+            .expression_attribute_names("#st", "status")
+            .expression_attribute_names("#va", VALID_AFTER)
+            .consistent_read(settled)
+            .send()
+    };
+    // A quick read may not show a team joined a moment ago yet: only one that
+    // is sure to be current says somebody isn't on it.
+    let mut found = read(false).await;
+    if matches!(&found, Ok(o) if o.item.is_none()) {
+        found = read(true).await;
+    }
+    let item = match found {
         Ok(o) => o.item,
         Err(e) => {
             error!(error = %e, "Member record not read; request refused");

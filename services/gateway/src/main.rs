@@ -1091,6 +1091,10 @@ fn build_app(state: Arc<AppState>) -> Router {
             post(routes::github::release_stale_link),
         )
         .route(
+            "/github/team-choice",
+            get(routes::second_team::show).post(routes::second_team::create),
+        )
+        .route(
             "/notifications",
             get(routes::api::get_notification_prefs).put(routes::api::update_notification_prefs),
         )

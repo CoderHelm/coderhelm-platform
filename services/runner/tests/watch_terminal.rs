@@ -217,12 +217,14 @@ impl Machine {
     /// The same typed into a shell, as a person does.
     fn shell(&self, size: (u16, u16)) -> Tty {
         let mut c = Command::new("/bin/bash");
-        for (k, v) in self.command(&[], &[]).get_envs() {
+        c.env_clear();
+        let runner = self.command(&[], &[]);
+        for (k, v) in runner.get_envs() {
             c.env(k, v.unwrap_or_default());
         }
         c.env("PS1", "shell> ")
             .env("BASH_SILENCE_DEPRECATION_WARNING", "1")
-            .env("CH", env!("CARGO_BIN_EXE_coderhelm"))
+            .env("CH", runner.get_program())
             .args(["--norc", "--noprofile", "-i"]);
         let mut t = self.start(c, pty(size), size);
         t.shows("shell>");
@@ -431,6 +433,27 @@ impl Term {
     }
 }
 
+/// Where this test stands. One that isn't over after 100 seconds says it, as
+/// it is stopped without a word soon after (`.config/nextest.toml`).
+fn now_at(step: &str) {
+    thread_local! {
+        static AT: Arc<Mutex<String>> = {
+            let at: Arc<Mutex<String>> = Arc::default();
+            let (kept, name) = (Arc::downgrade(&at), std::thread::current());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(100));
+                if let Some(at) = kept.upgrade() {
+                    let (name, at) = (name.name().unwrap_or(""), at.lock().unwrap());
+                    // Not eprintln: that is only shown once a test is over.
+                    let _ = writeln!(std::io::stderr(), "{name} still stands at: {at}");
+                }
+            });
+            at
+        };
+    }
+    AT.with(|at| *at.lock().unwrap() = step.to_string());
+}
+
 impl Tty {
     fn screen(&self) -> Term {
         Term::of(&self.bytes.lock().unwrap(), self.size)
@@ -438,6 +461,7 @@ impl Tty {
 
     /// The screen once `ok` holds.
     fn until(&self, what: &str, ok: impl Fn(&Term) -> bool) -> Term {
+        now_at(what);
         let end = Instant::now() + Duration::from_secs(20);
         loop {
             let t = self.screen();
@@ -922,7 +946,7 @@ fn a_run_is_interrupted_goes_on_and_is_tried_again() {
             .collect::<Vec<_>>()
     };
     t.press("\x1b[B\x1b[B");
-    t.shows("▎FERN-128");
+    t.until("the mark on it", |_| mark(&t).contains("FERN-128"));
     t.press("i");
     t.shows("Interrupting FERN-128.");
     assert_eq!(orders(), ["\"interrupt\""]);
@@ -974,7 +998,7 @@ fn the_screen_shows_the_runs_and_takes_keys() {
     for w in [
         "#412",
         "Ready",
-        "2 of 2 running",
+        "2 runs here, no room for more",
         "Running",
         "3 of 7 tasks",
         "Needs you",
@@ -991,7 +1015,7 @@ fn the_screen_shows_the_runs_and_takes_keys() {
     assert!(s.alternate && !s.cursor);
     assert!(!t.cooked());
     // What needs a word is first and picked: allow it once.
-    t.shows("▎FERN-131");
+    t.shows("▎? FERN-131");
     read();
     t.press("y");
     t.shows("Allowed this once.");
@@ -1008,8 +1032,8 @@ fn the_screen_shows_the_runs_and_takes_keys() {
     assert!(m.state().join("start/FERN-133").exists());
     // Inside the working run: its plan, its log, a word to it.
     t.shows("Starting FERN-133");
-    t.press("\x1b[A");
-    t.shows("▎FERN-128");
+    t.press("\x1b[A\x1b[A\x1b[A");
+    t.until("the mark on it", |_| mark(&t).contains("FERN-128"));
     t.press("\r");
     let s = t.shows("Task 4 started").text();
     assert!(s.contains("416k tokens on your Claude plan"), "{s}");
@@ -1020,6 +1044,7 @@ fn the_screen_shows_the_runs_and_takes_keys() {
     t.press("\r");
     t.shows("CoderHelm reads it at its next step");
     // Cancel asks first.
+    read();
     t.press("x");
     t.shows("Cancel FERN-128?");
     t.shows("its branch and ticket stay as they are");
@@ -1168,7 +1193,8 @@ fn attach_opens_the_run_it_names() {
 }
 
 /// The start of the row with the mark, wherever it is: its end can hold a
-/// clock that goes on.
+/// clock that goes on. Without the sign that turns while a run works, or
+/// the row would never be the same twice.
 fn mark(t: &Tty) -> String {
     t.screen()
         .text()
@@ -1177,20 +1203,27 @@ fn mark(t: &Tty) -> String {
         .unwrap_or_default()
         .chars()
         .take(40)
+        .map(|c| if ('⠀'..='⣿').contains(&c) { ' ' } else { c })
         .collect()
 }
 
 /// Up and down move the mark, in both ways a terminal sends them.
 fn arrows_work(t: &mut Tty, when: &str) {
+    now_at(when);
     for (up, down) in [("\x1b[A", "\x1b[B"), ("\x1bOA", "\x1bOB")] {
         // Up twice and down twice: back where it stood, once the keys
         // before are done with.
         let mut first = mark(t);
-        let mut since = Instant::now();
+        let from = Instant::now();
+        let mut since = from;
         while since.elapsed() < Duration::from_secs(1) {
             std::thread::sleep(Duration::from_millis(50));
             let m = mark(t);
             if m != first {
+                assert!(
+                    from.elapsed() < Duration::from_secs(20),
+                    "{when}: never still: {first:?}, {m:?}"
+                );
                 (first, since) = (m, Instant::now());
             }
         }
@@ -1219,7 +1252,7 @@ fn moved(t: &Tty, when: &str, there: impl Fn(&String) -> bool) -> String {
 }
 
 #[test]
-fn the_arrows_work_everywhere_and_after_everything() {
+fn the_arrows_work_on_the_list_and_after_everything() {
     let (m, _) = afternoon("arrows");
     let mut t = m.shell((100, 40));
     let list = "on the list";
@@ -1246,26 +1279,82 @@ fn the_arrows_work_everywhere_and_after_everything() {
     t.until("back", |s| s.alternate && s.text().contains("Recent"));
     arrows_work(&mut t, "after Ctrl-Z");
     t.press("q");
-    // Inside a run, with more steps than fit and with fewer.
-    for size in [(100, 24), (120, 60)] {
-        let mut t = m.open(&["attach", "r1"], size, &[]);
-        t.shows("Editing src/cart/SavedItems.tsx");
-        t.press("\x1b[A\x1b[A\x1b[A");
-        arrows_work(&mut t, "inside a run");
-        t.press("l");
-        t.shows("  Log");
-        t.press("\x1b");
-        t.shows("up down pick");
-        arrows_work(&mut t, "inside, after the log");
-        // Taking over is refused here; the screen comes back all the same.
-        t.press("t");
-        t.until("back, with why not", |s| {
-            s.alternate && s.text().contains("Nothing was taken over.")
-        });
-        arrows_work(&mut t, "after taking over");
-        t.press("q");
-        t.ends();
+}
+
+/// Inside a run with more steps than fit.
+#[test]
+fn the_arrows_work_inside_a_run_on_a_small_window() {
+    arrows_inside("arrows-small", (100, 24));
+}
+
+/// And with fewer.
+#[test]
+fn the_arrows_work_inside_a_run_on_a_large_window() {
+    arrows_inside("arrows-large", (120, 60));
+}
+
+fn arrows_inside(name: &str, size: (u16, u16)) {
+    let (m, _) = afternoon(name);
+    let mut t = m.open(&["attach", "r1"], size, &[]);
+    t.shows("Editing src/cart/SavedItems.tsx");
+    t.press("\x1b[A\x1b[A\x1b[A");
+    arrows_work(&mut t, "inside a run");
+    t.press("l");
+    t.shows("  Log");
+    t.press("\x1b");
+    t.shows("up down pick");
+    arrows_work(&mut t, "inside, after the log");
+    // Taking over is refused here; the screen comes back all the same.
+    t.press("t");
+    t.until("back, with why not", |s| {
+        s.alternate && s.text().contains("Nothing was taken over.")
+    });
+    arrows_work(&mut t, "after taking over");
+    t.press("q");
+    t.ends();
+}
+
+/// While CoderHelm takes its time with a message and with all it is asked
+/// beside it, the mark goes where the keys say.
+#[test]
+fn the_arrows_never_wait_for_an_answer() {
+    const SLOW: Duration = Duration::from_secs(30);
+    let slow = json!({"slow_ms": SLOW.as_millis() as u64, "runs": []});
+    let (url, seen) = serve(vec![("/api/runner/", slow)]);
+    let (from, _) = afternoon("arrows-slow-from");
+    let m = Machine::new("arrows-slow", &url);
+    for f in [
+        "runs.json",
+        "status.json",
+        "runlogs/r1.log",
+        "runlogs/r1.stream.log",
+    ] {
+        std::fs::copy(from.state().join(f), m.state().join(f)).unwrap();
     }
+    let mut t = m.open(&["watch"], (150, 45), &[]);
+    t.shows("FERN-128");
+    while !mark(&t).contains("FERN-128") {
+        let was = mark(&t);
+        t.press("\x1b[B");
+        moved(&t, "on the way to the run that works", |m| *m != was);
+    }
+    read();
+    t.press("s");
+    t.shows("›");
+    t.press("Keep the icon\r");
+    let sent = Instant::now();
+    t.shows("Asking CoderHelm...");
+    arrows_work(&mut t, "while a message goes");
+    t.press("\r");
+    t.shows("up down pick");
+    arrows_work(&mut t, "inside, while a message goes");
+    // The first answer about that run isn't there yet, so nothing went.
+    assert!(sent.elapsed() < SLOW, "{:?}", sent.elapsed());
+    assert!(!seen
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(p, _)| p.ends_with("/say")));
 }
 
 #[test]
@@ -1279,7 +1368,7 @@ fn one_run_says_there_is_no_other() {
     for key in ["\x1b[A", "\x1bOB"] {
         let mut t = m.open(&["watch"], (100, 30), &[]);
         // What it does is on the list too.
-        t.shows("Edit src/cart/SavedItems.tsx");
+        t.shows("Editing src/cart/SavedItems.tsx");
         t.press(key);
         t.shows("This is the only run.");
         t.press("\r");
@@ -1468,7 +1557,7 @@ fn shots() {
             t.shows("making this run's copy");
             keep("the-start", &t);
             let t = m.open(&["watch"], size, &[]);
-            t.shows("1 of 2 running");
+            t.shows("FERN-128");
             keep("one-run", &t);
         }
     }
@@ -1568,6 +1657,9 @@ fn shots() {
     t.shows("No tickets have run here yet");
     keep("empty", &t);
 }
+
+#[path = "watch_terminal/states.rs"]
+mod states;
 
 #[path = "watch_terminal/takeover.rs"]
 mod takeover;

@@ -68,7 +68,7 @@ pub async fn link_installation(
             ))
         }
         LinkDecision::NeedsGithubSignIn => {
-            let auth_url = github_connect_url(&state.config.stage);
+            let auth_url = github_connect_url(&state.config.stage, installation_id);
             info!(
                 installation_id,
                 team_id = %claims.team_id,
@@ -112,8 +112,11 @@ fn link_decision(owner: Option<&str>, team_id: &str) -> LinkDecision {
 /// The GitHub sign-in that connects the user's GitHub account and links the
 /// installations GitHub confirms they can access.
 /// It is on this deployment's API (a self-hosted install has its own).
-fn github_connect_url(stage: &str) -> String {
-    format!("{}/auth/github", common::public_urls::api_url(stage))
+fn github_connect_url(stage: &str, installation_id: u64) -> String {
+    format!(
+        "{}/auth/github?purpose=team_link&installation_id={installation_id}",
+        common::public_urls::api_url(stage)
+    )
 }
 
 /// GET /api/github/installation-status
@@ -238,7 +241,7 @@ pub async fn release_stale_link(
 
 /// Verify an installation exists and belongs to our GitHub App.
 /// Returns (org_login, account_id).
-async fn verify_installation(
+pub(super) async fn verify_installation(
     state: &AppState,
     installation_id: u64,
 ) -> Result<(String, u64), StatusCode> {
@@ -411,12 +414,15 @@ mod tests {
     #[test]
     fn sign_in_url_follows_the_stage() {
         assert_eq!(
-            github_connect_url("prod"),
-            "https://api.coderhelm.com/auth/github"
+            github_connect_url("prod", 42),
+            "https://api.coderhelm.com/auth/github?purpose=team_link&installation_id=42"
         );
         assert_eq!(
-            github_connect_url("dev"),
-            format!("{}/auth/github", common::public_urls::stage_api_url("dev"))
+            github_connect_url("dev", 42),
+            format!(
+                "{}/auth/github?purpose=team_link&installation_id=42",
+                common::public_urls::stage_api_url("dev")
+            )
         );
     }
 }

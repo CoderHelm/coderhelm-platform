@@ -375,6 +375,66 @@ pub fn bind_run_budget(limit: u64, used: u64) -> bool {
     limit > 0 && common::usage::bind_earned("run", limit, used, limit)
 }
 
+/// The run record's field: the tokens the run had used when its plan was
+/// final. The budget a run earned is for its build, so it counts from here.
+/// Without it (planning isn't done), the run may use one budget more.
+pub const BUILD_FROM: &str = "earned_from";
+
+/// Where the run's calls close: its budget, counted from the end of its
+/// planning. A long plan never leaves the build with nothing; the team's own
+/// limits hold as they always do.
+pub fn run_limit(budget: u64, build_from: Option<u64>) -> u64 {
+    budget.saturating_add(build_from.unwrap_or(budget))
+}
+
+/// Binds a run's budget as its agents are shown it: the build's own share,
+/// or, while the run plans, all it may use so far.
+pub fn bind_build_budget(budget: u64, used: u64, build_from: Option<u64>) -> bool {
+    match build_from {
+        Some(from) => bind_run_budget(budget, used.saturating_sub(from)),
+        None => bind_run_budget(run_limit(budget, None), used),
+    }
+}
+
+/// The plan is final: from now the run spends the budget it earned. Written
+/// once; a later step reads it back.
+pub async fn building_starts(state: &WorkerState, team: &str, run_id: &str) {
+    use aws_sdk_dynamodb::types::AttributeValue as Av;
+    let Some(used) = common::usage::earned_meters()
+        .iter()
+        .find(|m| m.agent == "run")
+        .map(|m| m.used())
+    else {
+        return;
+    };
+    let wrote = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", Av::S(team.to_string()))
+        .key("run_id", Av::S(run_id.to_string()))
+        .update_expression("SET #f = :n")
+        .condition_expression("attribute_exists(earned_tokens) AND attribute_not_exists(#f)")
+        .expression_attribute_names("#f", BUILD_FROM)
+        .expression_attribute_values(":n", Av::N(used.to_string()))
+        .return_values(aws_sdk_dynamodb::types::ReturnValue::AllNew)
+        .send()
+        .await;
+    match wrote {
+        Ok(out) => {
+            let budget = out
+                .attributes()
+                .and_then(|a| a.get("earned_tokens")?.as_n().ok()?.parse::<f64>().ok())
+                .map_or(0, |n| n as u64);
+            bind_run_budget(budget, 0);
+        }
+        Err(e) if common::run_fail::is_condition_failed(&e) => {}
+        Err(e) => {
+            warn!(run_id, error = %common::run_fail::error_text(&e), "Where the build's budget starts was not kept")
+        }
+    }
+}
+
 /// Holds a unit of work that is not the run's own (a review, a plan, a
 /// follow-up round) to its earned budget for the length of the guard. No
 /// run is stopped: the agent is shown its line each step and told to wrap up
