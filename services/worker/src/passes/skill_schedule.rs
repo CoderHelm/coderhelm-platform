@@ -555,13 +555,13 @@ impl engine::Notify for Tell<'_> {
             .post(&j.create_url)
             .header("Content-Type", "application/json")
             .body(
-                json!({
+                common::left_out::clean(&json!({
                     "projectKey": project,
                     "summary": title,
                     "description": body,
                     "labels": ["coderhelm-skill-run"],
                     "forge_secret": j.secret,
-                })
+                }))
                 .to_string(),
             )
             .timeout(std::time::Duration::from_secs(30))

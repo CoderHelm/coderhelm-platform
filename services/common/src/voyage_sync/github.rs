@@ -159,7 +159,7 @@ impl Github {
     ) -> Result<Value, TrackerError> {
         let r = self
             .t
-            .call(self.request(method, path, body))
+            .call(self.request(method, path, body.as_ref().map(crate::left_out::clean)))
             .await
             .map_err(|e| TrackerError::new(0, format!("GitHub couldn't be reached: {e}")))?;
         if (200..300).contains(&r.status) {
