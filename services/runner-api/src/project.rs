@@ -283,6 +283,15 @@ pub fn github_repo(url: &str) -> Option<String> {
     (ok(o) && ok(n)).then(|| format!("{o}/{n}").to_ascii_lowercase())
 }
 
+/// Whether a file's name says that it holds environment values. An example of
+/// one (`.env.example` and friends) doesn't.
+pub fn env_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    let example = [".example", ".sample", ".template"];
+    (name.starts_with(".env") || name.ends_with(".env"))
+        && !example.iter().any(|e| name.ends_with(e))
+}
+
 /// What kind of local file a gitignored path is, when it is one a run
 /// may want; `None` for build output, caches and the like.
 pub fn local_file_kind(path: &str) -> Option<FileKind> {
@@ -329,14 +338,10 @@ pub fn local_file_kind(path: &str) -> Option<FileKind> {
     if lower == ".npmrc" || lower == ".yarnrc.yml" || lower == ".pypirc" || lower == "pip.conf" {
         return Some(FileKind::Registry);
     }
-    if lower.starts_with(".env") || lower.ends_with(".env") || lower == ".envrc" {
+    if lower.starts_with(".env") || lower.ends_with(".env") {
         // `.env.example` and friends are tracked as a rule; if one is
         // ignored it is still not worth bringing.
-        if lower.ends_with(".example") || lower.ends_with(".sample") || lower.ends_with(".template")
-        {
-            return None;
-        }
-        return Some(FileKind::Env);
+        return env_file(&lower).then_some(FileKind::Env);
     }
     if [".pem", ".key", ".crt", ".p12", ".cert"]
         .iter()

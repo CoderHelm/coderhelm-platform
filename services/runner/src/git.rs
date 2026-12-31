@@ -531,8 +531,14 @@ pub fn uncommitted(worktree: &Path) -> bool {
 pub fn unreadable(worktree: &Path) -> Result<Vec<String>, GitError> {
     let new = ["--modified", "--others", "--exclude-standard"];
     let all = out(worktree, &[&["ls-files", "-z"], &new[..]].concat())?;
+    Ok(locked(worktree, &all))
+}
+
+/// Those of the files in `all` (a `-z` answer, named from `root`) that nobody
+/// here can read.
+pub(crate) fn locked(root: &Path, all: &str) -> Vec<String> {
     let locked = |f: &&str| {
-        let p = worktree.join(f);
+        let p = root.join(f);
         std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file())
             && std::fs::File::open(&p)
                 .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
@@ -540,7 +546,7 @@ pub fn unreadable(worktree: &Path) -> Result<Vec<String>, GitError> {
     let mut out: Vec<String> = all.split('\0').filter(locked).map(str::to_string).collect();
     out.sort();
     out.dedup();
-    Ok(out)
+    out
 }
 
 /// `git add -A` through `git`. Of the repositories the run put in its copy

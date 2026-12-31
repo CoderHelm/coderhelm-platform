@@ -508,6 +508,12 @@ pub fn say_unreadable(worktree: &Path, file: &str) {
     say(worktree, file, &line);
 }
 
+/// Says once per copy and file that a file with environment values stays here.
+pub fn say_env_file(worktree: &Path, file: &str) {
+    let line = format!("{file} holds environment values. It was left out of the change.");
+    say(worktree, file, &line);
+}
+
 fn say(worktree: &Path, n: &str, line: &str) {
     static SAID: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
     let run = worktree

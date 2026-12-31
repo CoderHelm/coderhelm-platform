@@ -12,6 +12,8 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use runner_api::project::env_file;
+
 use crate::copies::{self, Copy};
 use crate::git::{self, GitError};
 use crate::home;
@@ -68,6 +70,9 @@ fn made_there(worktree: &Path, n: &str) -> bool {
     if place(worktree, n) != Place::Folder || !is_dir(&git) || !is_file(&config) {
         return false;
     }
+    if left_out_there(&git).is_none() {
+        return false;
+    }
     std::fs::read_to_string(config).is_ok_and(|c| {
         !c.to_ascii_lowercase().lines().any(|l| {
             let l = l.trim_start();
@@ -76,19 +81,83 @@ fn made_there(worktree: &Path, n: &str) -> bool {
     })
 }
 
-/// The repositories in the repository `n` of the copy, named from there. Asked
-/// with an index of no files, so one that is in the copy's own index, or is
-/// not yet, says the same.
-fn inside(c: &Copy, n: &str) -> Result<Vec<String>, GitError> {
-    let mut asked = git::cmd(Some(&c.worktree));
-    asked
-        .env("GIT_INDEX_FILE", c.own.join("no-files.index"))
-        .env("GIT_WORK_TREE", c.worktree.join(n))
-        .args(["ls-files", "-z", "--others", "--exclude-standard"]);
-    let out = git::run(asked)?;
-    let all = String::from_utf8_lossy(&out.stdout).to_string();
-    let all = all.split('\0').filter_map(|p| p.strip_suffix('/'));
-    Ok(all.map(str::to_string).collect())
+/// What the repository with the git folder `git` leaves out by a list that is
+/// only there, as text. `None` when that can't be read.
+fn left_out_there(git: &Path) -> Option<Vec<u8>> {
+    let (info, list) = (git.join("info"), git.join("info/exclude"));
+    if !is_there(&info) {
+        return Some(Vec::new());
+    }
+    if !is_dir(&info) {
+        return None;
+    }
+    match is_there(&list) {
+        true if is_file(&list) => std::fs::read(&list).ok(),
+        true => None,
+        false => Some(Vec::new()),
+    }
+}
+
+/// The files of the repository `n`, made in the copy, for the copy's own git:
+/// with an index of its own, and with what `n` leaves out left out.
+struct Files<'a> {
+    c: &'a Copy,
+    n: &'a str,
+    index: PathBuf,
+    left_out: PathBuf,
+}
+
+impl Drop for Files<'_> {
+    fn drop(&mut self) {
+        home::remove(&self.index);
+        home::remove(&self.left_out);
+    }
+}
+
+impl<'a> Files<'a> {
+    fn of(c: &'a Copy, n: &'a str) -> Result<Files<'a>, GitError> {
+        let name = format!("nested-{:016x}", rand::random::<u64>());
+        let files = Files {
+            c,
+            n,
+            index: c.own.join(&name),
+            left_out: c.own.join(format!("{name}.exclude")),
+        };
+        let says = left_out_there(&c.worktree.join(n).join(".git")).ok_or(FAILED)?;
+        home::write_private(&files.left_out, &says).map_err(|_| FAILED)?;
+        Ok(files)
+    }
+
+    fn cmd(&self, args: &[&str]) -> std::process::Command {
+        let left_out = format!("core.excludesFile={}", self.left_out.display());
+        let mut c = git::cmd(Some(&self.c.worktree));
+        c.env("GIT_INDEX_FILE", &self.index)
+            .env("GIT_WORK_TREE", self.c.worktree.join(self.n))
+            .args(["-c", &left_out])
+            .args(args);
+        c
+    }
+
+    fn ask(&self, args: &[&str]) -> Result<String, GitError> {
+        let out = git::run(self.cmd(args))?;
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    }
+
+    /// The repositories in it, named from there. Asked before anything is in
+    /// the index, so one that is in the copy's own index, or is not yet, says
+    /// the same.
+    fn inside(&self) -> Result<Vec<String>, GitError> {
+        let all = self.ask(&["ls-files", "-z", "--others", "--exclude-standard"])?;
+        let all = all.split('\0').filter_map(|p| p.strip_suffix('/'));
+        Ok(all.map(str::to_string).collect())
+    }
+
+    /// Those nobody here can read, named from there.
+    fn unreadable(&self) -> Result<Vec<String>, GitError> {
+        let new = ["--modified", "--others", "--exclude-standard"];
+        let all = self.ask(&[&["ls-files", "-z"], &new[..]].concat())?;
+        Ok(git::locked(&self.c.worktree.join(self.n), &all))
+    }
 }
 
 /// The repositories `nested` in the copy, and those inside one that was
@@ -103,7 +172,8 @@ pub fn made_and_others(
         let mut todo = std::mem::take(&mut others);
         while let Some(n) = todo.pop() {
             if made_there(worktree, &n) {
-                todo.extend(inside(&c, &n)?.iter().map(|d| format!("{n}/{d}")));
+                let inside = Files::of(&c, &n)?.inside()?;
+                todo.extend(inside.iter().map(|d| format!("{n}/{d}")));
                 made.push(n);
             } else {
                 others.push(n);
@@ -151,42 +221,53 @@ fn listed(o: &std::process::Output) -> Vec<String> {
 }
 
 /// The files of the repository `n`, made in the copy, as a tree in the copy's
-/// own git, which reads nothing of the git folder in there. What `n` or the
-/// copy ignores, and repositories inside `n`, aren't in it.
+/// own git, which reads nothing of the git folder in there but the list of what
+/// is left out. What `n` or the copy leaves out, files with environment values,
+/// ones nobody can read, and repositories inside `n` aren't in it.
 pub fn tree_of(worktree: &Path, n: &str) -> Result<String, GitError> {
     let c = copies::of(worktree).ok_or(FAILED)?;
-    let name = format!("nested-{:016x}", rand::random::<u64>());
-    let (index, names) = (c.own.join(&name), c.own.join(format!("{name}.names")));
-    let cmd = |args: &[&str]| {
-        let mut c = git::cmd(Some(worktree));
-        c.env("GIT_INDEX_FILE", &index)
-            .env("GIT_WORK_TREE", worktree.join(n))
-            .args(args);
-        c
-    };
-    let made = (|| {
-        let left = inside(&c, n)?;
-        let left = left.iter().map(|d| format!(":(top,exclude,literal){d}"));
-        let left: Vec<String> = left.collect();
-        let mut args = vec!["add", "-A", "--", ":(top)"];
-        args.extend(left.iter().map(String::as_str));
-        git::run(cmd(&args))?;
-        let files = listed(&git::run(cmd(&["ls-files", "-z"]))?);
-        let at: Vec<String> = files.iter().map(|f| format!("{n}/{f}")).collect();
-        let out = ignored(worktree, &c, &at)?;
-        let out = out.iter().filter_map(|f| f.strip_prefix(&format!("{n}/")));
-        let out: Vec<String> = out.map(str::to_string).collect();
-        if !out.is_empty() {
-            let mut gone = cmd(&["update-index", "--force-remove", "-z", "--stdin"]);
-            gone.stdin(names_from(&names, &out)?);
-            git::run(gone)?;
+    let files = Files::of(&c, n)?;
+    let but = |f: &String| format!(":(top,exclude,literal){f}");
+    let left: Vec<String> = files.inside()?.iter().map(but).collect();
+    let mut args = vec!["add", "-A", "--", ":(top)"];
+    args.extend(left.iter().map(String::as_str));
+    if let Err(e) = files.ask(&args) {
+        // One file that can't be read doesn't keep the others out.
+        let locked = files.unreadable()?;
+        if locked.is_empty() {
+            return Err(e);
         }
-        let tree = git::run(cmd(&["write-tree"]))?;
-        Ok(String::from_utf8_lossy(&tree.stdout).trim().to_string())
-    })();
-    home::remove(&index);
-    home::remove(&names);
-    made
+        let left: Vec<String> = locked.iter().map(but).collect();
+        args.extend(left.iter().map(String::as_str));
+        files.ask(&args)?;
+        for f in &locked {
+            copies::say_unreadable(worktree, &format!("{n}/{f}"));
+        }
+    }
+    let all = files.ask(&["ls-files", "-z"])?;
+    let all = all.split('\0').filter(|f| !f.is_empty());
+    let all: Vec<String> = all.map(str::to_string).collect();
+    let at: Vec<String> = all.iter().map(|f| format!("{n}/{f}")).collect();
+    let mut out = ignored(worktree, &c, &at)?;
+    for f in at.into_iter().filter(|f| env_file(f)) {
+        if !out.contains(&f) {
+            copies::say_env_file(worktree, &f);
+            out.push(f);
+        }
+    }
+    let out = out.iter().filter_map(|f| f.strip_prefix(&format!("{n}/")));
+    let out: Vec<String> = out.map(str::to_string).collect();
+    if !out.is_empty() {
+        let names = c.own.join(format!("names-{:016x}", rand::random::<u64>()));
+        let gone = names_from(&names, &out).and_then(|from| {
+            let mut gone = files.cmd(&["update-index", "--force-remove", "-z", "--stdin"]);
+            gone.stdin(from);
+            git::run(gone)
+        });
+        home::remove(&names);
+        gone?;
+    }
+    Ok(files.ask(&["write-tree"])?.trim().to_string())
 }
 
 /// Something in a copy that would be lost with it.
@@ -271,6 +352,12 @@ pub fn stays(worktree: &Path) -> Result<Vec<Stays>, GitError> {
             made.push(at);
         }
     }
+    for at in &made {
+        match Files::of(&c, at).and_then(|f| f.unreadable()) {
+            Ok(locked) => locked.iter().for_each(|f| say(&format!("{at}/{f}"), FILE)),
+            Err(_) => say(at, UNREAD),
+        }
+    }
     for at in all.iter().filter(|at| !seen.contains(*at)) {
         let look = Look::at(&c, at);
         let same = look.and_then(|l| match made.contains(&at) {
@@ -326,7 +413,9 @@ impl Look {
             && is_file(&git.join("HEAD"))
             && ["packed-refs", "shallow", "FETCH_HEAD"].iter().all(|f| plain(f))
             // A worktree of another repository.
-            && !is_there(&git.join("commondir"));
+            && !is_there(&git.join("commondir"))
+            // Its branches are in there, and not as text.
+            && !is_there(&git.join("reftable"));
         if !known {
             return Err(FAILED);
         }
@@ -444,10 +533,80 @@ fn git_folder(c: &Copy, files: &Path) -> Option<PathBuf> {
 #[derive(Debug, Default)]
 struct Refs {
     head: Option<String>,
-    /// The commits its own branches, its stash and its checkout are at.
+    /// What its own branches, its tags, its stash and its checkout are at. A
+    /// tag may name a commit through an object of its own.
     own: Vec<String>,
-    /// Commits that came from its remote.
+    /// Commits that came from its remote, and not from a folder here.
     known: Vec<String>,
+}
+
+/// Whether a repository at `address` is on another machine. A folder may be
+/// the repository itself, or go with the copy.
+fn outside(address: &str) -> bool {
+    let here = |host: &str| {
+        let host = host.rsplit('@').next().unwrap_or(host).to_ascii_lowercase();
+        let name = host.split(':').next().unwrap_or_default();
+        name.is_empty() || name == "localhost" || name.starts_with("127.") || host.starts_with('[')
+    };
+    if let Some((scheme, rest)) = address.split_once("://") {
+        let known = ["https", "http", "ssh", "git", "git+ssh", "ssh+git"];
+        let host = rest.split('/').next().unwrap_or_default();
+        return known.contains(&scheme.to_ascii_lowercase().as_str()) && !here(host);
+    }
+    // `git@github.com:larkspur/tool`; `helper::address` is another program's.
+    address
+        .split_once(':')
+        .is_some_and(|(host, path)| !host.contains('/') && !path.starts_with(':') && !here(host))
+}
+
+/// Where a line of `FETCH_HEAD` says its commit came from.
+fn fetched_from(line: &str) -> &str {
+    let said = line.splitn(3, '\t').nth(2).unwrap_or_default();
+    // `branch 'main' of <address>`: no branch has a space in its name.
+    said.split_once("' of ")
+        .map_or(said, |(_, from)| from)
+        .trim()
+}
+
+/// Each remote in the settings `config`, and whether all its addresses are
+/// [`outside`]. `None` when they aren't plain enough to tell.
+fn remotes(config: &str) -> Option<Vec<(String, bool)>> {
+    let mut all: Vec<(String, Vec<bool>)> = Vec::new();
+    let mut remote = false;
+    for l in config.lines() {
+        let mut l = l.trim();
+        if l.starts_with('[') {
+            let low = l.to_ascii_lowercase();
+            if low.starts_with("[include") || low.starts_with("[url") {
+                return None;
+            }
+            remote = low.starts_with("[remote");
+            if !remote {
+                continue;
+            }
+            let name = l["[remote".len()..].trim_start().strip_prefix('"')?;
+            let (name, rest) = name.split_once("\"]")?;
+            if name.contains(['\\', '"']) {
+                return None;
+            }
+            all.push((name.to_string(), Vec::new()));
+            l = rest.trim();
+        }
+        let (key, address) = l.split_once('=').unwrap_or((l, ""));
+        let key = key.trim().to_ascii_lowercase();
+        if remote && (key == "url" || key == "pushurl") {
+            let address = address.trim();
+            let plain = !address.contains(['\\', '"', '#', ';']);
+            all.last_mut()?.1.push(plain && outside(address));
+        }
+    }
+    let of = |name: &str| {
+        let mut said = all.iter().filter(|(n, _)| n == name).flat_map(|(_, a)| a);
+        let some = said.clone().next().is_some();
+        some && said.all(|a| *a)
+    };
+    let names: BTreeSet<&String> = all.iter().map(|(n, _)| n).collect();
+    Some(names.into_iter().map(|n| (n.clone(), of(n))).collect())
 }
 
 fn commit_in(line: &str) -> Option<String> {
@@ -495,14 +654,35 @@ impl Refs {
             Some(at) => all.iter().find(|(n, _)| n == at).map(|(_, id)| id.clone()),
             None => Some(commit_in(&head)?),
         };
-        for l in [text("shallow")?, text("FETCH_HEAD")?] {
-            refs.known.extend(l.lines().filter_map(commit_in));
+        let config = match is_there(&git.join("config.worktree")) {
+            true => None,
+            false => remotes(&text("config")?),
+        };
+        let remotes = config.unwrap_or_default();
+        let fetched = text("FETCH_HEAD")?;
+        let (from_there, from_here): (Vec<&str>, Vec<&str>) =
+            fetched.lines().partition(|l| outside(fetched_from(l)));
+        refs.known
+            .extend(from_there.into_iter().filter_map(commit_in));
+        // What a short history ends at came with it, from one of them.
+        if from_here.is_empty() && !remotes.is_empty() && remotes.iter().all(|(_, out)| *out) {
+            refs.known
+                .extend(text("shallow")?.lines().filter_map(commit_in));
         }
         for (name, id) in all {
-            if name.starts_with("refs/remotes/") {
-                refs.known.push(id);
-            } else if !name.starts_with("refs/tags/") {
-                refs.own.push(id);
+            match name.strip_prefix("refs/remotes/") {
+                Some(at) => {
+                    // The longest name: one may begin with another.
+                    let of = |(n, _): &&(String, bool)| {
+                        at.strip_prefix(n.as_str())
+                            .is_some_and(|r| r.starts_with('/'))
+                    };
+                    let remote = remotes.iter().filter(of).max_by_key(|(n, _)| n.len());
+                    if remote.is_some_and(|(_, out)| *out) {
+                        refs.known.push(id);
+                    }
+                }
+                None => refs.own.push(id),
             }
         }
         refs.own.extend(refs.head.clone());
@@ -562,8 +742,12 @@ mod tests {
         std::fs::create_dir_all(to.parent().unwrap()).unwrap();
         let (from, at) = (from.to_string_lossy(), to.to_string_lossy());
         sh(&home::root(), &["clone", "-q", &from, &at]);
+        sh(&to, &["config", "remote.origin.url", TOOL]);
         to
     }
+
+    /// Where the clones say they are from.
+    const TOOL: &str = "https://github.com/larkspur/tool";
 
     /// `parent`, a repository, gets the one at `made` as a submodule at `name`,
     /// with its git folder in `modules`: the commit it is at.
@@ -732,12 +916,16 @@ mod tests {
         commit_in(&ui);
         sh(&ui, &["checkout", "-q", "main"]);
         assert_eq!(held(&wt), ["ui"], "another branch");
-        sh(&ui, &["push", "-q", "origin", "more"]);
+        let there = home::root().join("origin/ui");
+        let there = format!("url.{}.insteadOf={TOOL}", there.display());
+        sh(&ui, &["-c", &there, "push", "-q", "origin", "more"]);
         assert!(held(&wt).is_empty(), "it was pushed");
         // As a tool fetches one: a single commit.
         let from = format!("file://{}", home::root().join("origin/ui").display());
         let at = wt.join("lib").to_string_lossy().to_string();
         sh(&wt, &["clone", "-q", "--depth", "1", &from, &at]);
+        assert_eq!(held(&wt), ["lib"], "it came from a folder");
+        sh(&wt.join("lib"), &["config", "remote.origin.url", TOOL]);
         assert!(held(&wt).is_empty(), "{:?}", stays(&wt));
         // Or without any branch.
         let one = wt.join("one");
@@ -746,8 +934,176 @@ mod tests {
         sh(&one, &["remote", "add", "origin", &from]);
         sh(&one, &["fetch", "-q", "--depth", "1", &from, "main"]);
         sh(&one, &["checkout", "-q", "FETCH_HEAD"]);
+        assert_eq!(held(&wt), ["one"], "it came from a folder");
+        let says = std::fs::read_to_string(one.join(".git/FETCH_HEAD")).unwrap();
+        let says = says.replace(&from, TOOL);
+        assert!(says.contains(TOOL), "{says}");
+        std::fs::write(one.join(".git/FETCH_HEAD"), says).unwrap();
         assert!(held(&wt).is_empty(), "{:?}", stays(&wt));
         assert!(crate::project::remove_worktree_of(&clone, &wt));
+    }
+
+    /// What was fetched from the repository itself, or from another folder
+    /// here, isn't on its remote.
+    #[test]
+    fn a_commit_that_came_from_a_folder_keeps_the_copy() {
+        let (_h, _clone, wt, _) = copy("nested-from-here");
+        let ui = cloned(&wt, "ui");
+        sh(&ui, &["checkout", "-q", "-b", "feature"]);
+        commit_in(&ui);
+        sh(&ui, &["checkout", "-q", "main"]);
+        sh(&ui, &["pull", "-q", "--ff-only", ".", "feature"]);
+        sh(&ui, &["branch", "-q", "-D", "feature"]);
+        assert_eq!(held(&wt), ["ui"], "from itself");
+        sh(&ui, &["reset", "-q", "--hard", "origin/main"]);
+        assert!(held(&wt).is_empty(), "{:?}", stays(&wt));
+        let other = home::root().join("elsewhere/other");
+        repo(&other);
+        commit_in(&other);
+        let other = other.to_string_lossy();
+        sh(&ui, &["fetch", "-q", &other, "main"]);
+        sh(&ui, &["reset", "-q", "--hard", "FETCH_HEAD"]);
+        assert_eq!(held(&wt), ["ui"], "from a folder");
+        sh(&ui, &["reset", "-q", "--hard", "origin/main"]);
+        assert!(held(&wt).is_empty(), "{:?}", stays(&wt));
+        sh(&ui, &["remote", "add", "near", &other]);
+        sh(&ui, &["fetch", "-q", "near"]);
+        sh(&ui, &["reset", "-q", "--hard", "near/main"]);
+        assert_eq!(held(&wt), ["ui"], "from a remote that is a folder");
+    }
+
+    #[test]
+    fn an_address_on_another_machine_is_told_from_a_folder() {
+        for there in [
+            TOOL,
+            "ssh://git@github.com/larkspur/tool",
+            "git@github.com:larkspur/tool.git",
+            "github.com:tool",
+        ] {
+            assert!(outside(there), "{there}");
+        }
+        for here in [
+            "",
+            ".",
+            "../tool",
+            "/srv/tool",
+            "/srv/a:b",
+            "file:///srv/tool",
+            "http://localhost:3000/tool",
+            "ssh://git@127.0.0.1/tool",
+            "http://[::1]/tool",
+            "ext::sh -c x",
+        ] {
+            assert!(!outside(here), "{here}");
+        }
+        let id = "1".repeat(40);
+        let from = |said: &str| fetched_from(&format!("{id}\t\t{said}")).to_string();
+        assert_eq!(from("branch 'main' of ."), ".");
+        assert_eq!(from("tag 'v1' of github.com:tool"), "github.com:tool");
+        assert_eq!(from(TOOL), TOOL);
+        let config = |more: &str| {
+            let more = format!("[core]\n\tbare = false\n{more}");
+            remotes(&more).map(|r| r.into_iter().map(|(_, out)| out).collect::<Vec<_>>())
+        };
+        let one = format!("[remote \"origin\"]\n\turl = {TOOL}\n");
+        assert_eq!(config(&one), Some(vec![true]));
+        assert_eq!(
+            config(&format!("{one}\tpushurl = ../x\n")),
+            Some(vec![false])
+        );
+        assert_eq!(config(&format!("{one}[url \"/x\"]\n")), None);
+        assert_eq!(config("[remote \"origin\"]\n"), Some(vec![false]));
+        assert_eq!(config(""), Some(vec![]));
+    }
+
+    /// Commits that only a tag still names.
+    #[test]
+    fn a_tag_beside_the_branches_keeps_the_copy() {
+        let (_h, _clone, wt, _) = copy("nested-tag");
+        let ui = cloned(&wt, "ui");
+        for tag in [&["tag", "backup"][..], &["tag", "-a", "-m", "b", "backup"]] {
+            commit_in(&ui);
+            sh(&ui, tag);
+            sh(&ui, &["reset", "-q", "--hard", "origin/main"]);
+            assert_eq!(held(&wt), ["ui"], "{tag:?}");
+            sh(&ui, &["pack-refs", "--all"]);
+            assert_eq!(held(&wt), ["ui"], "{tag:?} packed");
+            sh(&ui, &["tag", "-d", "backup"]);
+            assert!(held(&wt).is_empty(), "{:?}", stays(&wt));
+        }
+        sh(&ui, &["tag", "-a", "-m", "b", "same"]);
+        assert!(held(&wt).is_empty(), "{:?}", stays(&wt));
+    }
+
+    /// Branches that aren't kept as text can't be read here.
+    #[test]
+    fn a_repository_whose_branches_are_in_a_table_keeps_the_copy() {
+        let (_h, _clone, wt, _) = copy("nested-table");
+        let ui = cloned(&wt, "ui");
+        std::fs::create_dir_all(ui.join(".git/reftable")).unwrap();
+        let said = stays(&wt).unwrap();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!((said[0].at.as_str(), said[0].why), ("ui", UNREAD));
+    }
+
+    /// The files of `app` that are in the change.
+    fn of_app(wt: &Path) -> Vec<String> {
+        let all = files(wt).into_iter();
+        all.filter(|f| f.starts_with("app")).collect()
+    }
+
+    /// A repository made in the copy may leave files out by a list in its own
+    /// git folder. Environment values stay here whether or not it does.
+    #[test]
+    fn what_a_made_repository_leaves_out_and_its_env_files_stay_here() {
+        let (_h, _clone, wt, _) = copy("nested-exclude");
+        let app = made_in(&wt, "app");
+        std::fs::create_dir_all(app.join(".git/info")).unwrap();
+        std::fs::write(app.join(".git/info/exclude"), "notes/\n*.private\n").unwrap();
+        std::fs::create_dir_all(app.join("notes")).unwrap();
+        std::fs::create_dir_all(app.join("web")).unwrap();
+        for f in [
+            "notes/a.txt",
+            "key.private",
+            ".env",
+            "web/.env.local",
+            ".env.example",
+            "web/b.txt",
+        ] {
+            std::fs::write(app.join(f), "KEY=x\n").unwrap();
+        }
+        assert!(git::commit_all(&wt, "work").unwrap());
+        let all = ["app/.env.example", "app/a.txt", "app/web/b.txt"];
+        assert_eq!(of_app(&wt), all);
+        let (log, _) = runlog::read_from("run_1", 0);
+        let said = |f: &str| log.iter().any(|l| l.text.starts_with(f));
+        assert!(said("app/.env holds") && said("app/web/.env.local holds"));
+        // A list that leads elsewhere is not read, and neither are the files.
+        std::fs::remove_file(app.join(".git/info/exclude")).unwrap();
+        std::os::unix::fs::symlink("/etc/hosts", app.join(".git/info/exclude")).unwrap();
+        assert!(!made_there(&wt, "app"));
+        assert_eq!(held(&wt), ["app"]);
+    }
+
+    #[test]
+    fn a_locked_file_in_a_made_repository_keeps_only_itself_out() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_h, _clone, wt, _) = copy("nested-made-locked");
+        let app = made_in(&wt, "app");
+        std::fs::write(wt.join("mine.txt"), "mine\n").unwrap();
+        let locked = app.join("locked.txt");
+        std::fs::write(&locked, "x").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o0)).unwrap();
+        let made = git::commit_all(&wt, "work");
+        assert!(matches!(made, Ok(true)), "{made:?}");
+        assert!(files(&wt).contains(&"mine.txt".to_string()));
+        assert_eq!(of_app(&wt), ["app/a.txt"]);
+        let said = stays(&wt).unwrap();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!((said[0].at.as_str(), said[0].why), ("app/locked.txt", FILE));
+        let (log, _) = runlog::read_from("run_1", 0);
+        let says = |l: &runlog::Line| l.text.contains("app/locked.txt can't be read");
+        assert!(log.iter().any(says));
     }
 
     /// A repository in a folder the copy ignores is in no patch either.
