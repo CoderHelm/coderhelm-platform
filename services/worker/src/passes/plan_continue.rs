@@ -185,6 +185,29 @@ async fn keep(
 
 /// The repositories the run recorded, with its pull requests.
 pub async fn repos_of(state: &WorkerState, team_id: &str, run_id: &str) -> Option<PlanRepos> {
+    read_repos(state, team_id, run_id).await.ok().flatten()
+}
+
+/// The repository whose saved plan has `repo`'s tasks, when the run's plan
+/// spans several: `None` for any other run, an error when it can't be read.
+pub async fn plan_home(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    repo: &str,
+) -> Result<Option<String>, ()> {
+    let plan = read_repos(state, team_id, run_id).await?;
+    Ok(plan
+        .filter(|p| p.parts.len() > 1)
+        .filter(|p| p.parts.iter().any(|a| a.repo.eq_ignore_ascii_case(repo)))
+        .map(|p| p.plan_repo))
+}
+
+async fn read_repos(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+) -> Result<Option<PlanRepos>, ()> {
     let read = state
         .dynamo
         .get_item()
@@ -195,10 +218,10 @@ pub async fn repos_of(state: &WorkerState, team_id: &str, run_id: &str) -> Optio
         .send()
         .await;
     match read {
-        Ok(o) => of_item(&o.item?),
+        Ok(o) => Ok(o.item.as_ref().and_then(of_item)),
         Err(e) => {
             warn!(run_id, error = %e, "Could not read the run's repositories");
-            None
+            Err(())
         }
     }
 }

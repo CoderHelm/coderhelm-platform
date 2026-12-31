@@ -395,8 +395,57 @@ fn a_later_step_builds_every_repository_still() {
         r.late.store(false, Ordering::SeqCst);
         r.step(2).await;
         assert_eq!(r.pulls(), BOTH, "{:#}", r.row());
-        r.whole(1);
+        r.whole(2);
         assert_eq!(r.row()["plan_owed"], json!(0));
+    });
+}
+
+/// The plan has one list: each repository's coder ticks its part there.
+#[test]
+fn the_plans_list_shows_what_each_repository_did() {
+    deep(|| async {
+        let r = Run::new().await;
+        r.late.store(true, Ordering::SeqCst);
+        r.step(1).await;
+        r.whole(1);
+        let done = |repo: &str| {
+            let part = common::plan_repos::tasks_in(&r.tasks("shop"), repo);
+            common::plan_repos::count_tasks(&part)
+        };
+        assert_eq!((done(BOTH[0]), done(BOTH[1])), ((1, 1), (0, 1)));
+        r.late.store(false, Ordering::SeqCst);
+        r.step(2).await;
+        assert_eq!((done(BOTH[0]), done(BOTH[1])), ((1, 1), (1, 1)));
+        assert_eq!(r.tasks("mail"), "", "a second list");
+        // A fix round on the second pull request is given its own part.
+        let msg = TicketMessage {
+            team_id: TEAM.into(),
+            ticket_id: KEY.into(),
+            repo_owner: "fernway".into(),
+            repo_name: "mail".into(),
+            ..Default::default()
+        };
+        let t = crate::passes::local_run::tables(&r.state);
+        let (about, tasks) =
+            crate::passes::local_run::fix_brief::plan_for_fix(&r.state, &t, &msg, &r.id).await;
+        assert!(about.contains("Wait for the gift note"), "{about}");
+        assert_eq!(tasks.len(), 1);
+    });
+}
+
+/// An earlier attempt had ticked both, and its branches are gone.
+#[test]
+fn a_branch_that_starts_over_has_its_tasks_open_again() {
+    deep(|| async {
+        let r = Run::new().await;
+        r.save("tasks.md", whole().replace("- [ ]", "- [x]"));
+        r.late.store(true, Ordering::SeqCst);
+        r.step(1).await;
+        assert_eq!(r.pulls(), ["fernway/shop"], "{:#}", r.row());
+        r.whole(1);
+        let asked = r.asked.lock().unwrap();
+        let mut coder = asked.iter().filter(|q| codes(q)).map(Value::to_string);
+        assert!(coder.all(|q| !q.contains("- [x]")), "told it was done");
     });
 }
 
@@ -434,7 +483,7 @@ fn a_plan_cut_down_before_is_whole_again() {
         r.recorded();
         r.step(1).await;
         assert_eq!(r.pulls(), BOTH, "{:#}", r.row());
-        r.whole(1);
+        r.whole(2);
         // So does the record of the run a Retry follows.
         let mut r = Run::new().await;
         r.cut_down();

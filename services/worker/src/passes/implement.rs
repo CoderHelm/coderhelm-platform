@@ -1008,24 +1008,14 @@ pub async fn run(
         full_system.push_str(VERIFY_NOTE);
     }
 
-    let tasks_key = format!(
-        "{}/tasks.md",
-        crate::passes::openspec_prefix(
-            &msg.team_id,
-            &msg.ticket_id,
-            &msg.repo_owner,
-            &msg.repo_name
-        )
-    );
     // The checklist as saved, whole: a plan check's result and the plan's
-    // other repositories stay, and this round only ticks its own tasks.
-    // A list that can't be read is left alone: nothing is ticked.
-    let saved_tasks = match super::read_saved(state, &tasks_key).await {
-        Ok(saved) => saved
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| plan.tasks.clone()),
-        Err(()) => String::new(),
-    };
+    // other repositories stay, and this round only ticks its own tasks, in
+    // the one list the plan has. A list that can't be read is left alone:
+    // nothing is ticked.
+    let (tasks_key, saved_tasks) = super::plan_whole::saved_list(state, msg, run_id)
+        .await
+        .map(|(key, saved)| (key, saved.unwrap_or_else(|| plan.tasks.clone())))
+        .unwrap_or_default();
     let task_tracker = TaskTracker::new(
         &state.s3,
         &state.config.bucket_name,
