@@ -35,7 +35,7 @@ impl SecretHit {
 }
 
 /// Provider tokens: their shape alone says what they are.
-static PROVIDER: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
+pub static PROVIDER: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
     [
         (
             "an AWS access key",
@@ -61,7 +61,7 @@ static PROVIDER: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
 });
 
 /// The first line of a private key block.
-static PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
+pub static PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----")
         .expect("private key pattern")
 });
@@ -71,10 +71,10 @@ static KEY_BODY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9+/=]{40,}$").expect("key body pattern"));
 
 /// Words in a name that say it holds a secret.
-const SECRET_NAME: &str = r"[A-Za-z0-9_.-]*(?:secret|token|passw(?:or)?d|pwd|api[_-]?key|apikey|access[_-]?key|private[_-]?key|credential|auth[_-]?key)[A-Za-z0-9_.-]*";
+pub const SECRET_NAME: &str = r"[A-Za-z0-9_.-]*(?:secret|token|passw(?:or)?d|pwd|api[_-]?key|apikey|access[_-]?key|private[_-]?key|credential|auth[_-]?key)[A-Za-z0-9_.-]*";
 
 /// `name = "value"`, `name: 'value'`, `"name": "value"` in any file.
-static QUOTED: LazyLock<Regex> = LazyLock::new(|| {
+pub static QUOTED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
         r#"(?i)["']?{SECRET_NAME}["']?\s*(?::=|=>|[:=])\s*["'`]([^"'`\s]{{20,}})["'`]"#
     ))

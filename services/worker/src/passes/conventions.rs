@@ -348,12 +348,12 @@ async fn create_ticket(
         .post(url)
         .header("Content-Type", "application/json")
         .body(
-            json!({
+            common::left_out::clean(&json!({
                 "projectKey": project,
                 "summary": summary,
                 "description": description,
                 "labels": ["coderhelm", format!("coderhelm:{repo}")],
-            })
+            }))
             .to_string(),
         )
         .timeout(Duration::from_secs(20))

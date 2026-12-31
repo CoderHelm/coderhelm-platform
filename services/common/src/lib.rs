@@ -437,6 +437,7 @@ pub mod held_work;
 /// and one capability catalogue for every reader.
 pub mod host_steps;
 pub mod jira_text;
+pub mod left_out;
 /// A lockfile out of sync with its manifest: read from a log, repaired by
 /// code with the package manager's own command, never written by a model.
 /// Local runs: tickets that run on their assignee's own machine.

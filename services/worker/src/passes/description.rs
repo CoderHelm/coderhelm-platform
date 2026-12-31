@@ -61,6 +61,8 @@ pub async fn save(
     number: u64,
     body: &str,
 ) -> Result<(), Error> {
+    // Before anything is noted about it: the log lines below quote the text.
+    let body = &common::left_out::tidied(body);
     // An item a person answered on the ticket is a decision, never pending
     // (`ticket_decisions`).
     let settled = common::ticket_decisions::settle_known(
@@ -131,10 +133,11 @@ pub async fn save_checked(
 
 fn note_corrections(number: u64, corrections: &[common::pr_claims::Correction]) {
     for c in corrections {
+        let said = common::left_out::for_log(std::slice::from_ref(&c.said)).concat();
         warn!(
             pr_number = number,
             kind = ?c.kind,
-            said = %common::truncate_str(&c.said, 200),
+            said = %common::truncate_str(&said, 200),
             why = %c.why,
             rewritten = c.wrote.is_some(),
             // `removed`: the statement is taken out of the text saved;
@@ -1393,9 +1396,19 @@ pub async fn reconcile_moved(state: &WorkerState, team_id: Option<&str>) {
         else {
             continue;
         };
-        if let Reconciled::Failed(why) =
-            reconcile_run(state, &github, team_id, &run_id, &m.owner, &m.repo, number).await
-        {
+        let stop = common::run_stop::Stop::new(&run_id, 0);
+        let written = common::run_stop::scope(
+            std::sync::Arc::clone(&stop),
+            Box::pin(reconcile_run(
+                state, &github, team_id, &run_id, &m.owner, &m.repo, number,
+            )),
+        )
+        .await;
+        Box::pin(super::run_stop::say_left_out(
+            state, team_id, &run_id, &stop,
+        ))
+        .await;
+        if let Reconciled::Failed(why) = written {
             warn!(pr_number = number, why, "The description could not be rebuilt after a push; the next step that reads it rebuilds it");
         }
     }
