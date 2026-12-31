@@ -3591,6 +3591,14 @@ async fn run_passes(
 
     // --- Checkpoint Resume: skip expensive passes if we've already completed them ---
     let checkpoint = load_checkpoint(state, &msg.team_id, run_id).await;
+    // Whose work the run that is retried has, before anything of it is taken
+    // up here.
+    if let Some(prev) = msg.resume_from.as_deref() {
+        if !msg.same_run() && !prev.is_empty() && prev != run_id {
+            let t = local_run::tables(state);
+            local_run::theirs::goes_on_from(&t, (&msg.team_id, run_id), prev).await?;
+        }
+    }
     // A person's Retry of a run that finished its work (implemented, its
     // branch kept, stopped after: the pull request GitHub refused, a check)
     // goes on from that work: the earlier run's checkpoint becomes this
@@ -4227,6 +4235,11 @@ async fn run_passes(
     if let Some((_, dep)) = &continue_in {
         msg.base_branch = dep.branch.clone();
         stacked_on = Some(dep.clone());
+    }
+    if let Some(d) = &stacked_on {
+        let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
+        let run = (msg.team_id.as_str(), run_id);
+        local_run::theirs::builds_on(&local_run::tables(state), run, (&repo, d.number)).await?;
     }
 
     // The ticket's history (read before the repo was chosen) goes to the
@@ -6847,6 +6860,10 @@ false,
                     ),
                 )
                 .await;
+                let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
+                let run = (msg.team_id.as_str(), run_id);
+                local_run::theirs::builds_on(&local_run::tables(state), run, (&repo, d.number))
+                    .await?;
                 stacked_on = Some(d);
             }
         }
@@ -9347,6 +9364,11 @@ false,
             usage,
         )
         .await?;
+        if let Some(d) = &stacked_on {
+            let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
+            let run = (msg.team_id.as_str(), run_id);
+            local_run::theirs::builds_on(&local_run::tables(state), run, (&repo, d.number)).await?;
+        }
         let pass_start = std::time::Instant::now();
         let usage_before = usage.clone();
         let opening_evidence = impl_result.evidence.clone();

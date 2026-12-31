@@ -1126,6 +1126,9 @@ pub struct GitHubClient {
     /// The commits CoderHelm wrote from its machines' work, as the run names
     /// them ([`Self::set_own_commits`]).
     own_commits: Mutex<Vec<common::local_runs::landing::Own>>,
+    /// Who may approve ([`Self::may_approve`]), by repository, login and
+    /// commit.
+    approvers: tokio::sync::Mutex<HashMap<String, bool>>,
     /// A person asked for the round now writing: their ask is their answer,
     /// so their own lines may change ([`Self::set_person_asked`]).
     person_asked: std::sync::atomic::AtomicBool,
@@ -1367,6 +1370,7 @@ impl GitHubClient {
             validators: Mutex::new(None),
             person_edits: tokio::sync::Mutex::new(HashMap::new()),
             own_commits: Mutex::new(Vec::new()),
+            approvers: Default::default(),
             person_asked: std::sync::atomic::AtomicBool::new(false),
             hold: Mutex::new(None),
             green_fixes: Default::default(),
@@ -5761,7 +5765,7 @@ impl GitHubClient {
     pub async fn can_read(&self, owner: &str, repo: &str, login: &str) -> bool {
         let valid = !login.is_empty()
             && login.len() <= 39
-            && login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+            && login.chars().all(crate::passes::local_run::is_login_char);
         if !valid {
             return false;
         }
@@ -5797,7 +5801,7 @@ impl GitHubClient {
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
         let valid = !login.is_empty()
             && login.len() <= 39
-            && login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+            && login.chars().all(crate::passes::local_run::is_login_char);
         if !valid {
             return Ok(false);
         }
@@ -5807,6 +5811,25 @@ impl GitHubClient {
             Err(e) if is_not_found(e.as_ref()) => Ok(false),
             Err(e) => Err(e),
         }
+    }
+
+    /// Whether an approval by `login` counts: they can write to the
+    /// repository. Asked once for each commit, and again right before a merge.
+    pub async fn may_approve(
+        &self,
+        owner: &str,
+        repo: &str,
+        login: &str,
+        sha: &str,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let key = format!("{owner}/{repo} {login} {sha}");
+        let mut known = self.approvers.lock().await;
+        if let Some(may) = known.get(&key) {
+            return Ok(*may);
+        }
+        let may = self.write_access(owner, repo, login).await?;
+        known.insert(key, may);
+        Ok(may)
     }
 
     /// The commits on a pull request (first 100).
@@ -6019,6 +6042,9 @@ impl GitHubClient {
     /// `judged_base`: the base tip the gate judged unable to change this
     /// head's build (`passes::base_change::judge`), or `None`. A moved base
     /// merges only when its tip is still exactly that commit.
+    ///
+    /// `writers`: whose machines wrote some of it. Somebody else approved it.
+    #[allow(clippy::too_many_arguments)]
     pub async fn merge_pull_request(
         &self,
         owner: &str,
@@ -6027,6 +6053,7 @@ impl GitHubClient {
         sha: &str,
         merge_method: &str,
         judged_base: Option<&str>,
+        writers: &[String],
     ) -> Result<MergeOutcome, Box<dyn std::error::Error + Send + Sync>> {
         if self.is_kept_pr(owner, repo, pr_number) {
             return Err(
@@ -6035,6 +6062,8 @@ impl GitHubClient {
             );
         }
         let pr = self.get_pull_request(owner, repo, pr_number).await?;
+        // Who can write here is asked again too.
+        self.approvers.lock().await.clear();
         // First of all, a person approved what CoderHelm or another app
         // wrote, whoever asks for this merge.
         if crate::passes::review_actions::lacks_person(self, owner, repo, &pr, sha).await? {
@@ -6072,6 +6101,11 @@ impl GitHubClient {
                 )
                 .into());
             }
+        }
+        if crate::passes::review_actions::lacks_somebody_else(self, owner, repo, &pr, sha, writers)
+            .await?
+        {
+            return Ok(MergeOutcome::NeedsPerson);
         }
         let url = format!("{API_BASE}/repos/{owner}/{repo}/pulls/{pr_number}/merge");
         let headers = self.auth_headers().await?;
@@ -6127,13 +6161,15 @@ impl GitHubClient {
     /// GitHub refuses a head that moved). The queue then tests the PR merged
     /// with the base and the entries ahead of it, and merges it when those
     /// checks pass. `Queued` when it is in the queue (already, or now); the
-    /// customer details guard holds it like any merge.
+    /// customer details guard holds it like any merge. `writers`: as for
+    /// [`Self::merge_pull_request`].
     pub async fn enqueue_pull_request(
         &self,
         owner: &str,
         repo: &str,
         pr_number: u64,
         sha: &str,
+        writers: &[String],
     ) -> Result<MergeOutcome, Box<dyn std::error::Error + Send + Sync>> {
         if self.is_kept_pr(owner, repo, pr_number) {
             return Err(
@@ -6142,6 +6178,8 @@ impl GitHubClient {
             );
         }
         let pr = self.get_pull_request(owner, repo, pr_number).await?;
+        // Who can write here is asked again too.
+        self.approvers.lock().await.clear();
         // First of all, a person approved what CoderHelm or another app
         // wrote, whoever asks for this merge.
         if crate::passes::review_actions::lacks_person(self, owner, repo, &pr, sha).await? {
@@ -6159,6 +6197,11 @@ impl GitHubClient {
             .as_str()
             .filter(|s| !s.is_empty())
             .ok_or("the pull request has no node id")?;
+        if crate::passes::review_actions::lacks_somebody_else(self, owner, repo, &pr, sha, writers)
+            .await?
+        {
+            return Ok(MergeOutcome::NeedsPerson);
+        }
         let v = self
             .post(
                 &format!("{API_BASE}/graphql"),
@@ -6169,6 +6212,26 @@ impl GitHubClient {
             )
             .await?;
         Ok(common::merge_standing::enqueue_outcome(&v).into())
+    }
+
+    /// Takes a PR (`id`: its node id) out of the merge queue it is in.
+    pub async fn dequeue_pull_request(
+        &self,
+        id: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let v = self
+            .post(
+                &format!("{API_BASE}/graphql"),
+                &serde_json::json!({
+                    "query": "mutation($id:ID!){ dequeuePullRequest(input:{id:$id}){ mergeQueueEntry{ state } } }",
+                    "variables": { "id": id },
+                }),
+            )
+            .await?;
+        match v["errors"].as_array().filter(|e| !e.is_empty()) {
+            Some(e) => Err(format!("GitHub didn't take it out of the merge queue: {e:?}").into()),
+            None => Ok(()),
+        }
     }
 
     /// The PR's place in its base branch's merge queue, and the reason it
@@ -7435,6 +7498,65 @@ impl GitHubClient {
             .as_array()
             .cloned()
             .unwrap_or_default())
+    }
+
+    /// The commits on `branch` made since `since` (Unix seconds), by their
+    /// sha: the newest thousand at most.
+    pub async fn commits_since(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        since: i64,
+    ) -> Result<std::collections::HashSet<String>, Box<dyn std::error::Error + Send + Sync>> {
+        let at = urlencoding::encode(branch);
+        let since = chrono::DateTime::from_timestamp(since, 0).ok_or("no such time")?;
+        let since = since.format("%Y-%m-%dT%H:%M:%SZ");
+        let mut all = std::collections::HashSet::new();
+        for page in 1..=10 {
+            let url = format!(
+                "{API_BASE}/repos/{owner}/{repo}/commits?sha={at}&since={since}&per_page=100&page={page}"
+            );
+            let read = self.get(&url).await?;
+            let commits = read.as_array().ok_or("GitHub listed no commits")?;
+            let shas = commits.iter().filter_map(|c| c["sha"].as_str());
+            all.extend(shas.map(str::to_string));
+            if commits.len() < 100 {
+                break;
+            }
+        }
+        Ok(all)
+    }
+
+    /// The pull requests that merged into `branch` since `since` (Unix
+    /// seconds), all of them, as GitHub lists them.
+    pub async fn pulls_merged_into(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        since: i64,
+    ) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>> {
+        let base = urlencoding::encode(branch);
+        let before = |v: &serde_json::Value| {
+            let at = v.as_str().map(chrono::DateTime::parse_from_rfc3339);
+            matches!(at, Some(Ok(at)) if at.timestamp() < since)
+        };
+        let mut merged = Vec::new();
+        for page in 1.. {
+            let url = format!(
+                "{API_BASE}/repos/{owner}/{repo}/pulls?state=closed&base={base}&sort=updated&direction=desc&per_page=100&page={page}"
+            );
+            let read = self.get(&url).await?;
+            let pulls = read.as_array().ok_or("GitHub listed no pull requests")?;
+            let of = pulls.iter().filter(|p| p["merged_at"].is_string());
+            merged.extend(of.filter(|p| !before(&p["merged_at"])).cloned());
+            let last = pulls.last().is_none_or(|p| before(&p["updated_at"]));
+            if last || pulls.len() < 100 {
+                break;
+            }
+        }
+        Ok(merged)
     }
 
     /// List the files changed between base and head (compare API). The

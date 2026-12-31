@@ -24,6 +24,7 @@ use common::local_runs::store::{state_str, Tables, Write};
 use common::local_runs::LandMessage;
 use tracing::{info, warn};
 
+use super::theirs::Marked;
 use super::{check_there, machine_checks, n, now, s, tables};
 use crate::clients::git_mode;
 use crate::clients::github::{is_not_found, GitEntry, GitHubClient};
@@ -1173,18 +1174,19 @@ async fn land(
         .ok_or("the person is no longer a member")?;
     let author = person_identity(&github, &person).await?;
     let committer = bot_identity(&github).await?;
+    let theirs = super::theirs::mark(t, (team, run_id), &accepted.person_id).await?;
     // A round across several repositories lands each of them.
     if !brief.parts.is_empty() {
         return land_parts(
             state, t, m, rec, hold, &ticket, &brief, accepted, &github, &person, &author,
-            &committer,
+            &committer, &theirs,
         )
         .await
         .map(|()| None);
     }
     if brief.kind == RoundKind::Conflict {
         return land_merge(
-            state, t, m, hold, &ticket, &brief, &accepted, &github, &person,
+            state, t, m, hold, &ticket, &brief, &accepted, &github, &person, &theirs,
         )
         .await
         .map(|()| None);
@@ -1336,7 +1338,7 @@ async fn land(
                 let has = rec.begun_from(&m.upload_key);
                 crate::passes::round::make_room(&pr, &wip, &has).await?;
                 let on = (owner.as_str(), repo.as_str(), wip.as_str());
-                put_on_branch(&github, on, &sha, Earlier::All, &changed).await?;
+                put_on_branch(&github, &theirs, on, &sha, Earlier::All, &changed).await?;
                 super::sent_work::on_wip(t, team, run_id, &wip, &m.upload_key).await;
             }
             sets.extend(super::sent_work::after_landing(t, m).await?);
@@ -1423,7 +1425,7 @@ async fn land(
             let on = (owner.as_str(), repo.as_str(), branch.as_str());
             let earlier = Earlier::UpTo(&offered);
             hold.still_here(t, m).await?;
-            let put = put_on_branch(&github, on, &sha, earlier, &changed).await?;
+            let put = put_on_branch(&github, &theirs, on, &sha, earlier, &changed).await?;
             if let Some(at) = put.unchecked(&sha) {
                 kept = None;
                 let on = (branch.as_str(), at);
@@ -1497,6 +1499,7 @@ async fn settle_merge(
     ask: &common::local_runs::api::run::MergeAsk,
     (branch, head): (&str, &str),
     run_id: &str,
+    _theirs: &Marked,
 ) -> Result<(), String> {
     use crate::passes::pr::{resolve_conflicts, Overlap, Settled};
     if head != brief.base_sha {
@@ -1550,6 +1553,7 @@ async fn land_merge(
     accepted: &Accepted,
     github: &GitHubClient,
     person: &super::Member,
+    theirs: &Marked,
 ) -> Result<(), String> {
     let (team, run_id) = (m.team_id.as_str(), m.run_id.as_str());
     let ask = brief
@@ -1584,6 +1588,7 @@ async fn land_merge(
             ask,
             (&branch, &head),
             run_id,
+            theirs,
         )
         .await?;
     }
@@ -1652,6 +1657,7 @@ async fn land_parts(
     person: &super::Member,
     author: &Identity,
     committer: &Identity,
+    theirs: &Marked,
 ) -> Result<(), String> {
     use common::local_runs::store::PartUpload;
     let (team, run_id) = (m.team_id.as_str(), m.run_id.as_str());
@@ -1769,7 +1775,7 @@ async fn land_parts(
             }
         };
         hold.still_here(t, m).await?;
-        let put = put_on_branch(github, on, &sha, Earlier::UpTo(&l.head), &changed)
+        let put = put_on_branch(github, theirs, on, &sha, Earlier::UpTo(&l.head), &changed)
             .await
             .map_err(|e| format!("in {}, {e}", l.repo))?;
         // The branch is the run's from here on, whatever its checks find: the
@@ -2023,7 +2029,7 @@ impl Put {
 }
 
 /// Puts the work `sha` on `branch`: the only way a round from a machine moves
-/// a branch. No commit ever leaves the branch, and a push made meanwhile makes
+/// a branch, and only once the run says whose work it is. No commit ever leaves the branch, and a push made meanwhile makes
 /// the move fail, since GitHub only ever moves it forward:
 ///
 /// - no branch: it is made at `sha`;
@@ -2037,6 +2043,7 @@ impl Put {
 ///   left alone ([`left_alone`]).
 pub(crate) async fn put_on_branch(
     github: &GitHubClient,
+    _theirs: &Marked,
     on: (&str, &str, &str),
     sha: &str,
     earlier: Earlier<'_>,

@@ -852,15 +852,19 @@ impl Replay {
     /// The team merges approved pull requests by itself and its Reviewer
     /// approved the head; the merge gate reads it.
     async fn merge_gate(&self) {
+        // Even turned off, CoderHelm's own pull request waits for a person.
+        self.merge_gate_with(false).await;
+    }
+
+    /// `approval`: the team's setting that a person approves every merge.
+    async fn merge_gate_with(&self, approval: bool) {
         self.aws.store.put(
             "settings",
             &[
                 ("pk", json!(TEAM)),
                 ("sk", json!("REVIEW_CONFIG#REPO#fernway/shop")),
                 ("auto_merge", json!(true)),
-                // Even turned off, CoderHelm's own pull request waits for a
-                // person.
-                ("require_human_approval", json!(false)),
+                ("require_human_approval", json!(approval)),
             ],
         );
         let head = self.git.lock().unwrap().head();
@@ -881,7 +885,7 @@ impl Replay {
             pr_number: 1,
             head_sha: head,
             base_branch: "main".into(),
-            self_authored: true,
+            self_authored: self.git.lock().unwrap().opened_by.is_none(),
             ..Default::default()
         };
         crate::passes::await_merge::run(&self.state, msg)
@@ -1352,12 +1356,12 @@ fn a_whole_run_on_a_machine_uses_no_model_and_no_sandbox_in_the_cloud() {
         let head = r.git.lock().unwrap().head();
         let gh = r.github();
         let direct = gh
-            .merge_pull_request("fernway", "shop", 1, &head, "squash", None)
+            .merge_pull_request("fernway", "shop", 1, &head, "squash", None, &[])
             .await
             .unwrap();
         assert!(matches!(direct, MergeOutcome::NeedsPerson), "{direct:?}");
         let queued = gh
-            .enqueue_pull_request("fernway", "shop", 1, &head)
+            .enqueue_pull_request("fernway", "shop", 1, &head, &[])
             .await
             .unwrap();
         assert!(matches!(queued, MergeOutcome::NeedsPerson), "{queued:?}");
@@ -9907,4 +9911,863 @@ fn a_new_plan_is_told_on_an_issue_as_well() {
         assert!(now[0].contains("ready for your OK"), "{now:#?}");
         assert!(now[0].contains(&find), "{now:#?}");
     });
+}
+
+/// Who may approve what a person's machine wrote some of.
+mod who_approves {
+    use super::*;
+    use crate::passes::local_run::{land, merge_rule, theirs, tick};
+
+    const ANAS: &str = "ana-moreau";
+
+    impl Replay {
+        /// Nothing says any more that a machine wrote what the run has so far.
+        async fn forgets_its_machine(&self) {
+            self.git.lock().unwrap().squashed_by_coderhelm();
+            let runs = &self.state.config.runs_table_name;
+            let at = |v: &str| aws_sdk_dynamodb::types::AttributeValue::S(v.into());
+            self.state
+                .dynamo
+                .update_item()
+                .table_name(runs)
+                .key("team_id", at(TEAM))
+                .key("run_id", at(&self.run))
+                .update_expression("REMOVE local_wrote")
+                .send()
+                .await
+                .unwrap();
+        }
+
+        /// The run went on in the cloud, and only the mark is left of what a
+        /// machine wrote.
+        async fn is_the_clouds(&self) {
+            self.git.lock().unwrap().squashed_by_coderhelm();
+            let zero = || aws_sdk_dynamodb::types::AttributeValue::N("0".into());
+            let sets = [
+                ("executor", text("cloud")),
+                ("local_state", text("moved_to_cloud")),
+                ("runner_person", text("")),
+                ("local_written_by", text("")),
+                ("local_landed_at", zero()),
+                ("local_own_commits", text("[]")),
+                ("local_work_at", text("")),
+                ("local_sent_at", zero()),
+                ("local_work_went", text("")),
+                ("local_checkpoint", text("")),
+            ];
+            self.tables().set_run(TEAM, &self.run, &sets).await.unwrap();
+        }
+
+        /// What the pull request says of the merge.
+        fn gate_says(&self) -> String {
+            self.git.lock().unwrap().on_the_pull.clone()
+        }
+
+        async fn rule_in(&self, repo: &str, approved: &str) -> Option<String> {
+            let on = ("fernway", repo, 1);
+            let by = [approved.to_string()];
+            merge_rule::check(&self.state, &self.github(), TEAM, on, &by, true)
+                .await
+                .unwrap()
+                .waits
+        }
+
+        /// Ana's own yes is not enough for what her machine wrote, and
+        /// somebody else's is.
+        async fn needs_somebody_else_in(&self, repo: &str, what: &str) {
+            let own = self.rule_in(repo, ANAS).await;
+            let own = own
+                .unwrap_or_else(|| panic!("{what}: nobody else is asked\n{}", self.whole_story()));
+            let says = "someone other than Ana Moreau before";
+            assert!(own.contains(says), "{what}: {own}");
+            assert_eq!(self.rule_in(repo, "devon-li").await, None, "{what}");
+        }
+
+        async fn needs_somebody_else(&self, what: &str) {
+            self.is_the_clouds().await;
+            self.needs_somebody_else_in("shop", what).await;
+        }
+    }
+
+    /// Work of the cloud alone needs nobody but whoever approves it.
+    #[test]
+    fn a_run_of_the_cloud_alone_is_no_machines() {
+        deep(|| async {
+            let r = Replay::first_round_landed().await;
+            r.has_a_pull_request().await;
+            r.forgets_its_machine().await;
+            r.is_the_clouds().await;
+            assert_eq!(r.rule_in("shop", ANAS).await, None, "{}", r.whole_story());
+        });
+    }
+
+    #[test]
+    fn a_first_round_that_landed_is_its_persons() {
+        deep(|| async {
+            let r = Replay::first_round_landed().await;
+            r.has_a_pull_request().await;
+            r.needs_somebody_else("landed").await;
+        });
+    }
+
+    #[test]
+    fn a_settled_conflict_is_its_persons() {
+        deep(|| async {
+            let mut r = Replay::new().await;
+            r.conflicting().await;
+            r.go_on().await;
+            r.forgets_its_machine().await;
+            let settled = r.machine_settles(2, BOTH).await;
+            settled.unwrap_or_else(|e| panic!("{e}\n{}", r.whole_story()));
+            r.needs_somebody_else("a conflict").await;
+        });
+    }
+
+    #[test]
+    fn a_half_done_fix_that_the_cloud_goes_on_from_is_its_persons() {
+        for kind in [
+            RoundKind::ReviewFix,
+            RoundKind::CiFix,
+            RoundKind::HumanReview,
+        ] {
+            deep(move || async move {
+                let (path, half) = ("src/cart/half.ts", "export const half = 1;\n");
+                let r = Replay::half_a_fix_was_sent(kind, path, half).await;
+                r.forgets_its_machine().await;
+                let epoch = r.row()["lease_epoch"].as_u64().unwrap();
+                tick::run(&r.state, r.moves_at(epoch)).await.unwrap();
+                let branch = r.row()["branch"].as_str().unwrap().to_string();
+                let wip = common::run_round::wip_branch(&branch);
+                let there = r.holds(&wip, path);
+                assert_eq!(there.as_deref(), Some(half), "{}", r.whole_story());
+                r.needs_somebody_else(kind.as_str()).await;
+            });
+        }
+    }
+
+    #[test]
+    fn a_first_round_that_the_cloud_finishes_is_its_persons() {
+        deep(|| async {
+            let mut r = Replay::new().await;
+            r.reach_the_code().await;
+            let (path, half) = ("src/cart/half.ts", "export const half = 1;\n");
+            let (branch, _) = keeps(&r, "initial", path, half).await;
+            let works = [("local_state", text("running"))];
+            r.tables().set_run(TEAM, &r.run, &works).await.unwrap();
+            r.forgets_its_machine().await;
+            tick::run(&r.state, r.moves()).await.unwrap();
+            let there = r.holds(&branch, path);
+            assert_eq!(there.as_deref(), Some(half), "{}", r.whole_story());
+            r.has_a_pull_request().await;
+            r.needs_somebody_else("carried over").await;
+        });
+    }
+
+    #[test]
+    fn a_copy_that_was_given_back_is_its_persons() {
+        deep(|| async {
+            let r = Replay::a_copy_given_back_landed().await;
+            r.has_a_pull_request().await;
+            r.needs_somebody_else("given back").await;
+        });
+    }
+
+    /// What CoderHelm kept of a run its person took over goes on the branch
+    /// their copy is made from.
+    #[test]
+    fn kept_work_put_on_the_branch_is_its_persons() {
+        deep(|| async {
+            let mut r = Replay::new().await;
+            r.reach_the_code().await;
+            let (branch, key) = keeps(&r, "initial", "src/cart/half.ts", OTHER).await;
+            r.forgets_its_machine().await;
+            let put = tick::put_kept(&r.state, &put_own(&r, &branch, &key)).await;
+            assert_eq!(put, Ok(true), "{}", r.whole_story());
+            r.has_a_pull_request().await;
+            r.needs_somebody_else("kept").await;
+        });
+    }
+
+    #[test]
+    fn each_of_several_repositories_is_its_persons() {
+        deep(|| async {
+            let (mut r, landing) = two_repositories_done().await;
+            land::run(&r.state, landing).await.unwrap();
+            r.go_on().await;
+            for repo in ["shop", "mail"] {
+                let own = r.rule_in(repo, ANAS).await;
+                assert!(own.is_some(), "{repo}: {}", r.whole_story());
+            }
+            let wrote = r.tables().run_local(TEAM, &r.run).await.unwrap();
+            assert_eq!(wrote.unwrap().wrote.people, [ANA], "{}", r.whole_story());
+        });
+    }
+
+    /// Also once the run is done and only waits for an approval, and after
+    /// its commits were made into one of CoderHelm's.
+    #[test]
+    fn a_finished_run_still_says_it_in_each_repository() {
+        deep(|| async {
+            let (mut r, landing) = two_repositories_done().await;
+            land::run(&r.state, landing).await.unwrap();
+            r.go_on().await;
+            for status in ["completed", "success", "awaiting_ci"] {
+                let is = [
+                    ("status", text(status)),
+                    (
+                        "status_run_id",
+                        common::run_ending::restored_sri(status, &r.run),
+                    ),
+                ];
+                r.tables().set_run(TEAM, &r.run, &is).await.unwrap();
+                {
+                    let mut g = r.git.lock().unwrap();
+                    g.squashed_by_coderhelm();
+                    g.mail.as_mut().unwrap().squashed_by_coderhelm();
+                }
+                for repo in ["shop", "mail"] {
+                    let what = format!("{status}, {repo}");
+                    r.needs_somebody_else_in(repo, &what).await;
+                }
+            }
+        });
+    }
+
+    /// A commit CoderHelm wrote from a machine's work says it too, when the
+    /// run has nothing of that.
+    #[test]
+    fn a_machines_commit_is_its_persons_without_a_mark() {
+        deep(|| async {
+            let r = Replay::first_round_landed().await;
+            r.has_a_pull_request().await;
+            let was = r.git.lock().unwrap().authors();
+            r.forgets_its_machine().await;
+            r.is_the_clouds().await;
+            r.git.lock().unwrap().has_authors(was);
+            // Only GitHub's name for her is known here.
+            let own = r.rule_in("shop", ANAS).await;
+            assert!(own.as_ref().is_some_and(|l| l.contains(ANAS)), "{own:?}");
+            assert_eq!(r.rule_in("shop", "devon-li").await, None);
+        });
+    }
+
+    /// The cloud's round starts clean, and what a machine sent of it gets a
+    /// branch of its own.
+    #[test]
+    fn work_put_aside_is_its_persons() {
+        deep(|| async {
+            let r = half_a_fix_is_put_aside(|_| vec![]).await;
+            r.needs_somebody_else("put aside").await;
+        });
+    }
+
+    /// The same when nothing says any more whose it is: a person merges what
+    /// comes of the run.
+    #[test]
+    fn work_of_nobody_we_know_is_put_aside_as_well() {
+        deep(|| async {
+            let r = half_a_fix_is_put_aside(|key| vec![key.to_string()]).await;
+            r.is_the_clouds().await;
+            for who in [ANAS, "devon-li"] {
+                let line = r.rule_in("shop", who).await.unwrap_or_default();
+                assert!(line.contains("a person merges this one"), "{who}: {line}");
+            }
+        });
+    }
+
+    /// A machine sent half a fix, the cloud took it over, and its branch is
+    /// about to go. `lost`: what is no longer there of the sent work.
+    async fn half_a_fix_is_put_aside(lost: impl Fn(&str) -> Vec<String>) -> Replay {
+        use crate::passes::local_run::sent_work;
+        let (path, half) = ("src/cart/half.ts", "export const half = 1;\n");
+        let r = Replay::half_a_fix_was_sent(RoundKind::ReviewFix, path, half).await;
+        let epoch = r.row()["lease_epoch"].as_u64().unwrap();
+        tick::run(&r.state, r.moves_at(epoch)).await.unwrap();
+        r.forgets_its_machine().await;
+        let branch = r.row()["branch"].as_str().unwrap().to_string();
+        let wip = common::run_round::wip_branch(&branch);
+        let t = r.tables();
+        let rec = t.run_local(TEAM, &r.run).await.unwrap().unwrap();
+        let lost = lost(rec.kept.on(&wip).unwrap());
+        for key in &lost {
+            let gone = t.s3.delete_object().bucket(&t.bucket).key(key);
+            gone.send().await.unwrap();
+        }
+        if !lost.is_empty() {
+            let nobody = [("runner_person", text(""))];
+            t.set_run(TEAM, &r.run, &nobody).await.unwrap();
+        }
+        let github = r.github();
+        let pr = r.on_the_pull(&github, &branch);
+        let left = sent_work::before_it_goes(&pr, &wip).await;
+        assert_eq!(left, Ok(None), "{}", r.whole_story());
+        let aside = r.holds(&format!("{branch}-machine-2"), path);
+        assert_eq!(aside.as_deref(), Some(half), "{}", r.whole_story());
+        r
+    }
+
+    /// Another run of the team, with these fields.
+    fn has_another_run(r: &Replay, run: &str, fields: &[(&str, Value)]) {
+        let mut all = vec![("team_id", json!(TEAM)), ("run_id", json!(run))];
+        all.extend(fields.iter().cloned());
+        r.aws.store.put("runs", &all);
+    }
+
+    /// A run of the cloud with a pull request.
+    async fn the_clouds_pull_request() -> Replay {
+        let r = Replay::first_round_landed().await;
+        r.has_a_pull_request().await;
+        r.forgets_its_machine().await;
+        r.is_the_clouds().await;
+        r
+    }
+
+    async fn marks(r: &Replay, run: &str) {
+        theirs::mark(&r.tables(), (TEAM, run), ANA).await.unwrap();
+    }
+
+    /// Work carried over to another pull request is one new commit of
+    /// CoderHelm's there, so that one's runs say whose it is.
+    #[test]
+    fn work_carried_to_another_pull_request_is_its_persons() {
+        deep(|| async {
+            let r = the_clouds_pull_request().await;
+            has_another_run(&r, "01CARRIED", &[("status", json!("running"))]);
+            marks(&r, "01CARRIED").await;
+            let t = r.tables();
+            let to = |run| theirs::joins(&t, (TEAM, run), ("fernway/shop", 1));
+            assert!(to("no-such-run").await.is_err());
+            to("01CARRIED").await.unwrap();
+            r.needs_somebody_else_in("shop", "carried over").await;
+            // Also in a run that goes on from there, on a pull request of
+            // its own.
+            has_another_run(&r, "01RETRY", &[("status", json!("running"))]);
+            theirs::goes_on_from(&t, (TEAM, "01RETRY"), &r.run)
+                .await
+                .unwrap();
+            let rec = t.run_local(TEAM, "01RETRY").await.unwrap().unwrap();
+            assert_eq!(rec.wrote.people, [ANA]);
+        });
+    }
+
+    /// What a branch was built on comes with it, unless that merged.
+    #[test]
+    fn a_pull_request_built_on_a_persons_work_is_theirs_as_well() {
+        deep(|| async {
+            let r = the_clouds_pull_request().await;
+            let nine = |merged: bool| {
+                json!({"number": 9, "state": "closed", "merged": merged,
+                    "head": {"ref": "coderhelm/shop-41"}, "base": {"ref": "main"}})
+            };
+            let on = [
+                ("team_repo", json!(format!("{TEAM}#fernway/shop"))),
+                ("pr_number", json!(9)),
+            ];
+            has_another_run(&r, "01BELOW", &on);
+            marks(&r, "01BELOW").await;
+            let run = (TEAM, r.run.as_str());
+            theirs::builds_on(&r.tables(), run, ("fernway/shop", 9))
+                .await
+                .unwrap();
+            r.git.lock().unwrap().other = Some(nine(false));
+            r.needs_somebody_else_in("shop", "built on").await;
+            r.git.lock().unwrap().other = Some(nine(true));
+            assert_eq!(r.rule_in("shop", ANAS).await, None, "it merged");
+        });
+    }
+
+    /// So does what a pull request lands once more on another branch.
+    #[test]
+    fn work_that_lands_once_more_is_still_its_persons() {
+        deep(|| async {
+            let r = the_clouds_pull_request().await;
+            let on = [
+                ("team_repo", json!(format!("{TEAM}#fernway/shop"))),
+                ("pr_number", json!(9)),
+            ];
+            has_another_run(&r, "01BEFORE", &on);
+            marks(&r, "01BEFORE").await;
+            {
+                let mut g = r.git.lock().unwrap();
+                let head = g.head();
+                g.refs.insert("heads/coderhelm/land-9".into(), head);
+                g.pull.as_mut().unwrap().branch = "coderhelm/land-9".into();
+                g.others.insert(9, (pull(9, "nine", "old", true), vec![]));
+            }
+            r.needs_somebody_else_in("shop", "landed once more").await;
+        });
+    }
+
+    /// However many runs worked on the pull request since.
+    #[test]
+    fn a_long_list_of_runs_is_read_to_its_end() {
+        deep(|| async {
+            let r = Replay::first_round_landed().await;
+            r.has_a_pull_request().await;
+            let on = [
+                ("team_repo", json!(format!("{TEAM}#fernway/shop"))),
+                ("pr_number", json!(1)),
+            ];
+            for n in 0..30 {
+                // Newer than the run of the machine.
+                has_another_run(&r, &format!("7ZZZZZZZZZ{n:03}"), &on);
+            }
+            r.needs_somebody_else("thirty runs").await;
+        });
+    }
+
+    #[test]
+    fn more_commits_than_github_lists_wait_for_a_person() {
+        deep(|| async {
+            let r = the_clouds_pull_request().await;
+            r.git.lock().unwrap().endless_commits = true;
+            // Whoever isn't seen could be the one who approves, also when
+            // nothing shows a machine.
+            for marked in [false, true] {
+                if marked {
+                    marks(&r, &r.run).await;
+                }
+                let line = r.rule_in("shop", "devon-li").await.unwrap_or_default();
+                assert!(line.contains("more commits than GitHub lists"), "{line}");
+            }
+        });
+    }
+
+    /// The next landing writes its own name in the place of the last one's.
+    #[test]
+    fn who_landed_before_there_were_marks_is_still_named() {
+        deep(|| async {
+            let r = the_clouds_pull_request().await;
+            let landed = [("local_written_by", text("Priya Raman"))];
+            r.tables().set_run(TEAM, &r.run, &landed).await.unwrap();
+            marks(&r, &r.run).await;
+            r.is_the_clouds().await;
+            let line = r.rule_in("shop", "devon-li").await.unwrap_or_default();
+            assert!(line.contains("Priya Raman"), "{line}");
+        });
+    }
+
+    /// Who may only read the repository can say yes, and it is no approval,
+    /// of the cloud's work as well.
+    #[test]
+    fn only_who_can_write_approves() {
+        use crate::passes::review_actions::{fetch_approvals, lacks_person};
+        deep(|| async {
+            let r = the_clouds_pull_request().await;
+            let head = {
+                let mut g = r.git.lock().unwrap();
+                g.only_read = vec!["devon-li"];
+                g.approved_by = vec!["devon-li"];
+                g.head()
+            };
+            let on = ("fernway", "shop", 1);
+            let gh = r.github();
+            let pr = gh.get_pull_request(on.0, on.1, on.2).await.unwrap();
+            assert!(lacks_person(&gh, on.0, on.1, &pr, &head).await.unwrap());
+            let a = fetch_approvals(&gh, on.0, on.1, on.2, &head).await.unwrap();
+            assert!(a.approved_by.is_empty() && a.approved_on.is_empty());
+            assert_eq!(a.cant_write, ["devon-li"]);
+            // It is asked once for a commit.
+            r.git.lock().unwrap().only_read = vec![];
+            assert!(lacks_person(&gh, on.0, on.1, &pr, &head).await.unwrap());
+            let gh = r.github();
+            assert!(!lacks_person(&gh, on.0, on.1, &pr, &head).await.unwrap());
+            // What can't be read is no yes.
+            r.git.lock().unwrap().refuses = Some("devon-li/permission");
+            let gh = r.github();
+            assert!(lacks_person(&gh, on.0, on.1, &pr, &head).await.is_err());
+        });
+    }
+
+    /// The pull request says whose approval doesn't count, and why.
+    #[test]
+    fn the_gate_says_why_an_approval_doesnt_count() {
+        deep(|| async {
+            let r = ready_to_merge().await;
+            {
+                let mut g = r.git.lock().unwrap();
+                g.only_read = vec!["devon-li"];
+                g.approved_by = vec!["devon-li"];
+            }
+            r.merge_gate().await;
+            assert!(!r.merged(), "{}", r.whole_story());
+            let says =
+                "devon-li's approval doesn't count here: they can't write to this repository.";
+            assert!(r.gate_says().contains(says), "{}", r.gate_says());
+            r.git.lock().unwrap().approved_by = vec![ANAS];
+            r.merge_gate().await;
+            assert!(!r.merged(), "{}", r.whole_story());
+            let says = "ana-moreau's approval doesn't count here: some of this was written on their machine.";
+            assert!(r.gate_says().contains(says), "{}", r.gate_says());
+        });
+    }
+
+    /// An approval that is taken back takes the pull request out of the merge
+    /// queue again, and a new one puts it back in.
+    #[test]
+    fn a_queued_pull_request_leaves_the_queue_with_its_approval() {
+        deep(|| async {
+            let r = ready_to_merge().await;
+            let approves = |who: &[&'static str]| {
+                let mut g = r.git.lock().unwrap();
+                g.queue.get_or_insert(false);
+                g.approved_by = who.to_vec();
+            };
+            let queued = || r.git.lock().unwrap().queue;
+            approves(&["devon-li"]);
+            r.merge_gate().await;
+            assert_eq!(queued(), Some(true), "{}", r.gate_says());
+            for left in [&[][..], &[ANAS][..]] {
+                approves(left);
+                r.merge_gate().await;
+                assert_eq!(queued(), Some(false), "{left:?}: {}", r.gate_says());
+                approves(&["devon-li"]);
+                r.merge_gate().await;
+                assert_eq!(queued(), Some(true), "again: {}", r.gate_says());
+            }
+        });
+    }
+
+    /// Pull request `n` from `head` into `base`.
+    fn pull(n: u64, head: &str, base: &str, merged: bool) -> Value {
+        json!({"number": n, "state": "closed", "merged": merged,
+            "merged_at": merged.then_some("2030-01-01T00:00:00Z"),
+            "merge_commit_sha": format!("m-{n}"),
+            "head": {"ref": head}, "base": {"ref": base}})
+    }
+
+    /// A commit CoderHelm made from the work of Ana's machine.
+    fn anas_commit() -> Value {
+        json!({"sha": "a1", "author": {"login": ANAS}, "committer": {"login": "coderhelm[bot]"},
+            "commit": {"message": "Half", "author": {"name": "Ana Moreau"}}})
+    }
+
+    /// What came with it is followed to the end, by the commits as well.
+    #[test]
+    fn work_is_followed_through_every_pull_request_it_came_with() {
+        deep(|| async {
+            let r = the_clouds_pull_request().await;
+            let on = |n: u64| {
+                [
+                    ("team_repo", json!(format!("{TEAM}#fernway/shop"))),
+                    ("pr_number", json!(n)),
+                ]
+            };
+            has_another_run(&r, "01NINE", &on(9));
+            let t = r.tables();
+            for (run, below) in [(r.run.as_str(), 9), ("01NINE", 8)] {
+                let below = ("fernway/shop", below);
+                theirs::builds_on(&t, (TEAM, run), below).await.unwrap();
+            }
+            {
+                let mut g = r.git.lock().unwrap();
+                g.others.insert(9, (pull(9, "nine", "main", false), vec![]));
+                let eight = pull(8, "coderhelm/land-7", "main", false);
+                g.others.insert(8, (eight, vec![]));
+                let seven = pull(7, "seven", "old", true);
+                g.others.insert(7, (seven, vec![]));
+            }
+            assert_eq!(r.rule_in("shop", ANAS).await, None, "nobody's yet");
+            let has = |g: &mut crate::replay_git::Git| {
+                g.others.get_mut(&7).unwrap().1.push(anas_commit());
+            };
+            has(&mut r.git.lock().unwrap());
+            let own = r.rule_in("shop", ANAS).await.unwrap_or_default();
+            assert!(own.contains("someone other than ana-moreau"), "{own}");
+            assert_eq!(r.rule_in("shop", "devon-li").await, None);
+        });
+    }
+
+    /// Somebody squashed another pull request into this one's branch.
+    #[test]
+    fn work_merged_into_the_branch_is_its_persons() {
+        deep(|| async {
+            let r = the_clouds_pull_request().await;
+            let on = [
+                ("team_repo", json!(format!("{TEAM}#fernway/shop"))),
+                ("pr_number", json!(10)),
+            ];
+            has_another_run(&r, "01TEN", &on);
+            marks(&r, "01TEN").await;
+            {
+                let mut g = r.git.lock().unwrap();
+                let into = g.pull.as_ref().unwrap().branch.clone();
+                let ten = pull(10, "coderhelm/n-10", &into, true);
+                g.others.insert(10, (ten, vec![]));
+            }
+            r.needs_somebody_else_in("shop", "merged into it").await;
+        });
+    }
+
+    /// A person's release: Ana's work went into Devon's branch, and that one
+    /// into the release's, as one of a few or of very many. What reached the
+    /// base before is no part of it.
+    #[test]
+    fn a_release_names_everybody_or_leaves_the_merge_to_a_person() {
+        // How many merged into it, whether they are found among its commits,
+        // and how many reached the base before.
+        for (now, found, before) in [(5, false, 0), (36, true, 0), (2, true, 40)] {
+            deep(move || async move {
+                let r = the_clouds_pull_request().await;
+                {
+                    let mut g = r.git.lock().unwrap();
+                    let of = |n: u64| {
+                        json!({"sha": format!("m-{n}"), "author": {"login": "devon-li"},
+                            "committer": {"login": "web-flow"},
+                            "commit": {"message": "Merge", "author": {"name": "Devon Li"}}})
+                    };
+                    g.on_main = (100..100 + before).map(|n| format!("m-{n}")).collect();
+                    let mut add = |n: u64, head: &str, base: &str, commits| {
+                        let one = pull(n, head, base, n != 60);
+                        g.others.insert(n, (one, commits));
+                    };
+                    let into = 10..10 + now;
+                    let brings = if found { into.clone() } else { 0..0 };
+                    add(60, "develop", "main", brings.map(of).collect());
+                    // Its number is one the others don't have.
+                    add(99, "anas", "devons", vec![anas_commit()]);
+                    add(10, "devons", "develop", vec![]);
+                    for n in into.skip(1).chain(100..100 + before) {
+                        add(n, &format!("n-{n}"), "develop", vec![]);
+                    }
+                }
+                let on = ("fernway", "shop", 60);
+                for approved in [&[][..], &[ANAS.to_string()][..]] {
+                    let gh = r.github();
+                    let said = merge_rule::check(&r.state, &gh, TEAM, on, approved, true);
+                    let line = said.await.unwrap().waits.unwrap_or_default();
+                    let says = if now > 30 {
+                        "a person merges this one"
+                    } else {
+                        "someone other than ana-moreau"
+                    };
+                    assert!(line.contains(says), "{now} {before} {approved:?}: {line}");
+                }
+            });
+        }
+    }
+
+    /// A person's pull request with a commit from Ana's machine and no run.
+    #[test]
+    fn a_machines_commit_is_named_where_no_run_is() {
+        deep(|| async {
+            let r = the_clouds_pull_request().await;
+            let one = (pull(60, "own", "main", false), vec![anas_commit()]);
+            r.git.lock().unwrap().others.insert(60, one);
+            let (on, by) = (("fernway", "shop", 60), [ANAS.to_string()]);
+            let said = merge_rule::check(&r.state, &r.github(), TEAM, on, &by, true).await;
+            let line = said.unwrap().waits.unwrap_or_default();
+            assert!(line.contains("someone other than ana-moreau"), "{line}");
+        });
+    }
+
+    /// Whatever a person's pull request waits for takes it out of the queue,
+    /// with the team's approval setting on and off.
+    #[test]
+    fn a_queued_pull_request_that_waits_leaves_the_queue() {
+        for (approval, objects) in [(false, true), (true, true), (false, false)] {
+            deep(move || async move {
+                let r = ready_to_merge().await;
+                {
+                    let mut g = r.git.lock().unwrap();
+                    g.queue = Some(false);
+                    g.opened_by = Some("devon-li");
+                    g.approved_by = vec!["eli-park"];
+                }
+                let queued = || r.git.lock().unwrap().queue;
+                let what = || format!("{approval} {objects}: {}", r.gate_says());
+                r.merge_gate_with(approval).await;
+                assert_eq!(queued(), Some(true), "{}", what());
+                if objects {
+                    r.git.lock().unwrap().objects = Some("mia-ros");
+                } else {
+                    // Ana's machine works on a follow-up.
+                    let work = common::local_runs::store::Work {
+                        team_id: TEAM.into(),
+                        person_id: ANA.into(),
+                        run_id: r.run.clone(),
+                        round: 2,
+                        state: "claimed".into(),
+                        follow_up: true,
+                        ..Default::default()
+                    };
+                    r.tables().put_work(&work).await.unwrap();
+                }
+                r.merge_gate_with(approval).await;
+                assert_eq!(queued(), Some(false), "{}", what());
+            });
+        }
+    }
+
+    /// The queue took it, and writing that down failed.
+    #[test]
+    fn a_pull_request_leaves_the_queue_also_when_adding_it_wasnt_written_down() {
+        deep(|| async {
+            let r = ready_to_merge().await;
+            {
+                let mut g = r.git.lock().unwrap();
+                g.queue = Some(false);
+                g.approved_by = vec!["devon-li"];
+            }
+            r.aws.store.fail_updates_of("settings", "queue_head");
+            r.merge_gate().await;
+            assert_eq!(r.git.lock().unwrap().queue, Some(true), "{}", r.gate_says());
+            r.aws.store.works_again();
+            r.git.lock().unwrap().approved_by = vec![];
+            r.merge_gate().await;
+            assert_eq!(
+                r.git.lock().unwrap().queue,
+                Some(false),
+                "{}",
+                r.gate_says()
+            );
+        });
+    }
+
+    /// Who can write is asked again right before the merge.
+    #[test]
+    fn the_merge_asks_again_who_can_write() {
+        use crate::passes::review_actions::fetch_approvals;
+        deep(|| async {
+            let r = ready_to_merge().await;
+            r.git.lock().unwrap().approved_by = vec!["devon-li"];
+            let (gh, head) = (r.github(), r.git.lock().unwrap().head());
+            let a = fetch_approvals(&gh, "fernway", "shop", 1, &head)
+                .await
+                .unwrap();
+            assert_eq!(a.approved_by, ["devon-li"]);
+            r.git.lock().unwrap().only_read = vec!["devon-li"];
+            let merge = gh.merge_pull_request("fernway", "shop", 1, &head, "squash", None, &[]);
+            let said = merge.await.unwrap();
+            assert!(matches!(said, MergeOutcome::NeedsPerson), "{said:?}");
+            let said = gh
+                .enqueue_pull_request("fernway", "shop", 1, &head, &[])
+                .await;
+            let said = said.unwrap();
+            assert!(matches!(said, MergeOutcome::NeedsPerson), "{said:?}");
+        });
+    }
+
+    /// The machine's work is on its pull request, and CI passed.
+    async fn ready_to_merge() -> Replay {
+        let mut r = Replay::new().await;
+        r.reach_the_code().await;
+        r.machine_sends(1, NOTED, Some(all_passed())).await;
+        r.go_on().await;
+        r.git.lock().unwrap().ci = Some("success");
+        r.go_on().await;
+        r.git.lock().unwrap().pull.as_mut().unwrap().draft = false;
+        r
+    }
+
+    /// Each approval counts for the commit it was given on: somebody else's
+    /// of an earlier one says nothing of what came since, and still counts
+    /// when only the base came in.
+    #[test]
+    fn an_approval_is_of_what_its_person_saw() {
+        for (newer_work, merges) in [(true, false), (false, true)] {
+            deep(move || async move {
+                let r = ready_to_merge().await;
+                {
+                    let mut g = r.git.lock().unwrap();
+                    let seen = g.head();
+                    let branch = g.pull.as_ref().unwrap().branch.clone();
+                    g.approved_before = vec![("devon-li", seen)];
+                    g.approved_by = vec![ANAS];
+                    if newer_work {
+                        let more = ("src/cart/more.ts", "export const more = 1;\n");
+                        g.coderhelm_writes(&branch, more, "SHOP-42: More");
+                    }
+                    g.main_moves("README.md", "Moved\n");
+                }
+                let github = r.github();
+                let branch = r.row()["branch"].as_str().unwrap().to_string();
+                let brought = github.merge_branch("fernway", "shop", &branch, "main", "Merge main");
+                assert!(brought.await.unwrap());
+                r.merge_gate().await;
+                assert_eq!(r.merged(), merges, "{}", r.whole_story());
+            });
+        }
+    }
+
+    /// Neither the merge nor the queue takes the yes of whose machine it was.
+    #[test]
+    fn the_merge_call_and_the_queue_ask_for_somebody_else() {
+        deep(|| async {
+            let r = ready_to_merge().await;
+            r.git.lock().unwrap().approved_by = vec![ANAS];
+            let head = r.git.lock().unwrap().head();
+            let (gh, hers) = (r.github(), [ANAS.to_string()]);
+            let merge = gh.merge_pull_request("fernway", "shop", 1, &head, "squash", None, &hers);
+            let said = merge.await.unwrap();
+            assert!(matches!(said, MergeOutcome::NeedsPerson), "{said:?}");
+            let queue = gh.enqueue_pull_request("fernway", "shop", 1, &head, &hers);
+            let said = queue.await.unwrap();
+            assert!(matches!(said, MergeOutcome::NeedsPerson), "{said:?}");
+        });
+    }
+
+    /// Somebody else's yes that is taken back while the gate works is gone.
+    #[test]
+    fn an_approval_taken_back_meanwhile_merges_nothing() {
+        for reads in 1..=3 {
+            deep(move || async move {
+                let r = ready_to_merge().await;
+                {
+                    let mut g = r.git.lock().unwrap();
+                    g.approved_by = vec!["devon-li"];
+                    g.approvals_change = Some((reads, ANAS));
+                }
+                r.merge_gate().await;
+                let left = r.git.lock().unwrap().approvals_change;
+                assert!(left.is_some_and(|(n, _)| n == 0), "{left:?}");
+                assert!(!r.merged(), "after {reads}: {}", r.whole_story());
+            });
+        }
+    }
+
+    /// Retry makes a new run of the ticket, which goes on from the branch.
+    #[test]
+    fn a_retry_keeps_whose_work_it_goes_on_from() {
+        deep(|| async {
+            let mut r = Replay::first_round_landed().await;
+            let first = r.run.clone();
+            r.retries("failed").await;
+            assert_ne!(r.run, first);
+            let t = r.tables();
+            let rec = t.run_local(TEAM, &r.run).await.unwrap().unwrap();
+            assert_eq!(rec.wrote.people, [ANA], "{}", r.whole_story());
+        });
+    }
+
+    /// The mark is there before the work is on any branch, and without it the
+    /// work isn't put there.
+    #[test]
+    fn work_that_cant_be_marked_goes_on_no_branch() {
+        deep(|| async {
+            let r = Replay::new().await;
+            let t = r.tables();
+            assert!(theirs::mark(&t, (TEAM, "no-such-run"), ANA).await.is_err());
+            assert!(theirs::mark(&t, (TEAM, &r.run), " ").await.is_err());
+        });
+    }
+
+    /// The rule never says yes when it couldn't read whose work it is.
+    #[test]
+    fn a_rule_that_cant_read_says_no() {
+        deep(|| async {
+            let r = Replay::first_round_landed().await;
+            r.has_a_pull_request().await;
+            r.git.lock().unwrap().fails_reading_the_pulls_commits = true;
+            let by = ["devon-li".to_string()];
+            let on = ("fernway", "shop", 1);
+            let said = merge_rule::check(&r.state, &r.github(), TEAM, on, &by, true).await;
+            assert!(said.is_err(), "{said:?}");
+            // The team's runs as well.
+            r.git.lock().unwrap().fails_reading_the_pulls_commits = false;
+            r.aws.store.fail_reads("runs", TEAM);
+            let said = merge_rule::check(&r.state, &r.github(), TEAM, on, &by, true).await;
+            assert!(said.is_err(), "the runs: {said:?}");
+        });
+    }
 }

@@ -1855,6 +1855,7 @@ fn a_machine_is_not_asked_to_work_over_a_persons_commit() {
 fn work_is_put_on_a_branch_without_taking_anything_off() {
     use crate::passes::local_run::land::{put_on_branch, Earlier, Put};
     deep(|| async {
+        let marked = crate::passes::local_run::theirs::Marked::without_a_run();
         let r = Shop::left("failed").await;
         let git = r.github();
         let paths = [HERO.to_string()];
@@ -1884,10 +1885,10 @@ fn work_is_put_on_a_branch_without_taking_anything_off() {
 
         // Not read is never "no branch".
         r.git.lock().unwrap().refuses = Some("git/ref/heads/feature/new");
-        let e = put_on_branch(&git, new, &work, Earlier::UpTo(""), &paths).await;
+        let e = put_on_branch(&git, &marked, new, &work, Earlier::UpTo(""), &paths).await;
         assert!(e.unwrap_err().contains("couldn't be read"));
         r.git.lock().unwrap().refuses = None;
-        put_on_branch(&git, new, &work, Earlier::UpTo(""), &paths)
+        put_on_branch(&git, &marked, new, &work, Earlier::UpTo(""), &paths)
             .await
             .unwrap();
         assert_eq!(head("feature/new"), work);
@@ -1902,7 +1903,7 @@ fn work_is_put_on_a_branch_without_taking_anything_off() {
         ] {
             make(branch, was);
             let on = ("fernway", "shop", branch);
-            let put = put_on_branch(&git, on, &work, Earlier::UpTo(offered), &paths);
+            let put = put_on_branch(&git, &marked, on, &work, Earlier::UpTo(offered), &paths);
             let put = put.await.unwrap();
             let now = head(branch);
             assert_eq!(put, Put::InPlace(now.clone()), "{branch}");
@@ -1928,11 +1929,11 @@ fn work_is_put_on_a_branch_without_taking_anything_off() {
         make("feature/e", &theirs);
         let on = ("fernway", "shop", "feature/e");
         r.git.lock().unwrap().refuses = Some("/merges");
-        let e = put_on_branch(&git, on, &work, Earlier::UpTo(&own), &paths).await;
+        let e = put_on_branch(&git, &marked, on, &work, Earlier::UpTo(&own), &paths).await;
         assert!(e.unwrap_err().contains("couldn't be merged"));
         assert_eq!((head("feature/e"), made_for_it()), (theirs.clone(), 0));
         r.git.lock().unwrap().refuses = None;
-        let put = put_on_branch(&git, on, &work, Earlier::UpTo(&own), &paths);
+        let put = put_on_branch(&git, &marked, on, &work, Earlier::UpTo(&own), &paths);
         assert_eq!(put.await.unwrap(), Put::Merged(head("feature/e")));
         assert_eq!(made_for_it(), 0);
         {
@@ -1947,7 +1948,7 @@ fn work_is_put_on_a_branch_without_taking_anything_off() {
         // CoderHelm's own too, but not what the round was offered on.
         make("feature/c", &own);
         let on = ("fernway", "shop", "feature/c");
-        let e = put_on_branch(&git, on, &work, Earlier::UpTo(&base), &paths).await;
+        let e = put_on_branch(&git, &marked, on, &work, Earlier::UpTo(&base), &paths).await;
         assert!(e.unwrap_err().contains("didn't expect"));
         assert_eq!((head("feature/c"), made_for_it()), (own, 0));
 
@@ -1955,7 +1956,7 @@ fn work_is_put_on_a_branch_without_taking_anything_off() {
         // rewritten since: only the new work is in its files.
         make("feature/f", &theirs);
         let on = ("fernway", "shop", "feature/f");
-        let put = put_on_branch(&git, on, &work, Earlier::All, &paths);
+        let put = put_on_branch(&git, &marked, on, &work, Earlier::All, &paths);
         assert_eq!(put.await.unwrap(), Put::InPlace(head("feature/f")));
         assert_eq!(r.git.lock().unwrap().read("feature/f", BANNER), None);
 

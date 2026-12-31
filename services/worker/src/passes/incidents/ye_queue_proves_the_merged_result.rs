@@ -46,7 +46,7 @@ fn an_approved_green_pull_request_goes_to_the_queue_never_gets_the_base_merged_i
     // in, never resolves a conflict on the branch, never calls the merge
     // endpoint.
     let queue = fn_src(gate_src(), "async fn through_queue(");
-    assert!(queue.contains(".enqueue_pull_request(owner, repo, msg.pr_number, &msg.head_sha)"));
+    assert!(queue.contains(".enqueue_pull_request(owner, repo, msg.pr_number, &msg.head_sha,"));
     for never in [
         "keep_current(",
         "bring_base_in(",
