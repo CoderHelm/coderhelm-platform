@@ -164,6 +164,9 @@ pub mod run_waits;
 pub mod run_wake;
 pub mod scorecard;
 pub mod search;
+pub mod second_team;
+#[cfg(test)]
+mod second_team_flows;
 pub mod security;
 pub mod setup;
 pub mod setup_checks;

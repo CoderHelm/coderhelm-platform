@@ -19,23 +19,23 @@ use crate::fake_aws::{self, Fake};
 use crate::middleware::auth::SESSION_TTL_SECS;
 use crate::AppState;
 
-const TEAM: &str = "TEAM#dana";
-const USER: &str = "USER#Google_1";
-const GITHUB_ID: u64 = 777;
-const WHO: GithubWho = GithubWho {
+pub(super) const TEAM: &str = "TEAM#dana";
+pub(super) const USER: &str = "USER#Google_1";
+pub(super) const GITHUB_ID: u64 = 777;
+pub(super) const WHO: GithubWho = GithubWho {
     id: GITHUB_ID,
     login: "dana",
     proof: Proof::Runs(&[30]),
 };
 
-struct World {
-    f: Fake,
-    state: Arc<AppState>,
+pub(super) struct World {
+    pub(super) f: Fake,
+    pub(super) state: Arc<AppState>,
 }
 
 /// Dana signed up with Google, so their record has no GitHub account yet, and
 /// their team no installation.
-async fn world() -> World {
+pub(super) async fn world() -> World {
     let f = fake_aws::start().await;
     let mut state = fake_aws::state_all_tables(&f.url);
     {
@@ -51,7 +51,7 @@ async fn world() -> World {
 }
 
 impl World {
-    fn team(&self, team: &str, installation: Option<(u64, &str)>) {
+    pub(super) fn team(&self, team: &str, installation: Option<(u64, &str)>) {
         let mut own = vec![("team_id", json!(team)), ("sk", json!("META"))];
         let mut main = vec![("pk", json!(team)), ("sk", json!("META"))];
         if let Some((id, org)) = installation {
@@ -65,7 +65,7 @@ impl World {
         self.f.store.put("main", &main);
     }
 
-    fn member(&self, team: &str, user: &str, role: &str, github: Option<u64>) {
+    pub(super) fn member(&self, team: &str, user: &str, role: &str, github: Option<u64>) {
         let mut row = vec![
             ("pk", json!(team)),
             ("sk", json!(user)),
@@ -83,7 +83,7 @@ impl World {
         self.f.store.put("users", &row);
     }
 
-    fn repo(&self, team: &str, name: &str, on: bool) {
+    pub(super) fn repo(&self, team: &str, name: &str, on: bool) {
         self.f.store.put(
             "repos",
             &[
@@ -96,7 +96,7 @@ impl World {
     }
 
     /// The installation on both of the team's records, which always agree.
-    fn installation(&self, team: &str) -> Option<u64> {
+    pub(super) fn installation(&self, team: &str) -> Option<u64> {
         let rows = self.f.store.rows("teams");
         let own = rows.iter().find(|r| r["team_id"] == team).unwrap();
         let main = self.f.store.get("main", team, "META").unwrap();
@@ -104,7 +104,7 @@ impl World {
         own["github_installation_id"].as_u64()
     }
 
-    fn repos(&self, team: &str) -> Vec<String> {
+    pub(super) fn repos(&self, team: &str) -> Vec<String> {
         let rows = self.f.store.items("repos", team);
         rows.iter()
             .map(|r| r["repo_name"].as_str().unwrap().to_string())
@@ -132,7 +132,7 @@ impl World {
         .await
     }
 
-    fn session(&self, role: &str) -> String {
+    pub(super) fn session(&self, role: &str) -> String {
         jwt::create_session_token(
             USER,
             TEAM,
@@ -146,7 +146,7 @@ impl World {
         .unwrap()
     }
 
-    async fn start(&self, uri: &str, session: &str) -> axum::response::Response {
+    pub(super) async fn start(&self, uri: &str, session: &str) -> axum::response::Response {
         let mut b = Request::builder()
             .uri(uri)
             .header("x-forwarded-for", "203.0.113.9");
@@ -162,7 +162,7 @@ impl World {
             .unwrap()
     }
 
-    async fn installs(&self, id: u64, account: &str, by: u64) -> Option<String> {
+    pub(super) async fn installs(&self, id: u64, account: &str, by: u64) -> Option<String> {
         link_for_sender(&self.state, "installation", &installed(id, account, by), id).await
     }
 }
@@ -175,7 +175,7 @@ fn installed(id: u64, account: &str, by: u64) -> Value {
     })
 }
 
-fn location(res: &axum::response::Response) -> String {
+pub(super) fn location(res: &axum::response::Response) -> String {
     let l = res.headers().get(header::LOCATION);
     l.map(|v| v.to_str().unwrap().to_string())
         .unwrap_or_default()
@@ -183,7 +183,7 @@ fn location(res: &axum::response::Response) -> String {
 
 /// The cookies the browser sends when GitHub's page sends the person back:
 /// those set `SameSite=Lax`, never the session (`SameSite=Strict`).
-fn sent_from_github(res: &axum::response::Response) -> HeaderMap {
+pub(super) fn sent_from_github(res: &axum::response::Response) -> HeaderMap {
     let set: Vec<String> = res
         .headers()
         .get_all(header::SET_COOKIE)
@@ -200,7 +200,7 @@ fn sent_from_github(res: &axum::response::Response) -> HeaderMap {
     h
 }
 
-fn state_of(res: &axum::response::Response) -> String {
+pub(super) fn state_of(res: &axum::response::Response) -> String {
     let to = url::Url::parse(&location(res)).unwrap();
     let s = to.query_pairs().find(|(k, _)| k == "state").unwrap();
     s.1.to_string()
@@ -258,9 +258,8 @@ async fn a_sign_in_stays_a_sign_in_and_a_connect_never_becomes_one() {
     );
 }
 
-/// The app installed from anywhere, on the person's own account and then on
-/// their organization: each time it is enough, and the team ends on the one
-/// they installed last.
+/// The app installed from anywhere is enough for a team without an account,
+/// and for the account the team has. It never swaps one account for another.
 #[tokio::test]
 async fn installing_the_app_connects_it_to_the_installers_team() {
     let w = world().await;
@@ -271,16 +270,20 @@ async fn installing_the_app_connects_it_to_the_installers_team() {
     );
     assert_eq!(w.installation(TEAM), Some(10));
     w.repo(TEAM, "dana/notes", false);
+    // The same account installed again takes the old installation's place.
     assert_eq!(
-        w.installs(30, "acme", GITHUB_ID).await.as_deref(),
+        w.installs(11, "Dana", GITHUB_ID).await.as_deref(),
         Some(TEAM)
     );
-    assert_eq!(w.installation(TEAM), Some(30));
-    assert!(w.repos(TEAM).is_empty(), "the old account's list is gone");
-    // At work now: another install never takes it away.
-    w.repo(TEAM, "acme/web", true);
-    assert_eq!(w.installs(40, "side", GITHUB_ID).await, None);
-    assert_eq!(w.installation(TEAM), Some(30));
+    assert_eq!(w.installation(TEAM), Some(11));
+    // Another account never does: they are asked about a team for it.
+    assert_eq!(w.installs(30, "acme", GITHUB_ID).await, None);
+    assert_eq!(w.installation(TEAM), Some(11));
+    assert_eq!(w.repos(TEAM), ["dana/notes"]);
+    // At work: no install takes it away.
+    w.repo(TEAM, "dana/notes", true);
+    assert_eq!(w.installs(12, "dana", GITHUB_ID).await, None);
+    assert_eq!(w.installation(TEAM), Some(11));
 }
 
 /// Access given later to an installation nobody has is enough too: it is how
@@ -427,7 +430,7 @@ async fn the_page_is_told_the_truth_when_nothing_was_connected() {
     };
     let w = world().await;
     assert_eq!(said(&w, "owner", vec![]).await, "none_visible");
-    w.f.store.fail_updates_of("teams", "github_installation_id");
+    w.f.store.cancel_transactions();
     assert_eq!(said(&w, "owner", seen_acme().to_vec()).await, "server");
     let w = world().await;
     w.team(TEAM, Some((10, "dana")));

@@ -1,4 +1,5 @@
 use super::installation_link::{GithubWho, Proof};
+use super::second_team::{self, Offer};
 use axum::{
     extract::{Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -41,6 +42,8 @@ use std::collections::HashMap;
 ///      co-owner invited into a real team, for email/Cognito users).
 ///   3. else any active membership (their personal team).
 ///
+/// A team they made for another GitHub account comes after all of these.
+///
 /// Returns `None` when the user has no team yet (first login → create personal).
 fn select_session_team<'a>(
     items: &'a [HashMap<String, AttributeValue>],
@@ -56,14 +59,19 @@ fn select_session_team<'a>(
             .unwrap_or(false)
             && sval(it, "status").map(|s| s != "invited").unwrap_or(true)
     };
+    // A team they made for another GitHub account is one they switch to.
+    let first = |it: &HashMap<String, AttributeValue>| {
+        usable(it) && !super::second_team::made_on_purpose(it)
+    };
     items
         .iter()
-        .find(|it| usable(it) && sval(it, "role").as_deref() != Some("owner"))
+        .find(|it| first(it) && sval(it, "role").as_deref() != Some("owner"))
         .or_else(|| {
             items
                 .iter()
-                .find(|it| usable(it) && sval(it, "pk").as_deref() != Some(personal.as_str()))
+                .find(|it| first(it) && sval(it, "pk").as_deref() != Some(personal.as_str()))
         })
+        .or_else(|| items.iter().find(|it| first(it)))
         .or_else(|| items.iter().find(|it| usable(it)))
 }
 
@@ -2198,6 +2206,7 @@ pub(crate) fn add_intent_cookie(
     {
         if i.purpose == link_intent::Purpose::TeamLink {
             i.installation = q.installation_id.as_deref().and_then(|v| v.parse().ok());
+            i.another = q.another.as_deref() == Some("1");
         }
         if i.purpose.needs_session() {
             i.session = extract_cookie(cookie_header(headers), "__Host-coderhelm_session")
@@ -2323,6 +2332,9 @@ pub struct GithubLoginQuery {
     /// The installation a `team_link` is for.
     #[serde(default)]
     pub installation_id: Option<String>,
+    /// `1`: a `team_link` for an account other than the team's own.
+    #[serde(default)]
+    pub another: Option<String>,
 }
 
 /// Whether a first GitHub sign-in may join `team` as a reader: the team lets
@@ -2985,36 +2997,48 @@ pub(crate) async fn connect_team(
             .await
             .redirect(P, common::public_urls::app_url(&state.config.stage)));
     }
-    if let Err(e) = state
-        .dynamo
-        .update_item()
-        .table_name(&state.config.users_table_name)
-        .key("pk", attr_s(&claims.team_id))
-        .key("sk", attr_s(&claims.sub))
-        .update_expression(
-            "SET github_id = :gid, github_login = :gl, \
-             gsi1pk = :g1pk, gsi1sk = :g1sk, updated_at = :now",
-        )
-        .expression_attribute_values(":gid", attr_n(who.id))
-        .expression_attribute_values(":gl", attr_s(who.login))
-        .expression_attribute_values(":g1pk", attr_s(&format!("GHUSER#{}", who.id)))
-        .expression_attribute_values(":g1sk", attr_s(&claims.team_id))
-        .expression_attribute_values(":now", attr_s(&chrono::Utc::now().to_rfc3339()))
-        .send()
-        .await
-    {
-        warn!(team_id = %claims.team_id, error = %common::run_fail::error_text(&e), "GitHub account not stored on the member's record");
-    }
-
     // Linking changes the whole team, so it takes an admin, as it does in the
     // dashboard. This is the verified way in: GitHub just listed the
     // installation for this person's own token.
-    let outcome = if visible.is_empty() {
-        "none_visible"
-    } else if !may_link_for_role(&claims.role) {
-        "not_admin"
-    } else {
-        super::installation_link::link_one_of(
+    // Another account of theirs gets a team of its own, once they say so.
+    let mut choice = None;
+    let offered = second_team::offer(state, &claims, trip, who, visible).await;
+    // Who they are on this team changes only when it is this team they
+    // connect: another account may be another GitHub login of theirs.
+    let mut login = claims.github_login.clone();
+    if matches!(offered, Offer::Connect) {
+        login = Some(who.login.to_string());
+        if let Err(e) = state
+            .dynamo
+            .update_item()
+            .table_name(&state.config.users_table_name)
+            .key("pk", attr_s(&claims.team_id))
+            .key("sk", attr_s(&claims.sub))
+            .update_expression(
+                "SET github_id = :gid, github_login = :gl, \
+             gsi1pk = :g1pk, gsi1sk = :g1sk, updated_at = :now",
+            )
+            .expression_attribute_values(":gid", attr_n(who.id))
+            .expression_attribute_values(":gl", attr_s(who.login))
+            .expression_attribute_values(":g1pk", attr_s(&format!("GHUSER#{}", who.id)))
+            .expression_attribute_values(":g1sk", attr_s(&claims.team_id))
+            .expression_attribute_values(":now", attr_s(&chrono::Utc::now().to_rfc3339()))
+            .send()
+            .await
+        {
+            warn!(team_id = %claims.team_id, error = %common::run_fail::error_text(&e), "GitHub account not stored on the member's record");
+        }
+    }
+    let outcome = match offered {
+        Offer::Say(word) => word,
+        Offer::Ask(cookie) => {
+            choice = Some(cookie);
+            "choose_team"
+        }
+        Offer::Install => "install",
+        Offer::Connect if visible.is_empty() => "none_visible",
+        Offer::Connect if !may_link_for_role(&claims.role) => "not_admin",
+        Offer::Connect => super::installation_link::link_one_of(
             state,
             &claims.team_id,
             visible,
@@ -3022,8 +3046,16 @@ pub(crate) async fn connect_team(
             who,
         )
         .await
-        .map_or("none_visible", |l| l.word())
+        .map_or("none_visible", |l| l.word()),
     };
+    // They asked for another account and GitHub shows none of theirs that is
+    // free: the app goes on it first, and GitHub sends them back here.
+    let install = outcome == "install"
+        || (trip.is_some_and(|i| i.another && i.installation.is_none())
+            && matches!(
+                outcome,
+                "none_visible" | "owned_elsewhere" | "own_sign_in" | "not_yours"
+            ));
     info!(team_id = %claims.team_id, github_login = who.login, visible = visible.len(), outcome, "GitHub connected to existing account");
 
     // Re-issue JWT with github_login (keep the user's existing team and how
@@ -3033,7 +3065,7 @@ pub(crate) async fn connect_team(
         &claims.team_id,
         &claims.email,
         &claims.role,
-        Some(who.login),
+        login.as_deref(),
         &existing_proof,
         &state.secrets.jwt_secret,
         SESSION_TTL_SECS,
@@ -3043,11 +3075,27 @@ pub(crate) async fn connect_team(
         common::public_urls::app_url(&state.config.stage),
         trip.and_then(|i| i.return_to.as_deref()),
         link_intent::GITHUB_PAGE,
-        outcome,
+        if install { "none_visible" } else { outcome },
     );
-    let mut resp = session_redirect(P, &token, &back);
+    let slug = match install {
+        true => crate::auth::github_app::app_slug(state).await,
+        false => None,
+    };
+    let to = slug.map_or(back, |slug| {
+        // GitHub hands `another` back with the installation, so the page
+        // still knows what they came for. It decides nothing by itself.
+        let q = super::github::AppInstallQuery {
+            state: Some("another".into()),
+            installation_id: None,
+        };
+        super::github::app_install_url(&slug, &q)
+    });
+    let mut resp = session_redirect(P, &token, &to);
     resp.headers_mut()
         .append(header::SET_COOKIE, link_intent::clear_cookie());
+    if let Some(cookie) = choice {
+        resp.headers_mut().append(header::SET_COOKIE, cookie);
+    }
     Ok(resp)
 }
 
@@ -3338,7 +3386,23 @@ pub(crate) fn github_landing(
     };
 
     if !self_hosted {
-        let pick = select_session_team(by_github, github_id)
+        // A team made for another GitHub account comes after the others, also
+        // when only their email leads there; a record that has another GitHub
+        // account isn't this sign-in's.
+        let not_made = |all: &[HashMap<String, AttributeValue>], theirs: bool| {
+            let mut some = all.to_vec();
+            some.retain(|i| {
+                let gh = gh_of(i);
+                !super::second_team::made_on_purpose(i)
+                    && (!theirs || gh.is_empty() || gh == github_id)
+            });
+            some
+        };
+        let own = not_made(by_github, false);
+        let mail = not_made(by_email, !by_github.is_empty());
+        let pick = select_session_team(&own, github_id)
+            .or_else(|| select_session_team(&mail, github_id))
+            .or_else(|| select_session_team(by_github, github_id))
             .or_else(|| select_session_team(by_email, github_id))
             .cloned();
         return landing(pick);
@@ -4200,6 +4264,53 @@ mod team_select_tests {
     #[test]
     fn no_team_yet_returns_none() {
         assert!(select_session_team(&[], "abc").is_none());
+    }
+
+    /// A team made for another GitHub account never changes where a sign-in
+    /// lands, unless it is the only one left.
+    #[test]
+    fn a_sign_in_lands_on_a_team_made_on_purpose_only_when_it_is_the_last() {
+        let attr_s = |v: &str| AttributeValue::S(v.to_string());
+        let rec = |team: &str, role: &str, made: bool| -> HashMap<String, AttributeValue> {
+            HashMap::from([
+                ("pk".to_string(), attr_s(team)),
+                ("sk".to_string(), attr_s("USER#abc")),
+                ("role".to_string(), attr_s(role)),
+                (
+                    crate::routes::second_team::MADE.to_string(),
+                    AttributeValue::Bool(made),
+                ),
+            ])
+        };
+        let made = rec("TEAM#01new", "owner", true);
+        for own in [
+            rec("TEAM#abc", "owner", false),
+            rec("TEAM#zz", "owner", false),
+            rec("TEAM#work", "member", false),
+        ] {
+            let items = [made.clone(), own.clone()];
+            let picked = select_session_team(&items, "abc").unwrap();
+            assert_eq!(picked["pk"], own["pk"]);
+        }
+        let only = [made.clone()];
+        assert_eq!(select_session_team(&only, "abc").unwrap()["pk"], made["pk"]);
+
+        // By GitHub, when only their email leads to the team they had: that
+        // one, unless it is another GitHub login's.
+        let gh = |mut r: HashMap<String, AttributeValue>, id: &str| {
+            r.insert("github_id".into(), AttributeValue::N(id.into()));
+            r
+        };
+        let made = gh(made, "7");
+        let own = rec("TEAM#zz", "owner", false);
+        let lands = |own: HashMap<String, AttributeValue>| {
+            let by_email = [made.clone(), own];
+            let got = super::github_landing(&by_email[..1], &by_email, "7", false, None);
+            got.record.unwrap()["pk"].as_s().unwrap().clone()
+        };
+        assert_eq!(lands(own.clone()), "TEAM#zz");
+        assert_eq!(lands(gh(own.clone(), "7")), "TEAM#zz");
+        assert_eq!(lands(gh(own, "8")), "TEAM#01new");
     }
 }
 
