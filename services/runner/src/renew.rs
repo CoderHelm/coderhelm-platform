@@ -11,11 +11,12 @@
 //! It gets the refused token on its standard input and hands back the new
 //! one through a pipe: neither is ever on a command line or in a log.
 
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use runner_api::enrol::Tokens;
 use runner_api::poll::WipeReason;
@@ -42,10 +43,17 @@ pub fn apart() {
 }
 
 /// An access token and when it is no good any more, a Unix time.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Access {
     pub token: String,
     pub until: i64,
+}
+
+/// Without the token, which belongs in no log.
+impl std::fmt::Debug for Access {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Access until {}", self.until)
+    }
 }
 
 impl Access {
@@ -71,9 +79,10 @@ impl Access {
         }
     }
 
-    /// The saved one, if it is `device`'s at `server`.
-    pub fn kept(device: &str, server: &str) -> Option<Access> {
-        let line = keystore::get(keystore::ACCESS)?;
+    /// The saved one, if it is `device`'s at `server` and the store says so
+    /// within `limit`.
+    pub fn kept(device: &str, server: &str, limit: Duration) -> Option<Access> {
+        let line = keystore::try_get_within(keystore::ACCESS, limit).ok()??;
         let parts: Vec<&str> = line.split(' ').collect();
         let [until, d, s, token] = parts[..] else {
             return None;
@@ -162,6 +171,11 @@ pub(crate) fn ask(device: &str, stale: Option<&str>) -> Option<Result<Access, Ap
 /// `coderhelm __renew <device>`: what [`ask`] starts.
 pub fn cmd(args: &[String]) -> i32 {
     let mut out = std::io::stdout();
+    // Its answer is a secret for the command that started it.
+    if out.is_terminal() {
+        eprintln!("CoderHelm runs this by itself.");
+        return 2;
+    }
     let _ = writeln!(out, "{HERE}");
     let _ = out.flush();
     // SAFETY: getppid has no preconditions.

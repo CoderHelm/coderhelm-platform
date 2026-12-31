@@ -21,7 +21,8 @@ pub fn wipe(reason: &str, everything: bool) {
     log::event("wipe", &[("reason", reason)]);
     // After a refresh that is still under way, so it doesn't save its token
     // once this is done; a wipe never waits long for it.
-    let _turn = crate::signin::take(std::time::Duration::from_secs(5));
+    let turn = crate::signin::take(std::time::Duration::from_secs(5));
+    let alone = matches!(turn, Ok(Some(_)));
     // Everything goes, a copy a person took over too: the machine lost its
     // access, or they said yes to it (`cli::uninstall`). Only making room
     // for another sign-in leaves those (`crate::owner`).
@@ -49,14 +50,16 @@ pub fn wipe(reason: &str, everything: bool) {
     ] {
         remove(&d);
     }
-    keystore::delete(keystore::REFRESH);
-    keystore::delete(keystore::ACCESS);
+    forget_signin();
     keystore::delete(keystore::BUFFER_KEY);
     // The person's own dev database: its connection and the query log.
     keystore::delete(crate::mydb::KEY);
     home::remove(&crate::mydb::QueryLog::default_path());
     if everything {
         remove(&home::root());
+        if !alone {
+            forget_signin();
+        }
         return;
     }
     home::remove(&home::state_dir().join("askpass.sh"));
@@ -74,6 +77,16 @@ pub fn wipe(reason: &str, everything: bool) {
         ..Default::default()
     };
     let _ = c.save();
+    // A refresh it didn't wait for may have saved its tokens just before the
+    // settings said that there is no machine any more.
+    if !alone {
+        forget_signin();
+    }
+}
+
+fn forget_signin() {
+    keystore::delete(keystore::REFRESH);
+    keystore::delete(keystore::ACCESS);
 }
 
 #[cfg(test)]

@@ -850,8 +850,17 @@ pub fn cmd_say_json(args: &[String]) -> i32 {
     };
     let run = match run_of(key.trim()) {
         Ok(r) => r,
+        // The words on standard error are there already.
         Err(code) => {
-            println!("{}", json!({ "version": 1, "done": false }));
+            let why = match code {
+                4 => no_run(key.trim()).0,
+                3 => "CoderHelm couldn't be asked which run that is. Nothing was sent.".into(),
+                _ => "That doesn't name one run. Nothing was sent.".into(),
+            };
+            println!(
+                "{}",
+                json!({ "version": 1, "done": false, "error": text(&why) })
+            );
             return code;
         }
     };

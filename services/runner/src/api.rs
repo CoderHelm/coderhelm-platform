@@ -4,7 +4,7 @@
 //! token and the refresh token are in the keystore (`crate::renew`).
 
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::blocking::{Client, Response};
 use runner_api::enrol::{EnrolStart, EnrolStarted, EnrolToken, Refresh, Tokens};
@@ -269,17 +269,28 @@ impl Api {
                 })
             }
         };
+        // Until something is sent the store's tools can be ended, and all of
+        // them together have this long. From the server's answer on nothing
+        // ends them: the new token is saved.
+        let until = Instant::now() + signin::KEYCHAIN;
+        let left = || until.saturating_duration_since(Instant::now());
         // Another program or thread renewed it while this one waited.
-        if let Some(a) = self.held(device_id, stale) {
+        if let Some(a) = self.held(device_id, stale, left()) {
             return Ok(a);
         }
+        // Read only now: the program ahead saved a new one.
+        let mut sent = self.refresh_token(left())?;
+        // Refused or run out: no command takes it again.
+        keystore::delete_within(keystore::ACCESS, left());
         if !wanted() {
             return Err(ApiError::Net("nobody waits for it any more".into()));
         }
-        // Refused or run out: no command takes it again.
-        keystore::delete(keystore::ACCESS);
-        // Read only now: the program ahead saved a new one.
-        let mut sent = self.refresh_token()?;
+        // A renewal goes on only for the machine this Mac is connected as.
+        match still(device_id) {
+            Ok(true) => {}
+            Ok(false) => return Err(ApiError::NotEnrolled),
+            Err(why) => return Err(ApiError::Net(why)),
+        }
         let mut tries = 0;
         let t: Tokens = loop {
             let r = self.post_open(
@@ -296,7 +307,8 @@ impl Api {
                     tries += 1;
                     let saved = (0..4).find_map(|_| {
                         std::thread::sleep(Duration::from_millis(250));
-                        self.refresh_token().ok().filter(|t| *t != sent)
+                        let again = left().max(Duration::from_secs(2));
+                        self.refresh_token(again).ok().filter(|t| *t != sent)
                     });
                     match saved {
                         Some(t) => sent = t,
@@ -306,6 +318,11 @@ impl Api {
                 r => break r?,
             }
         };
+        // Settings that can't be read name no other machine: the token that
+        // can't be had again is saved.
+        if still(device_id) == Ok(false) {
+            return Err(ApiError::NotEnrolled);
+        }
         let access = self.keep_in_turn(&t).map_err(ApiError::Net)?;
         crate::home::Config::remember_person(device_id, &t.person_id);
         log::event("token_refreshed", &[]);
@@ -314,22 +331,22 @@ impl Api {
 
     /// The access token in memory or, when that one ran out or is `stale`,
     /// the one another command saved.
-    fn held(&self, device_id: &str, stale: Option<&str>) -> Option<Access> {
+    fn held(&self, device_id: &str, stale: Option<&str>, limit: Duration) -> Option<Access> {
         let mine = self.access.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(a) = mine.as_ref().filter(|a| a.good(stale)) {
             return Some(a.clone());
         }
         drop(mine);
-        let a = Access::kept(device_id, &self.server).filter(|a| a.good(stale))?;
+        let a = Access::kept(device_id, &self.server, limit).filter(|a| a.good(stale))?;
         self.hold(Some(a.clone()));
         Some(a)
     }
 
-    /// The refresh token as saved.
-    fn refresh_token(&self) -> Result<String, ApiError> {
+    /// The refresh token as saved, when the store says it within `limit`.
+    fn refresh_token(&self, limit: Duration) -> Result<String, ApiError> {
         // A keychain that can't be read now (locked after a restart) isn't
         // "not enrolled": the poll fails and is tried again, and says why.
-        match keystore::try_get(keystore::REFRESH) {
+        match keystore::try_get_within(keystore::REFRESH, limit) {
             Ok(Some(rt)) => {
                 crate::unknown::set(crate::unknown::Check::Keychain, "", None);
                 Ok(rt)
@@ -355,7 +372,7 @@ impl Api {
 
     /// An access token; a new one when there is none, or only `stale`.
     fn token(&self, device_id: &str, stale: Option<&str>) -> Result<String, ApiError> {
-        if let Some(a) = self.held(device_id, stale) {
+        if let Some(a) = self.held(device_id, stale, signin::KEYCHAIN) {
             return Ok(a.token);
         }
         if device_id.is_empty() {
@@ -586,6 +603,11 @@ impl Api {
         };
         serde_json::from_str(&body).map_err(|_| ApiError::Bad(status))
     }
+}
+
+/// Whether the settings name `device` as this machine now.
+fn still(device: &str) -> Result<bool, String> {
+    home::Config::try_load().map(|c| c.device_id == device)
 }
 
 /// A run id as one URL path segment.

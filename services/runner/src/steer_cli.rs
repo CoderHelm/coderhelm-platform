@@ -1047,8 +1047,11 @@ pub fn cmd_stop(args: &[String]) -> i32 {
 
 /// `coderhelm say <run> "message"`.
 pub fn cmd_say(args: &[String]) -> i32 {
+    // After `--` everything is the message.
+    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let (all, args) = (args, &args[..end]);
     if args.iter().any(|a| a == "--json") {
-        return crate::talk::cmd_say_json(args);
+        return crate::talk::cmd_say_json(all);
     }
     let Some(key) = args.first().filter(|a| !a.starts_with('-')) else {
         eprintln!("Which run? coderhelm say <run> \"Use the existing helper\"");
@@ -1061,6 +1064,7 @@ pub fn cmd_say(args: &[String]) -> i32 {
     let text: Vec<&str> = args[1..]
         .iter()
         .filter(|a| !a.starts_with("--"))
+        .chain(all.iter().skip(end + 1))
         .map(String::as_str)
         .collect();
     let mut out = std::io::stdout();

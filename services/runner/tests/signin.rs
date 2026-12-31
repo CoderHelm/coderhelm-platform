@@ -6,7 +6,8 @@
 //!   twice, so a server that removes a machine for that never has to;
 //! - a command killed while the server gives a new token loses nothing: the
 //!   renewal is finished and saved without it;
-//! - an answer that is lost on the way holds nobody up.
+//! - an answer that is lost on the way holds nobody up;
+//! - a renewal goes on only for the machine this Mac is connected as.
 //!
 //! Invented data only.
 
@@ -180,23 +181,29 @@ impl World {
 
     /// The refresh token in the file keystore; writes `set` first.
     fn saved(&self, set: Option<&str>) -> Option<String> {
+        use coderhelm_runner::keystore;
+        self.stored(|| {
+            if let Some(t) = set {
+                keystore::set(keystore::REFRESH, t).unwrap();
+            }
+            keystore::try_get(keystore::REFRESH).unwrap()
+        })
+    }
+
+    /// `f` with this home's keystore: the environment is every test's.
+    fn stored<T>(&self, f: impl FnOnce() -> T) -> T {
         static ENV: Mutex<()> = Mutex::new(());
         let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
         std::env::set_var("CODERHELM_HOME", self.home.join(".coderhelm"));
         std::env::set_var("CODERHELM_KEYSTORE", "file");
         std::env::set_var("CODERHELM_KEYSTORE_KEY", KEY);
-        use coderhelm_runner::keystore;
-        if let Some(t) = set {
-            keystore::set(keystore::REFRESH, t).unwrap();
-        }
-        keystore::try_get(keystore::REFRESH).unwrap()
+        f()
     }
 
     /// The access token every command shares, as it is saved.
     fn shared(&self) -> String {
-        self.saved(None);
         use coderhelm_runner::keystore;
-        keystore::get(keystore::ACCESS).unwrap_or_default()
+        self.stored(|| keystore::get(keystore::ACCESS).unwrap_or_default())
     }
 
     /// A command that asks the server something.
@@ -318,6 +325,56 @@ fn a_command_killed_while_it_renews_leaves_nothing_half_done() {
     assert!(w.answered(w.runs()));
     let g = w.s.lock().unwrap();
     assert_eq!((g.refreshes, g.replaced_again), (1, 0));
+}
+
+/// The Mac is `device` from now on; empty: none.
+fn now_is(w: &World, device: &str) {
+    let c = serde_json::json!({"server": w.at, "device_id": device, "team_id": "TEAM#l"});
+    let p = w.home.join(".coderhelm/config.json");
+    std::fs::write(p.with_extension("new"), c.to_string()).unwrap();
+    std::fs::rename(p.with_extension("new"), p).unwrap();
+}
+
+/// CoderHelm's data was removed, or the Mac set up anew, while the server
+/// took its time.
+#[test]
+fn a_renewal_that_ends_after_the_mac_was_set_up_anew_saves_nothing() {
+    use coderhelm_runner::keystore;
+    for device in ["", "dev_oak"] {
+        let w = World::new(&format!("anew{device}"));
+        w.s.lock().unwrap().slow = Duration::from_millis(900);
+        let c = w.runs();
+        soon("no refresh came", || w.s.lock().unwrap().took);
+        now_is(&w, device);
+        let there = (!device.is_empty()).then_some("rt_oak");
+        match there {
+            Some(_) => drop(w.saved(there)),
+            None => w.stored(|| keystore::delete(keystore::REFRESH)),
+        }
+        assert!(!w.answered(c));
+        assert_eq!(w.saved(None).as_deref(), there, "{device}");
+        assert_eq!(w.shared(), "");
+    }
+}
+
+/// It waited for its turn, and the Mac is another machine by then: nothing
+/// is sent.
+#[test]
+fn a_renewal_whose_turn_comes_after_a_new_setup_sends_nothing() {
+    use std::os::fd::AsRawFd;
+    let w = World::new("turned");
+    let state = w.home.join(".coderhelm/state");
+    std::fs::create_dir_all(&state).unwrap();
+    let turn = std::fs::File::create(state.join("signin.lock")).unwrap();
+    // SAFETY: flock on a descriptor `turn` owns.
+    assert_eq!(unsafe { libc::flock(turn.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let c = w.runs();
+    std::thread::sleep(Duration::from_millis(900));
+    now_is(&w, "dev_oak");
+    drop(turn);
+    assert!(!w.answered(c));
+    assert_eq!(w.s.lock().unwrap().refreshes, 0);
+    assert_eq!(w.saved(None).as_deref(), Some("rt_0"));
 }
 
 #[test]
