@@ -1500,7 +1500,9 @@ pub fn fix_feedback(findings: &[Finding]) -> String {
          of the record, follow the team's instructions, do the planned task a `Planned work not \
          done` item names (in full: every file the task needs), or change the code so it no longer \
          depends on what you can't prove. When no \
-         connected source can answer, say which source is missing. Then write your `Evidence:` \
+         connected source can answer, say which source is missing. For a file whose log lines, log \
+         levels or counters you change to settle a gap, add a line `Wider than the ticket: <path>: \
+         the proof check asked for it` to your Evidence. Then write your `Evidence:` \
          section again in full.\n\n{}",
         lines.join("\n")
     )
