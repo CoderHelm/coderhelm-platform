@@ -433,7 +433,7 @@ pub(crate) async fn repair(w: &LockWork<'_>, nonce: usize) -> Formatted {
             sandbox: &sandbox,
             node: node.as_deref(),
             deadline: w.deadline,
-            nonce: 900 + nonce,
+            build_no: 900 + nonce,
             message: &message,
         },
         &plan,

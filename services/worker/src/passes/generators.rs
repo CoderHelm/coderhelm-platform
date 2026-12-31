@@ -2221,7 +2221,7 @@ pub(crate) struct LockJob<'a> {
     pub node: Option<&'a str>,
     pub deadline: Option<std::time::Instant>,
     /// The build's number in this run (its S3 key).
-    pub nonce: usize,
+    pub build_no: usize,
     pub message: &'a str,
 }
 
@@ -2289,7 +2289,7 @@ async fn lock_repair(
         .sandbox
         .run_codegen(
             job.run_id,
-            job.nonce,
+            job.build_no,
             &source,
             cmd,
             job.node,
@@ -2346,8 +2346,8 @@ pub(crate) async fn commit_locks(
 /// every lockfile the branch's changes call for is written by its own
 /// package manager in the sandbox and committed on `w.branch`. Says why
 /// when nothing could run; never an error.
-pub(crate) async fn repair_lockfiles(w: &Work<'_>, nonce: usize) -> LockRepair {
-    repair_lockfiles_with(&sandbox_work(w), nonce).await
+pub(crate) async fn repair_lockfiles(w: &Work<'_>, build_no: usize) -> LockRepair {
+    repair_lockfiles_with(&sandbox_work(w), build_no).await
 }
 
 /// What a sandbox build needs of a run: less than a whole [`Work`], so a
@@ -2364,7 +2364,7 @@ pub(crate) struct LockWork<'a> {
 }
 
 /// [`repair_lockfiles`], from the pieces it needs.
-pub(crate) async fn repair_lockfiles_with(w: &LockWork<'_>, nonce: usize) -> LockRepair {
+pub(crate) async fn repair_lockfiles_with(w: &LockWork<'_>, build_no: usize) -> LockRepair {
     let state = w.state;
     if state.config.sandbox_bucket_name.is_empty() || state.config.sandbox_project_name.is_empty() {
         return LockRepair::not_run("no sandbox is set up");
@@ -2375,7 +2375,7 @@ pub(crate) async fn repair_lockfiles_with(w: &LockWork<'_>, nonce: usize) -> Loc
     else {
         return LockRepair::default();
     };
-    write_lockfiles(w, &tools, &cmd, nonce, false).await
+    write_lockfiles(w, &tools, &cmd, build_no, false).await
 }
 
 /// Writes `tools`' lockfiles with their package managers in one sandbox
@@ -2385,7 +2385,7 @@ async fn write_lockfiles(
     w: &LockWork<'_>,
     tools: &[common::upgrade_notes::LockTool],
     cmd: &str,
-    nonce: usize,
+    build_no: usize,
     after_merge: bool,
 ) -> LockRepair {
     let state = w.state;
@@ -2434,7 +2434,7 @@ async fn write_lockfiles(
             sandbox: &sandbox,
             node: node.as_deref(),
             deadline: w.deadline,
-            nonce: 700 + nonce,
+            build_no: 700 + build_no,
             message: &message,
         },
         tools,

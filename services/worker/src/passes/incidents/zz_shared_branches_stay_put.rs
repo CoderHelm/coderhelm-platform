@@ -626,7 +626,7 @@ async fn a_tool_wrote(file: &str, pr: Pr) -> (bool, String) {
             sandbox: &SandboxClient::new(builds, s3, logs, "", ""),
             node: None,
             deadline: None,
-            nonce: 0,
+            build_no: 0,
             message: "Write the lockfile again",
         };
         let built = generators::LockRepair {
