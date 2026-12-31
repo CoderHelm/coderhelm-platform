@@ -175,6 +175,8 @@ pub enum Waiting {
     Settled(String),
 }
 
+const UNREACHED: &str = "CoderHelm couldn't be reached to ask the person, so it's denied for now.";
+
 /// One round's asker, on the MCP bridge.
 pub struct Asker {
     pub api: Arc<Api>,
@@ -259,11 +261,7 @@ impl Asker {
             Ok(a) => a,
             Err(e) => {
                 crate::log::event("ask_failed", &[("run", &self.run_id), ("error", &e.code())]);
-                return (
-                    false,
-                    "CoderHelm couldn't be reached to ask the person, so it's denied for now."
-                        .into(),
-                );
+                return (false, UNREACHED.into());
             }
         };
         let line = ask.line();
@@ -274,7 +272,7 @@ impl Asker {
         );
         waiting(Waiting::Asked(line.clone()));
         let mut until = Instant::now() + self.wait;
-        let mut posted_again = false;
+        let (mut posted_again, mut unreached) = (false, false);
         let mut answer = AskAnswer::Pending;
         while Instant::now() < until {
             if self
@@ -296,10 +294,20 @@ impl Asker {
                 // CoderHelm doesn't have it, so nobody can answer it: it is
                 // asked once more, and not a third time.
                 Err(ApiError::Refused { status: 404, .. } | ApiError::Bad(404)) => {
-                    let again = (!posted_again).then(|| self.put(&post));
-                    let Some(Ok(a)) = again else { break };
+                    if posted_again {
+                        break;
+                    }
                     crate::log::event("ask_again", &[("run", &self.run_id)]);
-                    (ask, posted_again) = (a, true);
+                    match self.put(&post) {
+                        Ok(a) => (ask, posted_again) = (a, true),
+                        Err(e) => {
+                            let code = e.code();
+                            let about = [("run", self.run_id.as_str()), ("error", &code)];
+                            crate::log::event("ask_failed", &about);
+                            unreached = true;
+                            break;
+                        }
+                    }
                     until = Instant::now() + self.wait;
                 }
                 _ => {}
@@ -309,10 +317,15 @@ impl Asker {
             AskAnswer::Once => "allowed once",
             AskAnswer::Always => "allowed for this repository",
             AskAnswer::Deny => "denied",
+            _ if unreached => "CoderHelm couldn't be reached, denied",
             AskAnswer::Expired | AskAnswer::Pending => "no answer in time, denied",
         };
         crate::runlog::write(&self.run_id, "ask", &format!("{line}: {said}"));
         waiting(Waiting::Settled(format!("{line}: {said}")));
+        if unreached {
+            // The person didn't leave it: it isn't counted as unanswered.
+            return (false, UNREACHED.into());
+        }
         if matches!(answer, AskAnswer::Expired | AskAnswer::Pending) {
             self.unanswered.fetch_add(1, Ordering::SeqCst);
         }
@@ -638,7 +651,11 @@ mod tests {
         use std::io::{Read as _, Write as _};
         let _h = crate::home::testenv::home("asks-lost");
         crate::home::ensure().unwrap();
-        for (second, allowed) in [("once", true), ("lost", false)] {
+        for (second, allowed, words) in [
+            ("once", true, ""),
+            ("lost", false, "Nobody answered in time"),
+            ("refused", false, "couldn't be reached"),
+        ] {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let at = format!("http://{}", l.local_addr().unwrap());
             let posts = Arc::new(AtomicUsize::new(0));
@@ -672,10 +689,13 @@ mod tests {
                             "deadline": "2026-12-22T15:10:00Z", "answer": answer})
                     };
                     let (status, a) = if path.ends_with("/asks") {
-                        (
-                            200,
-                            ask(counted.fetch_add(1, Ordering::SeqCst) + 1, "pending"),
-                        )
+                        let n = counted.fetch_add(1, Ordering::SeqCst) + 1;
+                        match second {
+                            "refused" if n > 1 => {
+                                (400, json!({"code": "invalid", "message": "Not now."}))
+                            }
+                            _ => (200, ask(n, "pending")),
+                        }
                     } else if path.ends_with("/a2") && second != "lost" {
                         (200, ask(2, second))
                     } else {
@@ -701,6 +721,10 @@ mod tests {
             let from = Instant::now();
             let (yes, why) = asker.ask_person(AskKind::Command, "pnpm test:e2e".into(), &|_| {});
             assert_eq!(yes, allowed, "{why}");
+            assert!(why.contains(words), "{second}: {why}");
+            // Only one the person left counts towards no more asks.
+            let left = asker.unanswered.load(Ordering::SeqCst);
+            assert_eq!(left, usize::from(second == "lost"));
             assert_eq!(posts.load(Ordering::SeqCst), 2);
             assert!(
                 from.elapsed() < Duration::from_secs(30),

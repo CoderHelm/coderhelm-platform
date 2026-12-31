@@ -578,6 +578,29 @@ async fn an_always_whose_rule_cannot_be_saved_allows_it_once_and_says_so() {
     assert!(set.allowed_commands.is_empty());
 }
 
+/// Not even the note about it can be written: the person still hears that it
+/// was allowed once only.
+#[tokio::test]
+async fn an_always_that_cannot_be_put_right_is_still_told_as_once() {
+    let (f, state) = setup().await;
+    let (_, _, id) = asked(&f, &state, "RUN26", "pnpm test:e2e").await;
+    let first = f.store.stop_object_write("/asks.json");
+    let st = state.clone();
+    let always = tokio::spawn(async move { says(&st, "RUN26", &id, AskAnswer::Always).await });
+    first.came.notified().await;
+    f.store.fail_reads(&state.config.settings_table_name, TEAM);
+    let second = f.store.stop_object_write("/asks.json");
+    first.go.notify_one();
+    second.came.notified().await;
+    f.store.fail_puts(Some("/asks.json"));
+    second.go.notify_one();
+    let (s, a) = always.await.unwrap();
+    f.store.fail_puts(None);
+    f.store.works_again();
+    assert_eq!((s, &a["answer"]), (StatusCode::OK, &"once".into()), "{a}");
+    assert!(a["note"].as_str().unwrap().contains("Allowed once"), "{a}");
+}
+
 #[tokio::test]
 async fn a_new_rule_that_would_not_hold_is_not_saved_and_an_old_one_stays() {
     use super::dash;

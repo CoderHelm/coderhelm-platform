@@ -313,8 +313,8 @@ fn unseen(c: char) -> bool {
         || matches!(c,
             '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
             | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
-            | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
+            | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
 }
 
 /// `s` in one line, with a sign where it had another one, and how many
@@ -428,6 +428,8 @@ mod tests {
         assert_eq!(marks, "npm run tset x (3 characters left out)");
         assert_eq!(subject("npm\u{a0}test"), "npmtest (1 character left out)");
         assert!(!shown_whole(&marks) && !is_cut(&marks));
+        let blank = subject("npm\u{2800}test\u{1d173}");
+        assert_eq!(blank, "npmtest (2 characters left out)");
         let long = subject(&format!("npm test {}\u{200b}", "word ".repeat(200)));
         assert!(long.ends_with(" more characters) (1 character left out)"));
         assert!(is_cut(&long) && !shown_whole(&long));

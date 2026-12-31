@@ -569,10 +569,17 @@ async fn answer(
             None => Ok(Did::Nothing(())),
         }
     });
-    match mended.await {
-        Err(r) => r,
-        Ok(()) if a.learned => no,
-        Ok(()) => ok(a),
+    if mended.await.is_err() {
+        // The run reads "always" and goes on; the person hears what holds.
+        tracing::warn!(
+            run_id,
+            ask_id,
+            "An answer's rule wasn't saved, and neither was the note about it"
+        );
+    }
+    match a.learned {
+        true => no,
+        false => ok(a),
     }
 }
 
