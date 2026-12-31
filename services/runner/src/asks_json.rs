@@ -68,7 +68,7 @@ fn closed(a: &Ask, asks: &[Ask], rows: &[Row], device: &str, now: &str) -> Optio
 
 /// What the person may answer, as the keys of `coderhelm watch` have it.
 fn choices(a: &Ask) -> &'static [&'static str] {
-    match a.can_always {
+    match a.may_always() {
         true => &["once", "always", "deny"],
         false => &["once", "deny"],
     }
@@ -76,6 +76,7 @@ fn choices(a: &Ask) -> &'static [&'static str] {
 
 fn permission(a: &Ask, asks: &[Ask], rows: &[Row], device: &str, now: &str) -> Value {
     let open = closed(a, asks, rows, device, now).is_none();
+    let subject = a.shown();
     let mut v = json!({
         "run_id": a.run_id,
         "id": a.ask_id,
@@ -87,9 +88,12 @@ fn permission(a: &Ask, asks: &[Ask], rows: &[Row], device: &str, now: &str) -> V
             AskKind::Tool => "tool",
             AskKind::Setup => "setup",
         },
-        "subject": text(&a.subject),
+        "subject": text(&subject),
         "choices": if open { choices(a) } else { &[] },
     });
+    if runner_api::asks::is_cut(&subject) {
+        v["cut"] = true.into();
+    }
     let place = if a.device_id == device {
         "here"
     } else {
@@ -314,6 +318,28 @@ mod tests {
             let got = why(more, state).unwrap_or_default();
             assert!(got.contains(words), "{state} {words}: {got}");
         }
+    }
+
+    /// A program reads what the person would: every line of it, and whether
+    /// something isn't there.
+    #[test]
+    fn a_command_is_told_as_it_runs_and_only_a_whole_one_for_good() {
+        let of = |command: &str| {
+            let a = ask(json!({"subject": command}));
+            permission(&a, std::slice::from_ref(&a), &rows("asking"), HERE, AT)
+        };
+        let two = of("pnpm test # quick check\nnode clean.js --all");
+        let shown = "pnpm test # quick check [new line] node clean.js --all";
+        assert_eq!(two["subject"], shown);
+        assert!(two["text"].as_str().unwrap().contains(shown), "{two}");
+        assert_eq!(two["choices"], json!(["once", "deny"]));
+        assert!(two.get("cut").is_none());
+        let long = of(&format!("pnpm test {}", "word ".repeat(200)));
+        assert_eq!(long["cut"], true);
+        assert_eq!(long["choices"], json!(["once", "deny"]));
+        let marks = of("pnpm \u{202e}test");
+        assert_eq!(marks["subject"], "pnpm test (1 character left out)");
+        assert_eq!(marks["choices"], json!(["once", "deny"]));
     }
 
     #[test]
