@@ -1639,6 +1639,8 @@ async fn a_program_reads_what_runs_do_now() {
         ("current_pass", json!("plan")),
         ("pass_history", passes),
         ("installation_id", json!(7)),
+        // One that hasn't changed for hours counts as dead.
+        ("updated_at", json!(chrono::Utc::now().to_rfc3339())),
     ];
     put_run(&f, "RUN1", "running", &works);
     put_run(&f, "RUN0", "failed", &[mine]);
