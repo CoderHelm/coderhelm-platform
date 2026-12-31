@@ -95,8 +95,7 @@ fn a_saved_checklist_from_another_plan_stays_as_it_is() {
 fn every_round_seeds_its_tracker_from_the_saved_checklist() {
     let src = include_str!("../implement.rs");
     let run = fn_src(src, "\npub async fn run(");
-    assert!(run.contains("match super::read_saved(state, &tasks_key).await {"));
-    assert!(run.contains("Err(()) => String::new(),"));
+    assert!(run.contains("super::plan_whole::saved_list(state, msg, run_id)"));
     let mark = &src[src.find("async fn mark_files_done(").unwrap()..];
     assert!(mark[..700].contains("plan_whole::tick_round(&md, &self.repo, &self.round, paths)"));
 }
