@@ -88,6 +88,9 @@ pub(crate) struct HeldFix {
     /// The round took its last look: the one step past its count that works
     /// on a red its last step ended with ([`HeldFix::last_look`]).
     pub looked: bool,
+    /// The WIP branch's head a step began on with no check result known for
+    /// it, until its checks run.
+    pub owed_at: String,
 }
 
 /// A fix every check passed after.
@@ -100,6 +103,8 @@ pub(crate) struct GreenNote {
     pub before: String,
 }
 
+/// Why a round's fix waits when nothing but its checks holds it.
+const OWED: &str = "its checks haven't run yet";
 /// Why a round's fix waits when GitHub didn't say what it changes.
 pub(crate) const UNREAD: &str = "GitHub didn't answer what the fix changes";
 /// Why a round that had a fix has none to push.
@@ -376,6 +381,21 @@ impl HeldFix {
     /// begins there needs no other result before it ([`HeldFix::stands`]).
     pub fn is_red_at(&self, head: &str) -> bool {
         !head.is_empty() && self.red_on.as_ref().is_some_and(|w| w.head == head)
+    }
+
+    /// What holds the code at `head` when a step on it broke: the red, the
+    /// comparison or the checks it waits for. `None` for any other code, and
+    /// for a result that holds nothing.
+    pub fn holds_at(&self, head: &str) -> Option<String> {
+        let here = |w: &Waiting| !head.is_empty() && w.head == head;
+        let open = |w: &Waiting| self.checks_owed || !w.sandbox.holding().is_empty();
+        let said = !self.why.trim().is_empty();
+        if said
+            && (self.is_red_at(head) || self.waiting.as_ref().is_some_and(|w| here(w) && open(w)))
+        {
+            return Some(self.why.clone());
+        }
+        (!head.is_empty() && self.owed_at == head).then(|| OWED.to_string())
     }
 
     /// The red checks of the code at `head` haven't run once more.

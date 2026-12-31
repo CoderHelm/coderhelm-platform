@@ -35,6 +35,9 @@ pub(crate) struct PackageChecks {
     /// The changed files whose package's only suite is a browser one: left
     /// to CI.
     pub browser: Vec<String>,
+    /// GitHub didn't give the tree or a manifest: no step is no sign that
+    /// there is none.
+    pub unread: bool,
 }
 
 /// The sandbox steps for `changed`, from each owning package's own scripts
@@ -50,14 +53,17 @@ pub(crate) async fn package_steps(
         return PackageChecks::default();
     }
     let Ok(tree) = github.get_tree(owner, repo, git_ref).await else {
-        return PackageChecks::default();
+        return PackageChecks {
+            unread: true,
+            ..Default::default()
+        };
     };
     let root: Vec<String> = tree
         .iter()
         .filter(|e| e.entry_type == "blob" && !e.path.contains('/'))
         .map(|e| e.path.clone())
         .collect();
-    let mut manifests = Vec::new();
+    let (mut manifests, mut unread) = (Vec::new(), false);
     for dir in push_gate::manifest_dirs(changed) {
         let path = if dir.is_empty() {
             "package.json".to_string()
@@ -67,11 +73,13 @@ pub(crate) async fn package_steps(
         if !tree.iter().any(|e| e.path == path) {
             continue;
         }
-        if let Ok(text) = github.read_file(owner, repo, &path, git_ref).await {
-            manifests.push((dir, text));
+        match github.read_file(owner, repo, &path, git_ref).await {
+            Ok(text) => manifests.push((dir, text)),
+            Err(_) => unread = true,
         }
     }
     PackageChecks {
+        unread,
         steps: to_steps(&push_gate::package_steps(changed, &manifests, &root)),
         browser: push_gate::browser_files(changed, &manifests),
     }

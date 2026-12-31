@@ -6787,7 +6787,7 @@ async fn run_fix_round(
                         pr,
                         &gh,
                         round,
-                        &why,
+                        (&why, true),
                         crate::clients::github::outside_for(msg.installation_id),
                         (created_at, start),
                     )
@@ -6838,7 +6838,7 @@ async fn run_fix_round(
                 pr,
                 &gh,
                 round,
-                &common::run_fail::error_text(err),
+                (&common::run_fail::error_text(err), false),
                 known,
                 (created_at, start),
             )
@@ -6861,7 +6861,9 @@ async fn round_fault(
     pr: &PrRef<'_>,
     gh: &super::round::Pr<'_>,
     mut round: run_round::Round,
-    why: &str,
+    // The fault, and whether it met the landing of a fix that had passed the
+    // push gate.
+    (why, landing): (&str, bool),
     // What is known of GitHub refusing right now: the cause and the
     // seconds left (`round::github_wait_of`).
     github_known: Option<(common::github_wait::Cause, u64)>,
@@ -6899,21 +6901,24 @@ async fn round_fault(
     );
     if plan.next == super::round::AfterFault::Supervisor {
         // A step that broke on a held fix takes nothing from it: the round
-        // ends as held, with what held it, and Retry goes on from the fix.
-        if round.kind == run_round::Kind::CiFix && !plan.clean {
+        // ends as held, with what holds the code its branch has now, and
+        // Retry goes on from the fix. One whose landing failed passed the
+        // push gate: nothing held it, and the fault is what is said.
+        if round.kind == run_round::Kind::CiFix && !plan.clean && !landing {
             let held = super::held_fix::load(state, &msg.team_id, &msg.run_id).await;
+            let head =
+                super::round::branch_head(gh.github, gh.owner, gh.repo, &round.wip_branch).await;
             let here = held.repo == format!("{}/{}", pr.owner, pr.repo);
-            if here
-                && held.has_fix()
-                && !held.why.is_empty()
-                && super::round::has_work(gh, &round.wip_branch).await
-            {
-                super::round::clear(state, &msg.team_id, &msg.run_id).await;
-                super::round::hold(state, &msg.team_id, &msg.run_id, &round, &held.why).await;
-                return Ok(RoundEnd::Held {
-                    why: held.why,
-                    wip: round.wip_branch.clone(),
-                });
+            let holds = held.holds_at(&head).filter(|_| here);
+            if let Some(why) = holds {
+                if super::round::has_work(gh, &round.wip_branch).await {
+                    super::round::clear(state, &msg.team_id, &msg.run_id).await;
+                    super::round::hold(state, &msg.team_id, &msg.run_id, &round, &why).await;
+                    return Ok(RoundEnd::Held {
+                        why,
+                        wip: round.wip_branch.clone(),
+                    });
+                }
             }
         }
         super::round::finish_incomplete(

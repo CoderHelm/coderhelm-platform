@@ -1171,6 +1171,10 @@ pub async fn run(
             .unwrap_or_default();
         if !ci_fix.as_ref().is_some_and(|h| h.is_red_at(&head)) {
             executor.write_executor.begins_on_work();
+            if let Some(held) = ci_fix.as_mut().filter(|h| h.owed_at != head) {
+                held.owed_at = head;
+                super::held_fix::save(state, &msg.team_id, run_id.unwrap_or(""), held).await;
+            }
         }
     }
     if let Some(held) = &ci_fix {
@@ -4213,6 +4217,7 @@ impl<'a> WriteToolExecutor<'a> {
             &changed,
         )
         .await;
+        read &= !package.unread;
         // CI's own command on the files CI gives it: the branch's.
         let ci_steps = super::checks::with_changed_files(&self.ci_steps, &changed);
         super::check_plan::install_for(
@@ -4417,6 +4422,12 @@ impl<'a> WriteToolExecutor<'a> {
                     kept && !here.contains(&tree)
                 };
                 crate::clients::sandbox::NoResults::clear(run_id);
+                if self.inherited.swap(false, Ordering::SeqCst) {
+                    let mut held = super::held_fix::load(self.state, &self.team_id, run_id).await;
+                    if !std::mem::take(&mut held.owed_at).is_empty() {
+                        super::held_fix::save(self.state, &self.team_id, run_id, &held).await;
+                    }
+                }
                 self.unchecked
                     .store(false, std::sync::atomic::Ordering::SeqCst);
                 // Quick checks leave the full set owed at the step's end.

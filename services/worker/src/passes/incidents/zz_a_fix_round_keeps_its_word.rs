@@ -341,6 +341,103 @@ fn a_last_look_that_breaks_ends_as_held() {
     });
 }
 
+/// The last step mends what the fix was held on and its checks pass, but
+/// GitHub refuses the landing. What held the code before it is no reason any
+/// more: the fault is, and the run takes its one further try.
+#[test]
+fn a_mended_fix_whose_landing_failed_is_not_held_on_its_old_red() {
+    deep(|| async {
+        let red = Arc::new(AtomicBool::new(true));
+        let r = shop_with(true, red.clone()).await;
+        const MENDED: &str =
+            "export const summary = (c: Cart) => c.lines.map((l) => l.name.trim());\n";
+        *r.coder.lock().unwrap() = Some(Box::new(move |req| {
+            if req["messages"].to_string().contains("tool_result") {
+                return streamed("The cart lists its lines by name.");
+            }
+            red.store(false, Ordering::SeqCst);
+            asks_for_tools(&[
+                (
+                    "write_file",
+                    json!({"path": CART, "content": MENDED, "message": "Trim the names",
+                           "reason": "The test asks for the names."}),
+                ),
+                ("run_checks", json!({})),
+            ])
+        }));
+        parks(
+            &r,
+            2 * run_round::CI_FIX_MAX_STEPS,
+            "Fix the failing test.",
+            &red_on(wip_head(&r)),
+        );
+        let lands = format!("/git/refs/heads/{BRANCH}");
+        r.git.lock().unwrap().refuses = Some(Box::leak(lands.into_boxed_str()));
+        r.time_passes();
+        r.resume(r.look()).await;
+        not_on_the_pull_request(&r);
+        let wip = run_round::wip_branch(BRANCH);
+        let on = r.git.lock().unwrap().read(&wip, CART);
+        assert_eq!(on.as_deref(), Some(MENDED), "{}", r.story());
+        let row = row(&r);
+        let said = row[run_round::INCOMPLETE_FIELD].to_string();
+        assert!(said.contains("couldn't land"), "{said}\n{}", r.story());
+        assert!(!said.contains("`npm test` failed on it"), "{said}");
+        assert_eq!(row["red_redrives"], json!(1), "{}", r.story());
+    });
+}
+
+/// Nothing but its checks holds the fix, and the last step breaks before
+/// they run: that is what the run says.
+#[test]
+fn a_fix_that_only_waits_for_its_checks_ends_as_held() {
+    deep(|| async {
+        let r = shop_with(true, Arc::new(AtomicBool::new(false))).await;
+        *r.coder.lock().unwrap() = Some(Box::new(|_| {
+            streamed("Done.").replace("end_turn", "refusal")
+        }));
+        let held = HeldFix {
+            repo: "fernway/shop".into(),
+            ..Default::default()
+        };
+        parks(
+            &r,
+            2 * run_round::CI_FIX_MAX_STEPS,
+            "Fix the failing test.",
+            &held,
+        );
+        r.time_passes();
+        r.resume(r.look()).await;
+        not_on_the_pull_request(&r);
+        let (row, _) = ended_held(&r);
+        let said = row[run_round::INCOMPLETE_FIELD].to_string();
+        assert!(said.contains("its checks haven't run yet"), "{said}");
+    });
+}
+
+/// What held a fix holds the code it was seen on, and no other.
+#[test]
+fn a_reason_holds_only_the_code_it_was_seen_on() {
+    let fix = red_on("abc".into());
+    assert_eq!(
+        fix.holds_at("abc").as_deref(),
+        Some("`npm test` failed on it")
+    );
+    assert_eq!(fix.holds_at("def"), None);
+    assert_eq!(fix.holds_at(""), None);
+    // A result that passed and only waits to be pushed holds nothing.
+    let green = Waiting {
+        head: "def".into(),
+        ..Default::default()
+    };
+    assert_eq!(fix.clone().owe_push(green.clone()).holds_at("def"), None);
+    let owed = fix.owe_checks("its checks had no time", green);
+    assert_eq!(
+        owed.holds_at("def").as_deref(),
+        Some("its checks had no time")
+    );
+}
+
 /// One look past the round's steps, and none for what held it twice.
 #[test]
 fn the_last_look_is_one() {
