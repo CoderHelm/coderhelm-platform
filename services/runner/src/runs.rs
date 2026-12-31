@@ -362,9 +362,12 @@ pub fn started(run_id: &str, b: &runner_api::run::Brief) {
         .find(|e| e.run_id == run_id && e.state != "awaiting_start")
         .unwrap_or_default();
     // What an earlier round reported of a task that is still the same one.
+    // Where its numbers stood for two tasks each, that isn't known.
+    let repeated = runner_api::run::numbers_repeat(before.plan.iter().map(|t| t.id.as_str()));
     let moved = before
         .moved
         .into_iter()
+        .filter(|_| !repeated)
         .filter(|m| {
             let of = |plan: &[Task]| plan.iter().find(|t| t.id == m.id).map(|t| t.title.clone());
             of(&plan).is_some() && of(&plan) == of(&before.plan)
@@ -2239,6 +2242,10 @@ pub(crate) mod tests {
         started("r1", &b);
         let m = list().remove(0).moved;
         assert_eq!((m[0].stuck, m[0].started_at.clone()), (false, at(9)));
+        // Where two repositories each had a t1, whose time it was isn't known.
+        update("r1", |e| e.plan.push(e.plan[0].clone()));
+        started("r1", &b);
+        assert!(list().remove(0).moved.is_empty());
     }
 
     #[test]

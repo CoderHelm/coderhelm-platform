@@ -2046,6 +2046,7 @@ async fn a_round_runs_on_priyas_machine_end_to_end() {
         .await
         .unwrap()
         .expect("the reported task is on the record");
+    let marks = common::run_state::TaskMarks::from_json(&marks).expect("marks");
     assert_eq!((marks.round, marks.done, marks.now), (1, 1, None));
     assert!(marks.at.values().any(|(from, to)| *from > 0 && to >= from));
 

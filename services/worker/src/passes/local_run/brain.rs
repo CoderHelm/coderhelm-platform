@@ -355,7 +355,7 @@ pub(crate) fn round_summary(
         brief.ticket_key,
         common::truncate_str(&brief.ticket_title, 200)
     ));
-    for t in &brief.plan {
+    for t in brief.tasks() {
         out.push_str(&format!(
             "[Plan task {}]: {} (files: {})\n",
             t.id,

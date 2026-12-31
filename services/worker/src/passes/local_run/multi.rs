@@ -376,6 +376,7 @@ async fn offer(
             &[
                 ("local_branch", s(&landings[0].branch)),
                 (super::hand_off::OFFERED_HEAD, s(&landings[0].head)),
+                (common::run_state::TASKS_FIELD, s("")),
                 (super::land::LEFT_ALONE, s("")),
                 ("assignee_id", s(&person.user_id)),
                 ("run_repos", s(&repos.join(","))),

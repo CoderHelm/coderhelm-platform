@@ -1309,9 +1309,12 @@ pub async fn run(
     // The run page says which model coded.
     if let Some(rid) = run_id {
         // A round for a pull request has work of its own, not the plan's.
-        let marks = match common::run_round::pr_branch_of(branch) {
-            None => task_tracker.follow(state, &msg.team_id, rid).await,
-            Some(_) => None,
+        use super::write_guard::RoundFor;
+        let plans = matches!(round_for, RoundFor::PlanTasks | RoundFor::PlannedWork)
+            && common::run_round::pr_branch_of(branch).is_none();
+        let marks = match plans {
+            true => task_tracker.follow(state, &msg.team_id, rid).await,
+            false => task_tracker.left_open(state, &msg.team_id, rid).await,
         };
         record_coded_with(state, &msg.team_id, rid, model_id, "", marks).await;
     }
@@ -1666,6 +1669,10 @@ pub async fn run(
     let owed = std::mem::take(&mut *executor.write_executor.owed.lock().unwrap());
     let timed_out =
         reached_deadline(&closing, deadline, std::time::Instant::now()) || !owed.is_empty();
+    // A step cut short goes on at the task it was at.
+    if !timed_out {
+        task_tracker.coding_ended().await;
+    }
     let ended_by_itself = ended_by_itself(&closing);
     if closing == crate::agent::anthropic::TIMED_OUT_REPLY {
         closing.clear();
@@ -2481,14 +2488,26 @@ struct Following {
     table: String,
     team: String,
     run_id: String,
+    /// The plan's one list, every repository's part in it: its tasks are
+    /// numbered through all of them.
+    list: String,
     marks: TaskMarks,
 }
 
 impl Following {
-    /// The tasks ticked in `after` were begun now.
-    async fn began(&mut self, before: &str, after: &str) {
-        self.marks
-            .began(before, after, chrono::Utc::now().timestamp());
+    /// The coder wrote `paths` of `round`'s tasks in `repo`: those it ticks
+    /// were begun now.
+    async fn wrote(&mut self, repo: &str, round: &str, paths: &[&str]) {
+        let ticked = super::plan_whole::tick_round(&self.list, repo, round, paths);
+        if let Some(after) = ticked {
+            let now = chrono::Utc::now().timestamp();
+            self.marks.began(&self.list, &after, now);
+            self.list = after;
+            self.keep().await;
+        }
+    }
+
+    async fn keep(&self) {
         let wrote = self
             .dynamo
             .update_item()
@@ -2531,13 +2550,14 @@ impl TaskTracker {
     /// marks it begins with, for the write that is made now anyway; `None`
     /// when there is no list or what is there can't be read.
     async fn follow(&self, state: &WorkerState, team: &str, run_id: &str) -> Option<String> {
-        let list = self.tasks_md.lock().unwrap().clone();
+        let list = self.whole(state, team, run_id).await?;
         let table = &state.config.runs_table_name;
         let before = common::run_state::read_marks(&state.dynamo, table, team, run_id)
             .await
             .map_err(|e| warn!(run_id, error = %e, "The run's tasks weren't read"))
             .ok()?;
-        let marks = TaskMarks::coding(before, &list);
+        let before = before.as_deref().and_then(TaskMarks::from_json);
+        let marks = TaskMarks::coding(before, &list, &self.repo);
         if marks.total == 0 {
             return None;
         }
@@ -2547,25 +2567,79 @@ impl TaskTracker {
             table: table.clone(),
             team: team.to_string(),
             run_id: run_id.to_string(),
+            list,
             marks,
         });
         Some(json)
     }
 
+    /// The marks of a coding that was cut short and that no later step went
+    /// on with, closed: other work begins on the run. When it ended isn't
+    /// known. `None` when nothing is open.
+    async fn left_open(&self, state: &WorkerState, team: &str, run_id: &str) -> Option<String> {
+        let table = &state.config.runs_table_name;
+        let text = common::run_state::read_marks(&state.dynamo, table, team, run_id)
+            .await
+            .ok()??;
+        let mut marks = TaskMarks::from_json(&text).filter(|m| m.coding)?;
+        let list = self.whole(state, team, run_id).await?;
+        if marks.plan != common::run_state::list_key(&list) {
+            return None;
+        }
+        marks.ended(&list, 0);
+        Some(marks.to_json())
+    }
+
+    /// The plan's one list. A plan across repositories keeps it under the
+    /// repository it was made in, whichever one is coded here. `None` when it
+    /// can't be read or doesn't have this repository's part.
+    async fn whole(&self, state: &WorkerState, team: &str, run_id: &str) -> Option<String> {
+        let own = || self.tasks_md.lock().unwrap().clone();
+        let Some(plan) = super::plan_continue::repos_of(state, team, run_id)
+            .await
+            .filter(|p| p.parts.len() > 1)
+        else {
+            return Some(own());
+        };
+        if plan.plan_repo.eq_ignore_ascii_case(&self.repo) {
+            return Some(own());
+        }
+        // `<ticket's folder>/<owner>__<name>/tasks.md`
+        let folder = self.key.rsplitn(3, '/').last()?;
+        let home = plan.plan_repo.replacen('/', "__", 1);
+        let list = super::read_saved(state, &format!("{folder}/{home}/tasks.md")).await;
+        let has = |l: &String| {
+            l.lines().any(|l| {
+                l.strip_prefix("## ")
+                    .is_some_and(|h| h.trim().eq_ignore_ascii_case(&self.repo))
+            })
+        };
+        list.ok().flatten().filter(has)
+    }
+
+    /// The coding ended: the task it was at is done.
+    async fn coding_ended(&self) {
+        if let Some(mut f) = self.following.lock().await.take() {
+            f.marks.ended(&f.list, chrono::Utc::now().timestamp());
+            f.keep().await;
+        }
+    }
+
     /// Check off tasks whose descriptions mention any of the given file paths, then write to S3.
     async fn mark_files_done(&self, paths: &[&str]) {
         let mut following = self.following.lock().await;
-        let (before, updated) = {
+        if let Some(f) = following.as_mut() {
+            f.wrote(&self.repo, &self.round, paths).await;
+        }
+        let updated = {
             let mut md = self.tasks_md.lock().unwrap();
             let ticked = super::plan_whole::tick_round(&md, &self.repo, &self.round, paths);
             let Some(new_md) = ticked else {
                 return;
             };
-            (std::mem::replace(&mut *md, new_md.clone()), new_md)
+            *md = new_md.clone();
+            new_md
         };
-        if let Some(f) = following.as_mut() {
-            f.began(&before, &updated).await;
-        }
         if let Err(e) = self
             .s3
             .put_object()

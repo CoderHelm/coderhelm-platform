@@ -646,7 +646,10 @@ async fn progress_of(
             match status {
                 runner_api::progress::StepStatus::Done
                 | runner_api::progress::StepStatus::Skipped => {
-                    done.insert(task_id.clone());
+                    // One the round no longer has counts for nothing.
+                    if plan.iter().any(|p| p.id == *task_id) {
+                        done.insert(task_id.clone());
+                    }
                 }
                 runner_api::progress::StepStatus::Started => current = Some(task_id.clone()),
                 _ => {}
@@ -3637,6 +3640,36 @@ pub async fn push_forget(
 #[cfg(test)]
 mod unit {
     use super::*;
+
+    /// A round that began before a change of its tasks' numbers may have
+    /// reported one its plan doesn't have.
+    #[tokio::test]
+    async fn a_task_the_plan_doesnt_have_isnt_counted() {
+        use super::super::tests::{setup, TEAM};
+        let (_f, state) = setup().await;
+        let t = tables(&state);
+        let brief: runner_api::run::Brief = serde_json::from_value(json!({
+            "run_id": "RUN1", "round": 1, "kind": "initial", "ticket_key": "SHOP-1",
+            "ticket_title": "Show the total", "ticket_body": "", "repo": "larkspur/checkout",
+            "base_branch": "main", "base_sha": "a".repeat(40), "plan_summary": "",
+            "plan": [{"id": "t1", "title": "One"}, {"id": "t2", "title": "Two"}],
+            "answers": [], "team_rules": [], "scope": [],
+            "limits": {"max_turns": 5, "wall_minutes": 5, "stall_minutes": 5,
+                "model": "", "commands": []},
+            "brain": {}
+        }))
+        .unwrap();
+        let key = common::local_runs::store::Tables::blob_key(TEAM, "RUN1", 1, "brief");
+        t.put_blob(&key, &brief).await.unwrap();
+        for (seq, id) in (1u64..).zip(["t1", "t2", "t3"]) {
+            let e = serde_json::from_value(json!({"seq": seq, "at": "2026-12-18T14:10:00Z",
+                "kind": "plan_task", "task_id": id, "status": "done"}))
+            .unwrap();
+            t.put_event(TEAM, "RUN1", 1, &e).await.unwrap();
+        }
+        let (done, of, _) = progress_of(&state, TEAM, "RUN1", 1).await;
+        assert_eq!((done, of), (2, 2));
+    }
 
     #[test]
     fn a_check_the_runner_couldnt_make_is_a_note_not_not_ready() {

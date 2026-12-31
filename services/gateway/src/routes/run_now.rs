@@ -10,7 +10,7 @@ use aws_sdk_dynamodb::types::AttributeValue;
 use chrono::{DateTime, SecondsFormat, Utc};
 use common::local_runs::store::{person_of, RunRecord};
 use common::plan_repos::PlanRepos;
-use common::run_state::{AgentNow, TaskMarks, AGENT_FIELD, TASKS_FIELD};
+use common::run_state::{list_key, AgentNow, TaskMarks, AGENT_FIELD, TASKS_FIELD};
 use common::run_status as rs;
 use common::steer::Route;
 use runner_api::machines::{Executor, LocalState};
@@ -219,18 +219,49 @@ fn coded(i: &Item) -> bool {
             && (!before(&text(i, "current_pass")) || !waits.contains(&text(i, "status").as_str())))
 }
 
-/// The cloud's coder works on the plan now.
+/// The plan's repositories still to be built: before the pull request, or
+/// before the last one of a plan across several.
+fn to_build(i: &Item) -> bool {
+    match across(i) {
+        Some(p) => p.parts.iter().any(|a| a.pr == 0),
+        None => {
+            let pull = i.get("pr_number").and_then(|v| v.as_n().ok());
+            pull.is_none_or(|n| n == "0")
+        }
+    }
+}
+
+/// The cloud's coder may work on the plan now. The same step is claimed for
+/// a fix too: what the marks say of the coding tells them apart.
 fn coding(i: &Item) -> bool {
     text(i, "status") == rs::RUNNING
         && text(i, "current_pass") == "implement"
+        && to_build(i)
         && text(i, "executor") != "local"
         && text(i, "github_wait").trim().is_empty()
         && person_of(i).is_none()
 }
 
-/// What the record says of the plan's tasks, when it is of `total` of them.
-fn marks(i: &Item, total: Option<u32>) -> Option<TaskMarks> {
-    TaskMarks::of_item(i).filter(|m| m.total > 0 && total.is_none_or(|t| t == m.total))
+/// Which plan's tasks are asked for.
+enum Of<'a> {
+    /// The saved list's.
+    List(&'a str),
+    /// Those of a plan with this many.
+    Many(u32),
+    /// The run's, whichever they are.
+    Any,
+}
+
+/// What the record says of the plan's tasks, when it is of these.
+fn marks(i: &Item, of: Of) -> Option<TaskMarks> {
+    TaskMarks::of_item(i).filter(|m| {
+        m.total > 0
+            && match of {
+                Of::List(l) => m.plan == list_key(l),
+                Of::Many(n) => m.total == n,
+                Of::Any => true,
+            }
+    })
 }
 
 /// The marks are of the work that goes on now: the cloud's coder's, or the
@@ -238,7 +269,7 @@ fn marks(i: &Item, total: Option<u32>) -> Option<TaskMarks> {
 fn is_now(i: &Item, m: &TaskMarks) -> bool {
     let rec = RunRecord::from_item(i);
     match m.round {
-        0 => coding(i),
+        0 => m.coding && coding(i),
         n => rec.executor == Executor::Local && rec.round == n && goes_on(&rec.status),
     }
 }
@@ -270,10 +301,19 @@ pub(crate) fn counts(i: &Item, list: &str) -> (Option<u32>, Option<u32>) {
         n => Some(n),
     };
     // While it codes, the one it is at is ticked and not done.
-    let told = marks(i, (total > 0).then_some(total));
+    let told = marks(
+        i,
+        match total {
+            0 => Of::Any,
+            _ if whole && !list.is_empty() => Of::List(list),
+            n => Of::Many(n),
+        },
+    );
     if let Some(m) = told.as_ref().filter(|m| is_now(i, m)) {
         return (Some(m.done), Some(m.total));
     }
+    // Nothing newer than the end of the coding says how many are done.
+    let done = done.or(told.as_ref().filter(|m| m.round == 0).map(|m| m.done));
     let total = told.map_or(total, |m| m.total);
     let fits = |n: &u32| total == 0 || *n <= total;
     (done.filter(fits), (total > 0).then_some(total))
@@ -645,13 +685,6 @@ fn checklist(tasks: &str) -> Vec<RunTask> {
         .collect()
 }
 
-/// When the coding that is over ended: the start of the step after it.
-fn coded_until(i: &Item) -> Option<DateTime<Utc>> {
-    let all = passes(i);
-    let last = all.iter().rposition(|(p, _)| p == "implement")?;
-    all.get(last + 1).and_then(|(_, t)| time(t))
-}
-
 /// The tasks of the plan's saved list. One is done once the coder ticked it,
 /// except the one it is at. What the others are is only known before the
 /// coding starts, while the record says which one it is at, and once the
@@ -668,25 +701,31 @@ pub(crate) fn cloud_tasks(i: &Item, plan: &str) -> Vec<RunTask> {
     for t in all.iter_mut().filter(|t| t.state.is_empty()) {
         t.state = state.into();
     }
-    let Some(m) = marks(i, u32::try_from(all.len()).ok()) else {
+    let Some(m) = marks(i, Of::List(plan)) else {
         return all;
     };
-    let now = coding(i) && m.round == 0;
+    let now = m.round == 0 && is_now(i, &m);
+    // A repository's tasks may be ticked in the plan's list only after its
+    // coding. Until then the marks know which ended, and one they have no
+    // time for is only told as next when none is missing.
+    let times = |n: usize| m.at.get(&(n as u32 + 1)).copied();
+    let told = all.iter().enumerate();
+    let told = told.filter(|(n, t)| t.state == DONE || times(*n).is_some());
+    let sure = told.count() as u32 >= m.done + u32::from(m.now.is_some());
     for (n, t) in (1u32..).zip(all.iter_mut()) {
         let (began, ended) = m.at.get(&n).copied().unwrap_or_default();
-        let here = m.now == Some(n);
-        if now && here {
+        if now && m.now == Some(n) {
             t.state = NOW.into();
         } else if t.state.is_empty() && m.stuck.contains(&n) {
             t.state = STUCK.into();
-        } else if now && t.state.is_empty() && began == 0 {
+        } else if now && t.state.is_empty() && ended > 0 {
+            t.state = DONE.into();
+        } else if now && t.state.is_empty() && began == 0 && sure {
             t.state = NEXT.into();
         }
         t.started_at = at_secs(began).map(said).unwrap_or_default();
         if t.state == DONE {
-            let last = || coded_until(i).filter(|_| here && m.round == 0);
-            let ended = at_secs(ended).or_else(last);
-            t.done_at = ended.map(said).unwrap_or_default();
+            t.done_at = at_secs(ended).map(said).unwrap_or_default();
         }
     }
     all
@@ -1358,7 +1397,7 @@ mod tests {
         let plan = "- [ ] src/a.ts: add\n- [ ] src/b.ts: use\n- [ ] src/c.ts: test\n";
         let one = plan.replacen("[ ]", "[x]", 1);
         let two = one.replacen("[ ]", "[x]", 1);
-        let mut m = TaskMarks::coding(None, plan);
+        let mut m = TaskMarks::coding(None, plan, "fernway/shop");
         m.began(plan, &one, secs("14:11"));
         m.began(&one, &two, secs("14:15"));
         let mut i = item("running", &[(TASKS_FIELD, &m.to_json())]);
@@ -1380,15 +1419,36 @@ mod tests {
         // The list, which reads no plan, says the same.
         let n = said_of(&i, &PRIYA);
         assert_eq!((n.tasks_done, n.tasks_total), (Some(1), Some(3)));
+        // The same while the saved list has no tick yet: another
+        // repository's coder wrote it.
+        let untold = cloud_tasks(&i, plan).into_iter().map(|t| t.state);
+        assert_eq!(untold.collect::<Vec<_>>(), ["done", "now", "next"]);
         // The coding is over.
-        went(&mut i, &[("implement", "14:10"), ("pr", "14:30")]);
-        i.insert("current_pass".into(), A::S("pr".into()));
+        m.ended(&two, secs("14:30"));
+        i.insert(TASKS_FIELD.into(), A::S(m.to_json()));
         let after = [t("done", "11", "15"), t("done", "15", "30"), t("", "", "")];
-        assert_eq!(told(&i), after);
-        assert_eq!(counts(&i, &two), (Some(2), Some(3)));
-        // The marks of another plan say nothing of this one.
-        let other = cloud_tasks(&i, "- [x] src/z.ts: other\n");
-        assert_eq!(other[0].started_at, "");
+        let over = |i: &Item| {
+            assert_eq!(told(i), after);
+            assert_eq!(counts(i, &two), (Some(2), Some(3)));
+            let n = said_of(i, &PRIYA);
+            assert_eq!((n.tasks_done, n.tasks_total), (Some(2), Some(3)));
+        };
+        // A fix claims the same step again: before the pull request (what the
+        // security check found) and after it.
+        let steps = [("implement", "14:10"), ("security", "14:30")];
+        went(&mut i, &[steps[0], steps[1], ("implement", "14:32")]);
+        over(&i);
+        went(&mut i, &[steps[0], ("pr", "14:40"), ("implement", "14:50")]);
+        i.insert("pr_number".into(), A::N("31".into()));
+        over(&i);
+        // Even when the end of the coding wasn't kept.
+        m.coding = true;
+        i.insert(TASKS_FIELD.into(), A::S(m.to_json()));
+        over(&i);
+        // The marks of another plan say nothing of this one, though it has
+        // as many tasks.
+        let other = two.replace("src/c.ts", "src/z.ts");
+        assert_eq!(cloud_tasks(&i, &other)[0].started_at, "");
     }
 
     /// The model, the effort and the context are those of the step's agent.

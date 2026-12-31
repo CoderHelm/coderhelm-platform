@@ -505,6 +505,8 @@ pub(crate) async fn offer(
             &[
                 ("local_branch", s(branch)),
                 (OFFERED_HEAD, s(&head)),
+                // What an earlier try said of its tasks isn't this one's.
+                (common::run_state::TASKS_FIELD, s("")),
                 (super::land::LEFT_ALONE, s("")),
                 ("assignee_id", s(&person.user_id)),
             ],
