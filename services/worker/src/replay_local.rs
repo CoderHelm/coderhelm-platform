@@ -9768,7 +9768,6 @@ async fn jira_app(r: &Replay) -> Arc<Mutex<Vec<Value>>> {
 /// something was left out, never what. A text without one says nothing.
 #[test]
 fn a_secret_in_a_runs_texts_is_left_out() {
-    use crate::replay_git::BASE;
     use common::left_out::{LEFT_OUT, PAGE_LINE};
     deep(|| async {
         // Built here, so no file holds one.
@@ -9787,13 +9786,14 @@ fn a_secret_in_a_runs_texts_is_left_out() {
                 true => format!("Signs in with {token} now"),
                 false => "Signs in with 5140682c224b0d3a22bfd597aa11bb22cc33dd44 now".to_string(),
             };
+            let base = r.git.lock().unwrap().base.clone();
             let mut commits = vec![];
             for _ in 0..2 {
                 let run = Some((TEAM.to_string(), r.run.clone()));
                 let writes = async {
-                    let parents = [BASE.to_string()];
+                    let parents = [base.clone()];
                     let made = gh
-                        .put_commit("fernway", "shop", &words, BASE, &parents)
+                        .put_commit("fernway", "shop", &words, &base, &parents)
                         .await;
                     commits.push(made.unwrap());
                     let said = gh.create_issue_comment("fernway", "shop", 7, &words).await;
