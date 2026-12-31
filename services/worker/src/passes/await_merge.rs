@@ -845,9 +845,12 @@ fn code_list(names: &[String]) -> String {
 }
 
 /// Pure: the status comment body: one bold line with the overall state, the
-/// checklist, any note, then the commit and branch in small print. No
+/// any note, the checklist, then the commit and branch in small print. No
 /// timestamps, so an unchanged state renders byte-identically and the comment
 /// is not rewritten.
+///
+/// A comment holds a few lines and is cut after them (`common::comment_style`):
+/// the note and what is still open come first.
 pub(crate) fn render_status(
     head: &str,
     base: &str,
@@ -863,11 +866,12 @@ pub(crate) fn render_status(
         ""
     };
     let mut body = format!("{STATUS_MARKER}\n**Auto-merge**{state}\n\n");
-    for (mark, line) in lines {
-        body.push_str(&format!("- {} {line}\n", mark.icon()));
-    }
     if let Some(note) = note {
-        body.push_str(&format!("\n{note}\n"));
+        body.push_str(&format!("{note}\n\n"));
+    }
+    let (done, open): (Vec<_>, Vec<_>) = lines.iter().partition(|(m, _)| *m == Mark::Done);
+    for (mark, line) in open.into_iter().chain(done) {
+        body.push_str(&format!("- {} {line}\n", mark.icon()));
     }
     body.push_str(&format!(
         "{FOOTER_START}Commit {} into {base}. Merges on its own once every item is done.",
@@ -905,6 +909,10 @@ pub(crate) fn render_stopped(
         common::merge_gate::ICON_BLOCKED,
     ];
     let mut body = format!("{STATUS_MARKER}\n**Auto-merge** · stopped\n\n");
+    body.push_str(&format!(
+        "Auto-merge stopped by {who} · re-arm: comment `{}` or [open in CoderHelm]({rearm_url})\n\n",
+        common::merge_gate::RESUME_COMMAND
+    ));
     if same_commit {
         for line in last_body.lines() {
             let t = line.trim();
@@ -918,19 +926,15 @@ pub(crate) fn render_stopped(
         body.push('\n');
     }
     body.push_str(&format!(
-        "Auto-merge stopped by {who} · re-arm: comment `{}` or [open in CoderHelm]({rearm_url})\n",
-        common::merge_gate::RESUME_COMMAND
-    ));
-    body.push_str(&format!(
         "{FOOTER_START}Commit {} into {base}. Won't merge until someone re-arms it.",
         short(head)
     ));
     body
 }
 
-/// Pure: the last status body with `note` added above the small print (used
+/// Pure: the last status body with `note` added under its first line (used
 /// when the gate pauses, so the checklist of what it was waiting on stays
-/// visible).
+/// visible, and never pushes the note out of a comment that is cut).
 fn with_note(
     last_body: &str,
     head: &str,
@@ -944,7 +948,8 @@ fn with_note(
     match footer_at {
         Some(i) if last_body.starts_with(STATUS_MARKER) => {
             let (main, footer) = last_body.split_at(i);
-            format!("{}\n\n{note}\n{footer}", main.trim_end())
+            let (title, list) = main.trim_end().split_once("\n\n").unwrap_or((main, ""));
+            format!("{}\n\n{note}\n\n{list}\n{footer}", title.trim_end())
         }
         _ => render_status(head, base, &[], Some(note), stop_url),
     }
@@ -2007,17 +2012,9 @@ async fn evaluate(
         }
     }
     // GitHub would merge what is queued all the same.
-    if people && leaves_queue(state, github, msg, record).await? {
-        let line = left_queue_line(&msg.base_branch);
-        decision.lines.push((Mark::Waiting, line));
-    }
+    let left = people && leaves_queue(state, github, msg, record).await?;
     // `merge` has more to ask first.
     record.stays_queued = !people && decision.action != Action::Merge;
-    // A comment holds a few lines and is cut after them
-    // (`common::comment_style`): what is still open comes first.
-    if people {
-        decision.lines.sort_by_key(|(m, _)| *m == Mark::Done);
-    }
     // What the gate waits on, for the run page: the first item not done.
     let detail = decision
         .lines
@@ -2026,6 +2023,10 @@ async fn evaluate(
         .or(decision.lines.last())
         .map(|(_, l)| l.clone())
         .unwrap_or_default();
+    if left {
+        let line = left_queue_line(&msg.base_branch);
+        decision.lines.insert(0, (Mark::Waiting, line));
+    }
     let status = render_status(
         &msg.head_sha,
         &msg.base_branch,
@@ -4823,11 +4824,32 @@ mod ci_tests {
         assert_eq!(
             read,
             vec![
-                ("done", "CoderHelm approved".to_string()),
                 ("blocked", "CI failing: build".to_string()),
                 ("waiting", "Waiting for a person's approval".to_string()),
+                ("done", "CoderHelm approved".to_string()),
             ]
         );
+    }
+
+    /// However much is done, the comment as it is posted says what is open,
+    /// who stopped the gate and why it paused.
+    #[test]
+    fn a_cut_comment_says_what_matters() {
+        let done = ["CoderHelm approved", "Approved by @a-reviewer", "CI green"];
+        let mut lines: Vec<_> = done.map(|l| (Mark::Done, l.to_string())).into();
+        lines.push((Mark::Waiting, "In `main`'s merge queue".to_string()));
+        let posted = |body: &str| common::comment_style::render(body, true);
+        let last = render_status("abc1234", "main", &lines, None, None);
+        assert!(posted(&last).contains("merge queue"), "{last}");
+        let noted = render_status("abc1234", "main", &lines, Some("Not merging."), None);
+        assert!(posted(&noted).contains("Not merging."), "{noted}");
+        let paused = with_note(&last, "abc1234", "main", "Paused.", None);
+        assert!(posted(&paused).contains("Paused."), "{paused}");
+        assert!(posted(&paused).contains("merge queue"), "{paused}");
+        let stopped = render_stopped(&last, "abc1234", "main", "@a-reviewer", "https://x/r");
+        let said = posted(&stopped);
+        assert!(said.contains("stopped by @a-reviewer"), "{said}");
+        assert!(said.contains("merge queue"), "{said}");
     }
 
     #[test]

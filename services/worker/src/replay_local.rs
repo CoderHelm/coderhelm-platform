@@ -870,6 +870,16 @@ impl Replay {
                 ("sk", json!("REVIEW_CONFIG#REPO#fernway/shop")),
                 ("auto_merge", json!(auto_merge)),
                 ("require_human_approval", json!(approval)),
+                // Off counts only when somebody chose it.
+                ("defaults", json!(common::review_config::DEFAULTS_VERSION)),
+                (
+                    "chosen",
+                    json!(json!({
+                        "auto_merge": {"by": "dana", "at": "", "how": "person"},
+                        "require_human_approval": {"by": "dana", "at": "", "how": "person"},
+                    })
+                    .to_string()),
+                ),
             ],
         );
         let head = self.git.lock().unwrap().head();
@@ -11053,7 +11063,7 @@ mod who_approves {
             r.aws
                 .store
                 .fail_reads("settings", &format!("{TEAM}#constraints"));
-            r.merge_gate_looks(false, true, 99).await;
+            r.merge_gate_looks(false, true, 100).await;
             let says = r.gate_says();
             assert!(!r.merged(), "{says}");
             assert!(says.contains("asked not to merge"), "{says}");
