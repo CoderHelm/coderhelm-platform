@@ -18,7 +18,7 @@ fn forty() -> String {
 #[test]
 fn a_forty_file_plan_is_kept_whole_through_every_check() {
     let md = forty();
-    assert_eq!(super::super::plan_task_files(&md).len(), 40);
+    assert_eq!(super::super::plan_task_files(&md, "acme/web").len(), 40);
     let tasks = plan_coverage::plan_tasks(&md);
     assert_eq!(tasks.len(), 40);
     // The first step built 39 of them: the plan check names the last one.

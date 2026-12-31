@@ -1566,6 +1566,7 @@ pub mod change_wait;
 mod check_plan;
 pub(crate) mod checks;
 pub(crate) mod ci_repro;
+pub(crate) mod ci_shell;
 pub mod code_graph;
 /// The repository's code map: brought to the base before planning, given
 /// to the planner and the coder (`common::code_map`).
@@ -4820,6 +4821,8 @@ async fn run_passes(
         ps.checked = true;
         steps::save_plan(state, &msg.team_id, run_id, &ps).await;
     }
+    // The run's own budget is for building the plan: it starts here.
+    earned::building_starts(state, &msg.team_id, run_id).await;
 
     // --- Guard: a malformed/truncated plan must not proceed to implement ---
     // parse_openspec_files returns empty strings for any fence the model
@@ -16231,17 +16234,20 @@ struct PlanTaskFile {
     path: String,
     /// The task creates the file — it legitimately doesn't exist yet.
     is_new: bool,
+    /// It may come with a change the task waits for.
+    waits: bool,
 }
 
 /// Files the plan's task checklist actually changes, deduped, in order.
 /// Empty when the tasks don't follow the checklist format.
-fn plan_task_files(tasks: &str) -> Vec<PlanTaskFile> {
+fn plan_task_files(tasks: &str, repo: &str) -> Vec<PlanTaskFile> {
     // Each task's tag (`[create]`, `[modify]`, ...) says whether its file is
     // new; an untagged task keeps the old reading of its words.
-    feature::plan_files::planned_files(tasks)
+    feature::plan_files::planned_in(tasks, repo)
         .into_iter()
         .map(|f| PlanTaskFile {
             is_new: f.is_new(),
+            waits: f.waits,
             path: f.path,
         })
         .collect()
@@ -16255,7 +16261,7 @@ pub(crate) async fn plan_file_gaps(
     repo: &str,
     tasks: &str,
 ) -> Vec<String> {
-    let planned = feature::plan_files::planned_files(tasks);
+    let planned = feature::plan_files::planned_in(tasks, &format!("{owner}/{repo}"));
     let (existing, created) = feature::plan_files::paths_to_look_up(&planned, 10);
     let mut exists: HashMap<String, bool> = HashMap::new();
     for path in existing.into_iter().chain(created) {
@@ -16322,13 +16328,14 @@ async fn validate_plan(
     // text merely mentions ("follow the pattern in X", "see Y") aren't
     // changes; the regex mentions remain the fallback for a plan without
     // the checklist format.
-    let task_files = plan_task_files(&plan.tasks);
+    let here = format!("{repo_owner}/{repo_name}");
+    let task_files = plan_task_files(&plan.tasks, &here);
     let new_files: std::collections::HashSet<&str> = task_files
         .iter()
         .filter(|f| f.is_new)
         .map(|f| f.path.as_str())
         .collect();
-    let changed_files: Vec<String> = if task_files.is_empty() {
+    let changed_files: Vec<String> = if feature::plan_files::planned_files(&plan.tasks).is_empty() {
         mentioned_files.clone()
     } else {
         task_files.iter().map(|f| f.path.clone()).collect()
@@ -16343,6 +16350,7 @@ async fn validate_plan(
     let existing_expected: Vec<&String> = changed_files
         .iter()
         .filter(|p| !new_files.contains(p.as_str()))
+        .filter(|p| !task_files.iter().any(|f| f.waits && f.path == **p))
         .collect();
     // The files the plan changes all exist here: that settles the repo. A
     // plan that explains its cause by naming another repo (the API it reads,
@@ -16666,7 +16674,7 @@ Respond with ONLY one line: either "CORRECT" or "SWITCH owner/name"."#,
 
     // A task tagged [create] must not name a file that's already there; one
     // tagged [modify], [delete] or [replace] must name one that is.
-    let planned = feature::plan_files::planned_files(&plan.tasks);
+    let planned = feature::plan_files::planned_in(&plan.tasks, &here);
     let (_, created) = feature::plan_files::paths_to_look_up(&planned, 10);
     for path in created {
         let there = github
@@ -18376,7 +18384,7 @@ mod plan_cap_tests {
                      - [ ] src/a.ts: Also add the export\n\
                      Some prose mentioning docs/guide.md\n\
                      - [ ] Verify: nothing";
-        let files = plan_task_files(tasks);
+        let files = plan_task_files(tasks, "acme/web");
         let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(paths, vec!["src/a.ts", "src/b.ts"]);
     }
@@ -18386,7 +18394,7 @@ mod plan_cap_tests {
         let tasks = "- [ ] src/new_widget.tsx: Create the widget component\n\
                      - [ ] src/index.ts: Export the widget\n\
                      - [ ] test/widget.test.tsx: New test for the widget";
-        let files = plan_task_files(tasks);
+        let files = plan_task_files(tasks, "acme/web");
         assert!(files[0].is_new);
         assert!(!files[1].is_new);
         assert!(files[2].is_new);
@@ -18394,8 +18402,10 @@ mod plan_cap_tests {
 
     #[test]
     fn plans_without_a_checklist_fall_back() {
-        assert!(plan_task_files("Update the handler in src/a.ts and src/b.ts").is_empty());
-        assert!(plan_task_files("NO_CHANGES_NEEDED: already done").is_empty());
+        assert!(
+            plan_task_files("Update the handler in src/a.ts and src/b.ts", "acme/web").is_empty()
+        );
+        assert!(plan_task_files("NO_CHANGES_NEEDED: already done", "acme/web").is_empty());
     }
 
     #[test]
@@ -18405,7 +18415,7 @@ mod plan_cap_tests {
         let tasks: String = (0..40)
             .map(|i| format!("- [ ] src/blocks/block_{i:02}.ts: [modify] Add the new field\n"))
             .collect();
-        let files = plan_task_files(&tasks);
+        let files = plan_task_files(&tasks, "acme/web");
         assert_eq!(files.len(), 40);
         assert!(files.iter().all(|f| !f.is_new));
     }

@@ -12146,6 +12146,13 @@
             "format": "float",
             "type": "number"
           },
+          "skipped": {
+            "description": "Left out on purpose (the team proves only the pull request): there is\nno frame to show and nothing is missing.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
+          },
           "trace": {
             "description": "The Playwright trace (zip) to download.",
             "examples": [
@@ -12170,6 +12177,7 @@
         },
         "required": [
           "ran",
+          "skipped",
           "why",
           "assertions",
           "video",

@@ -493,7 +493,14 @@ async fn person_criteria(
 /// kept there.
 async fn tell_person(github: &GitHubClient, c: &Candidate, st: &State, check: Option<u64>) {
     let url = check
-        .map(|id| format!("https://github.com/{}/{}/runs/{id}", c.owner, c.repo))
+        // Never the check's own address: its id has 12 digits, which
+        // `outbound_text` takes out of a comment, link and all.
+        .map(|_| {
+            format!(
+                "https://github.com/{}/{}/pull/{}/checks",
+                c.owner, c.repo, c.pr
+            )
+        })
         .unwrap_or_default();
     let said =
         super::conversation::edit_own(github, &c.owner, &c.repo, c.pr, SLOT, &expo::note(st, &url))
@@ -722,6 +729,7 @@ async fn prove(
     st.cut.extend(r.cut.clone());
     st.dropped.extend(r.dropped.clone());
     st.secs = r.secs;
+    st.session = r.session.clone();
     st.criteria = drv::proofs(&scenarios, &r, &none);
     let missing = results["missing"].as_bool() == Some(true);
     if missing {

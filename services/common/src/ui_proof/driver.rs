@@ -133,6 +133,8 @@ pub struct Results {
     pub cut: Vec<String>,
     pub dropped: Vec<String>,
     pub secs: f32,
+    /// The simulator session's page, on Expo's own host.
+    pub session: String,
     /// The driver stopped as a whole (one line).
     pub error: String,
 }
@@ -156,6 +158,7 @@ fn leg_of(v: &Value) -> Leg {
     let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
     Leg {
         ran: v["ran"].as_bool().unwrap_or(false),
+        skipped: v["skipped"].as_bool().unwrap_or(false),
         why: crate::truncate_str(&s("why"), 300).to_string(),
         assertions: v["assertions"]
             .as_array()
@@ -207,6 +210,11 @@ pub fn read(results: &Value, cfg: &Config) -> Results {
         cut: strings(&results["cut"]),
         dropped: strings(&results["dropped"]),
         secs: results["secs"].as_f64().unwrap_or(0.0) as f32,
+        session: results["session"]
+            .as_str()
+            .filter(|u| u.starts_with("https://expo.dev/") && !u.contains(char::is_whitespace))
+            .unwrap_or("")
+            .to_string(),
         ..Default::default()
     };
     for s in &cfg.sides {

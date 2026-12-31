@@ -1283,7 +1283,10 @@ pub async fn coder_learning_as(
     let used = gu(&run, "ceil_tokens").max(gu(&run, "tokens_in") + gu(&run, "tokens_out"));
     // The used and left line is promised only where the budget is bound to
     // this message's model calls.
-    let bound = super::earned::bind_run_budget(picked.budget_tokens, used);
+    let build_from = run
+        .contains_key(super::earned::BUILD_FROM)
+        .then(|| gu(&run, super::earned::BUILD_FROM));
+    let bound = super::earned::bind_build_budget(picked.budget_tokens, used, build_from);
     let addendum = picked.block(bound);
     let by = exemplars::Use {
         at: chrono::Utc::now().to_rfc3339(),

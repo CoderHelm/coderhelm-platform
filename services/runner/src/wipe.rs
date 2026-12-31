@@ -43,6 +43,7 @@ pub fn wipe(reason: &str, everything: bool) {
         crate::kept::dir(),
         crate::runlog::dir(),
         home::state_dir().join("runs.json"),
+        crate::sent::file(),
         crate::own_tickets::kept_file(),
         crate::own_tickets::picks_file(),
     ] {

@@ -584,6 +584,19 @@ pub async fn note_account(team: &str, account: u64) {
     }
 }
 
+/// Takes back [`note_account`]: `team` gave the GitHub `account` up, so its
+/// Free plan no longer holds it.
+pub async fn forget_account(team: &str, account: u64) {
+    if account == 0 || !hosted() {
+        return;
+    }
+    if let Some(rt) = super::runtime() {
+        if let Err(e) = super::counter::unlink_account(rt.table.as_ref(), team, account).await {
+            tracing::warn!(team_id = %team, error = %e, "GitHub account link not taken back");
+        }
+    }
+}
+
 /// Sends one billing email once (its `NOTICE#` marker), through the
 /// installed effects (task 5 renders it). Never fails the caller.
 pub async fn notify_once(team: &str, template: super::Template, key: &str) {

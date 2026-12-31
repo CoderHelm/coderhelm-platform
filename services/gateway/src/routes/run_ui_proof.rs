@@ -54,6 +54,10 @@ pub struct RunUiProofLeg {
     /// The scenario ran on this side.
     #[schema(example = true)]
     pub ran: bool,
+    /// Left out on purpose (the team proves only the pull request): there is
+    /// no frame to show and nothing is missing.
+    #[schema(example = false)]
+    pub skipped: bool,
     /// Why it didn't run, or was cut.
     #[schema(example = "")]
     pub why: String,
@@ -182,6 +186,7 @@ fn side(s: &ui::Side) -> RunUiProofSide {
 fn leg(l: &ui::Leg) -> RunUiProofLeg {
     RunUiProofLeg {
         ran: l.ran,
+        skipped: l.skipped,
         why: l.why.clone(),
         assertions: l
             .assertions
@@ -226,7 +231,7 @@ pub fn view(st: &ui::State) -> RunUiProof {
                     verdict: match &v {
                         Verdict::Shown => "shown",
                         Verdict::AlreadyTrue => "already_true",
-                        Verdict::HeadOnly(_) => "head_only",
+                        Verdict::Works | Verdict::HeadOnly(_) => "head_only",
                         Verdict::Fails(_) => "fails",
                         Verdict::Unverified(_) => "unverified",
                     }
@@ -303,5 +308,24 @@ mod tests {
         assert_eq!(v.criteria[0].verdict, "head_only");
         assert!(v.unverified.iter().any(|g| g.what == "Hidden for privacy"));
         assert_eq!(v.conclusion, "neutral");
+    }
+
+    #[test]
+    fn a_side_left_out_on_purpose_is_told_from_one_that_could_not_run() {
+        let proof = |skipped: bool| {
+            view(&ui::State {
+                screen: true,
+                criteria: vec![ui::CriterionProof {
+                    base: ui::Leg {
+                        skipped,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        };
+        assert!(proof(true).criteria[0].base.skipped);
+        assert!(!proof(false).criteria[0].base.skipped);
     }
 }

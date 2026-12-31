@@ -94,7 +94,7 @@ fn every_run_of_the_checks_owes_what_the_step_cut_off() {
     let src = include_str!("../implement.rs");
     // The coder's command and its checks, each before the "no result" arm.
     let arms: Vec<_> = src
-        .match_indices("Ok(o) if o.short_of_time() =>")
+        .match_indices(" if o.short_of_time() =>")
         .map(|(at, _)| &src[at..at + 900])
         .collect();
     assert_eq!(arms.len(), 2);

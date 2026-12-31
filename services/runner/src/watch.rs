@@ -22,17 +22,18 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use runner_api::asks::{Ask, AskAnswer};
-use runner_api::steer::Conversation;
+use runner_api::steer::{Conversation, RunRow};
 
 use crate::daemon::Status;
+use crate::field::Field;
 use crate::form::Key;
 use crate::orders::Order;
-use crate::runs::{Group, Known, Row};
+use crate::runs::{Group, Known, Row, Stage};
 use crate::screen::{Event, Screen, Waker};
 use crate::steer_cli::{Remote, Talk};
 use crate::style::{Line, Paint, Tone};
 use crate::view::{self, Entry, Foot, How, Laid, Page, Steps};
-use crate::work::Work;
+use crate::work::{Item, State, What, Work};
 use crate::{home, runlog, runs};
 
 /// Seconds as the server writes a time.
@@ -52,8 +53,9 @@ pub enum Effect {
     Leave,
     Open(String),
     Copy(String),
-    /// To a run: the words, and whether it reads them at once.
-    Say(Row, String, bool),
+    /// To a run: the words, whether it reads them at once, and whether Up
+    /// may bring them back (never an answer).
+    Say(Row, String, bool, bool),
     /// The person interrupts it, and lets it go on.
     Interrupt(Row),
     GoOn(Row),
@@ -77,40 +79,45 @@ pub enum Effect {
     Look,
 }
 
-/// A line being typed.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Typed {
-    pub(crate) text: Vec<char>,
-    pub(crate) at: usize,
+/// The messages Up and Down go through while one is written: what was sent
+/// before, then what is being written now. What a person changes in one
+/// stays there until the field closes.
+#[derive(Debug, Clone, Default)]
+struct Recall {
+    texts: Vec<Field>,
+    at: usize,
 }
 
-impl Typed {
-    pub(crate) fn put(&mut self, s: &str) {
-        for c in s.chars() {
-            let c = if c.is_control() { ' ' } else { c };
-            if self.text.len() < runner_api::steer::MAX_CHARS {
-                self.text.insert(self.at, c);
-                self.at += 1;
-            }
+impl Recall {
+    fn of(repo: &str) -> Recall {
+        let mut texts: Vec<Field> = crate::sent::of(repo).iter().map(|t| Field::of(t)).collect();
+        texts.push(Field::default());
+        Recall {
+            at: texts.len() - 1,
+            texts,
         }
     }
-    pub(crate) fn string(&self) -> String {
-        self.text.iter().collect()
+
+    /// What was being written when one sent before was brought back.
+    fn left(&self) -> Option<Field> {
+        let last = self.texts.len().checked_sub(1)?;
+        (self.at < last && !self.texts[last].is_blank()).then(|| self.texts[last].clone())
     }
-    pub(crate) fn on_key(&mut self, k: &Key) {
-        match k {
-            Key::Char(c) => self.put(&c.to_string()),
-            Key::Space => self.put(" "),
-            Key::Backspace if self.at > 0 => {
-                self.at -= 1;
-                self.text.remove(self.at);
-            }
-            Key::Left => self.at = self.at.saturating_sub(1),
-            Key::Right => self.at = (self.at + 1).min(self.text.len()),
-            Key::Home => self.at = 0,
-            Key::End => self.at = self.text.len(),
-            _ => {}
-        }
+
+    /// The message before or after the one in `now`, which is kept. At the
+    /// ends it stays.
+    fn step(&mut self, up: bool, now: Field) -> Field {
+        let to = if up {
+            self.at.checked_sub(1)
+        } else {
+            Some(self.at + 1).filter(|i| *i < self.texts.len())
+        };
+        let Some(to) = to else {
+            return now;
+        };
+        self.texts[self.at] = now;
+        self.at = to;
+        self.texts[to].clone()
     }
 }
 
@@ -119,13 +126,15 @@ impl Typed {
 enum Mode {
     #[default]
     Keys,
-    Say(Row, Typed),
+    Say(Row, Field),
     /// A ticket to start.
-    Begin(Typed),
+    Begin(Field),
     Cancel(Row),
     Move(Row),
+    /// Allowing what this asks for good.
+    Always(Ask),
     /// A word to find in the log.
-    Find(Typed),
+    Find(Field),
 }
 
 /// The whole log of the run looked into, over its page.
@@ -140,7 +149,19 @@ struct Whole {
     from_list: bool,
 }
 
-/// What the server told of the run looked into.
+/// The plan of the run looked into, over its page, and where the page
+/// under it was.
+#[derive(Debug, Clone, Default)]
+struct Plan {
+    top: Option<usize>,
+    step: Option<String>,
+    open: HashSet<String>,
+    all: bool,
+    /// It was opened from the list, and goes back there.
+    from_list: bool,
+}
+
+/// What the server told of the run looked into, or of the picked one.
 #[derive(Debug, Clone, Default)]
 struct Talked {
     run: String,
@@ -162,7 +183,7 @@ impl Talked {
                     at: n.at.clone(),
                     kind: "note".into(),
                     text: n.text.clone(),
-                    item: None,
+                    item: crate::work::elsewhere(&n.text, &n.at, self.notes.len()).map(Rc::new),
                 });
             }
         }
@@ -192,8 +213,14 @@ fn told_by_steps(l: &runlog::Line) -> bool {
 
 /// A run's lines: Claude's steps and this machine's own log, and from
 /// CoderHelm what this machine didn't do itself (its steps elsewhere,
-/// messages not read yet).
-fn merge(log: &[runlog::Line], work: &Work, t: &Talked, here_now: bool) -> Vec<Entry> {
+/// messages not read yet). What was begun is stopped unless it `goes_on`.
+fn merge(
+    log: &[runlog::Line],
+    work: &Work,
+    t: &Talked,
+    here_now: bool,
+    goes_on: bool,
+) -> Vec<Entry> {
     // A step whose time isn't known comes when its Claude Code started.
     let starts: Vec<&str> = log
         .iter()
@@ -219,9 +246,23 @@ fn merge(log: &[runlog::Line], work: &Work, t: &Talked, here_now: bool) -> Vec<E
             } else {
                 i.at.clone()
             };
+            // What a run that is over left open doesn't go on.
+            let item = match &i.what {
+                What::Tool {
+                    state: State::Running,
+                    ..
+                } if !goes_on => {
+                    let mut i = Item::clone(i);
+                    if let What::Tool { state, .. } = &mut i.what {
+                        *state = State::Stopped;
+                    }
+                    Rc::new(i)
+                }
+                _ => i.clone(),
+            };
             Entry {
                 at,
-                item: Some(i.clone()),
+                item: Some(item),
                 ..Default::default()
             }
         }))
@@ -271,7 +312,9 @@ fn merge(log: &[runlog::Line], work: &Work, t: &Talked, here_now: bool) -> Vec<E
 }
 
 /// What a layout was made from: another one makes it again.
-type Made = (usize, usize, bool, bool, usize, String);
+type Made = (usize, usize, bool, u8, usize, String);
+/// The same for a run's steps: the run, its log, its stream, the news.
+type Merged = (String, usize, usize, usize, bool, String);
 
 /// The screen's state.
 #[derive(Default)]
@@ -299,6 +342,11 @@ pub struct App {
     /// Claude's steps of the run `reads` names, with `log`.
     work: Work,
     reads: String,
+    /// `work` has that run's steps too, not only its log.
+    reads_work: bool,
+    /// Those steps as entries, made again when `merged` changes.
+    entries: Rc<Vec<Entry>>,
+    merged: Option<Merged>,
     /// The first line of the steps shown; `None` follows the newest.
     top: Option<usize>,
     /// The picked step, and the ones opened ([`Entry::id`]).
@@ -308,6 +356,7 @@ pub struct App {
     /// The step to keep on its row while others change size.
     hold: Option<(String, usize)>,
     whole: Option<Whole>,
+    plan: Option<Plan>,
     laid: Rc<Laid>,
     made: Option<Made>,
     /// Counts what else changes the steps (a word from CoderHelm).
@@ -316,8 +365,20 @@ pub struct App {
     area: usize,
     tick: usize,
     server: String,
-    /// What was written to a run and not sent.
-    drafts: HashMap<String, Typed>,
+    /// CoderHelm's row of the run looked into, when it isn't in the list.
+    other: Option<RunRow>,
+    /// What was sent before, while a message is written.
+    recall: Recall,
+    /// Texts begun or not sent, by run, and whether each is an answer.
+    drafts: HashMap<String, (Field, bool)>,
+    /// The open field answers its run's question, or did at any time since
+    /// it opened: its text is never kept.
+    private: bool,
+    /// Messages CoderHelm took, and when: each is kept for Up only once
+    /// rows asked for after that say that its run asks nothing.
+    taken: Vec<(Row, String, Instant)>,
+    /// The last key that went into a field.
+    typed: Option<Instant>,
     /// The questions on the screen and since when ([`App::read`]).
     seen: HashMap<String, Instant>,
     /// When the pick last left its run by itself (the run went away).
@@ -327,6 +388,17 @@ pub struct App {
 /// How long a question is on the screen before a key answers it, so a key
 /// pressed for something else never does.
 pub(crate) const READ_FIRST: Duration = Duration::from_millis(400);
+
+/// Whether `k` can be part of a text, or its end.
+fn of_a_text(k: &Key) -> bool {
+    matches!(k, Key::Char(_) | Key::Space | Key::Enter | Key::Tab)
+}
+
+/// Whether what is said to a run answers a question of its own. That is for
+/// this run alone and can be anything, so it is never kept for another.
+fn answers(r: &Row) -> bool {
+    !r.questions.is_empty() || (r.stage == Stage::NeedsYou && r.state != "interrupted")
+}
 
 impl App {
     fn index(&self) -> Option<usize> {
@@ -343,18 +415,71 @@ impl App {
                 .cloned()
                 .or_else(|| {
                     // A run this machine never held: what the server says.
+                    let says = self.other.as_ref().filter(|r| r.run_id == *id);
                     (self.talked.run == *id && !self.talked.last.run_id.is_empty())
-                        .then(|| view::elsewhere(&self.talked.last, &self.server, self.now))
+                        .then(|| view::elsewhere(&self.talked.last, says, &self.server, self.now))
                 }),
             None => self.index().map(|i| self.rows[i].clone()),
         }
     }
 
+    /// Whether a text for `run` is no answer as the run stands now. One that
+    /// isn't in the list any more could have asked anything.
+    fn no_answer(&self, run: &str) -> bool {
+        self.every
+            .iter()
+            .find(|r| r.run_id == run)
+            .is_some_and(|r| !answers(r))
+            || self.other.as_ref().is_some_and(|r| {
+                r.run_id == run && r.status != "needs_input" && r.questions.is_empty()
+            })
+    }
+
+    /// Holds a message for Up, unless it was an answer (`keep`, from when it
+    /// went). The rows known now can be older than the run's question.
+    fn sent(&mut self, r: &Row, text: &str, keep: bool, at: Instant) {
+        if keep {
+            self.taken.push((r.clone(), text.to_string(), at));
+        }
+    }
+
+    /// CoderHelm's rows, asked for at `asked`: what was taken before that is
+    /// kept, or was an answer. Without such rows nothing is kept.
+    fn learned(&mut self, every: Vec<Row>, asked: Instant) {
+        self.set_rows(every);
+        let (known, later) = std::mem::take(&mut self.taken)
+            .into_iter()
+            .partition(|(_, _, at)| *at <= asked);
+        self.taken = later;
+        for (r, text, _) in known {
+            if self.no_answer(&r.run_id) {
+                crate::sent::keep(&r.repo, &text);
+            }
+        }
+    }
+
+    /// What a run says of itself comes before its row does: one that waits
+    /// for an answer makes every text for it one.
+    fn heard(&mut self, run: &str, c: Conversation) {
+        if c.status == "needs_input" {
+            self.private |= matches!(&self.mode, Mode::Say(r, _) if r.run_id == run);
+            self.taken.retain(|(r, _, _)| r.run_id != run);
+            if let Some((_, private)) = self.drafts.get_mut(run) {
+                *private = true;
+            }
+        }
+        self.talked.absorb(run, c);
+        self.news += 1;
+    }
+
     /// Keeps a message that didn't go, for the next `s`.
-    fn not_sent(&mut self, run: String, text: &str) {
-        let mut t = Typed::default();
-        t.put(text);
-        self.drafts.entry(run).or_insert(t);
+    fn not_sent(&mut self, r: &Row, text: &str, keep: bool, at: Instant) {
+        if self.drafts.contains_key(&r.run_id) {
+            // Another one is begun already: Up brings this one back.
+            return self.sent(r, text, keep, at);
+        }
+        self.drafts
+            .insert(r.run_id.clone(), (Field::of(text), !keep));
     }
 
     fn say_note(&mut self, tone: Tone, text: impl Into<String>) {
@@ -365,6 +490,9 @@ impl App {
     /// its neighbour.
     pub fn set_rows(&mut self, every: Vec<Row>) {
         self.every = every;
+        if let Mode::Say(r, _) = &self.mode {
+            self.private |= !self.no_answer(&r.run_id);
+        }
         self.fold();
     }
 
@@ -414,6 +542,7 @@ impl App {
         }
         if run.is_none() {
             self.whole = None;
+            self.plan = None;
         }
         self.inside = run;
         Effect::Look
@@ -460,6 +589,8 @@ impl App {
                     Some(i.saturating_sub(1))
                 } else if i + 1 < n {
                     Some(i + 1)
+                } else if self.plan.is_some() {
+                    return;
                 } else {
                     // Past the newest: it follows again.
                     self.step = None;
@@ -491,6 +622,11 @@ impl App {
         let to = (to < last).then_some(to);
         match &mut self.whole {
             Some(w) => w.top = to,
+            // A plan has no newest line to follow.
+            None if self.plan.is_some() => {
+                self.top = Some(to.unwrap_or(last));
+                self.step = None;
+            }
             None => {
                 self.top = to;
                 self.step = None;
@@ -516,7 +652,8 @@ impl App {
         let id = laid.ids[i].clone();
         self.step = Some(id.clone());
         if !laid.opens[i] {
-            return self.say_note(Tone::Dim, "That is all there is of this step.");
+            let of = if self.plan.is_some() { "task" } else { "step" };
+            return self.say_note(Tone::Dim, format!("That is all there is of this {of}."));
         }
         self.hold = Some((id.clone(), laid.spans[i].0.saturating_sub(top)));
         if self.all {
@@ -584,7 +721,7 @@ impl App {
             Key::PageDown | Key::Space => self.scroll(page),
             Key::Home | Key::Char('g') => self.scroll(isize::MIN),
             Key::End | Key::Char('G') => self.scroll(isize::MAX),
-            Key::Char('/') => self.mode = Mode::Find(Typed::default()),
+            Key::Char('/') => self.mode = Mode::Find(Field::default()),
             Key::Char('n') if self.whole.as_ref().is_some_and(|w| !w.find.is_empty()) => {
                 self.find_next()
             }
@@ -599,8 +736,45 @@ impl App {
         Effect::None
     }
 
+    /// Puts the plan of the run looked into over its page.
+    fn open_plan(&mut self, r: &Row, from_list: bool) {
+        self.plan = Some(Plan {
+            top: self.top.take(),
+            step: self.step.take(),
+            open: std::mem::take(&mut self.open),
+            all: std::mem::take(&mut self.all),
+            from_list,
+        });
+        self.top = Some(0);
+        // It opens on the task the run is at.
+        let at = r
+            .plan
+            .iter()
+            .find(|t| !t.done && t.id == r.task)
+            .or_else(|| r.plan.iter().find(|t| !t.done))
+            .or(r.plan.first());
+        if let Some(t) = at {
+            self.step = Some(t.id.clone());
+            self.hold = Some((t.id.clone(), 6));
+        }
+        self.made = None;
+    }
+
+    fn close_plan(&mut self) -> Effect {
+        let Some(p) = self.plan.take() else {
+            return Effect::None;
+        };
+        (self.top, self.step, self.open, self.all) = (p.top, p.step, p.open, p.all);
+        self.made = None;
+        if p.from_list {
+            return self.look(None);
+        }
+        Effect::None
+    }
+
     pub fn on_paste(&mut self, s: &str) {
         if let Mode::Say(_, t) | Mode::Begin(t) | Mode::Find(t) = &mut self.mode {
+            self.typed = Some(Instant::now());
             t.put(s.trim_end_matches(['\n', '\r']));
         }
     }
@@ -610,6 +784,7 @@ impl App {
         match &self.mode {
             Mode::Cancel(r) => vec![format!("cancel {}", r.run_id)],
             Mode::Move(r) => vec![format!("move {}", r.run_id)],
+            Mode::Always(a) => vec![format!("always {}", a.ask_id)],
             Mode::Say(..) | Mode::Begin(_) | Mode::Find(_) => Vec::new(),
             Mode::Keys => self
                 .asks
@@ -628,7 +803,9 @@ impl App {
     /// Whether the person had the time to read `question`.
     fn read(&self, question: &str) -> bool {
         let long = |t: &Instant| t.elapsed() >= READ_FIRST;
-        self.seen.get(question).is_some_and(long) && self.slid.as_ref().is_none_or(long)
+        self.seen.get(question).is_some_and(long)
+            && self.slid.as_ref().is_none_or(long)
+            && self.typed.as_ref().is_none_or(long)
     }
 
     /// One key.
@@ -640,6 +817,15 @@ impl App {
         ) && !matches!(k, Key::Esc | Key::Quit)
             && !self.questions().iter().all(|q| self.read(q))
         {
+            return Effect::None;
+        }
+        // Letters right after a text's end belong to it: the rest of a paste
+        // the terminal didn't mark, or of what was typed on.
+        if matches!(self.mode, Mode::Keys)
+            && of_a_text(&k)
+            && self.typed.is_some_and(|t| t.elapsed() < READ_FIRST)
+        {
+            self.typed = Some(Instant::now());
             return Effect::None;
         }
         // A key answers the last note; the keys come back.
@@ -667,16 +853,25 @@ impl App {
         match std::mem::take(&mut self.mode) {
             Mode::Keys => {}
             Mode::Say(r, mut t) => {
+                self.typed = Some(Instant::now());
                 match k {
-                    Key::Esc | Key::Quit if t.string().trim().is_empty() => {
+                    Key::Esc | Key::Quit if t.is_blank() && self.recall.left().is_none() => {
                         self.say_note(Tone::Dim, "Nothing sent.")
                     }
                     Key::Esc | Key::Quit => {
                         self.say_note(Tone::Dim, "Not sent. s puts back what you wrote.");
-                        self.drafts.insert(r.run_id, t);
+                        let t = self.recall.left().unwrap_or(t);
+                        self.drafts.insert(r.run_id, (t, self.private));
                     }
                     Key::Enter | Key::Now => match runner_api::steer::check(&t.string()) {
-                        Ok(text) => return Effect::Say(r, text, k == Key::Now),
+                        Ok(text) => {
+                            // An older one goes: what was begun waits for `s`.
+                            if let Some(t) = self.recall.left() {
+                                self.drafts.insert(r.run_id.clone(), (t, self.private));
+                            }
+                            let keep = !self.private && self.no_answer(&r.run_id);
+                            return Effect::Say(r, text, k == Key::Now, keep);
+                        }
                         Err(_) if t.string().trim().is_empty() => {
                             self.say_note(Tone::Dim, "Nothing sent.")
                         }
@@ -685,6 +880,10 @@ impl App {
                             self.mode = Mode::Say(r, t);
                         }
                     },
+                    Key::Up | Key::Down => {
+                        let t = self.recall.step(k == Key::Up, t);
+                        self.mode = Mode::Say(r, t);
+                    }
                     k => {
                         t.on_key(&k);
                         self.mode = Mode::Say(r, t);
@@ -693,6 +892,7 @@ impl App {
                 return Effect::None;
             }
             Mode::Begin(mut t) => {
+                self.typed = Some(Instant::now());
                 let ticket = t.string().trim().to_string();
                 match k {
                     Key::Enter if !ticket.is_empty() => return Effect::Begin(ticket),
@@ -744,6 +944,21 @@ impl App {
                     }
                 }
             }
+            Mode::Always(a) => {
+                let open = self.asks.iter().any(|x| x.ask_id == a.ask_id)
+                    && a.answer_at(&utc(self.now)) == AskAnswer::Pending;
+                return match k {
+                    Key::Char('y' | 'Y') if open => Effect::Answer(a, AskAnswer::Always),
+                    Key::Char('y' | 'Y') => {
+                        self.say_note(Tone::Need, "That question is over. Nothing was allowed.");
+                        Effect::None
+                    }
+                    _ => {
+                        self.say_note(Tone::Dim, "Nothing allowed. The question is still open.");
+                        Effect::None
+                    }
+                };
+            }
         }
         if self.whole.is_some() {
             return self.log_key(k);
@@ -756,9 +971,12 @@ impl App {
                 self.say_note(Tone::Dim, "Press q to leave. Your runs go on.");
                 return Effect::None;
             }
+            (Key::Esc | Key::Left | Key::Backspace, true) if self.plan.is_some() => {
+                return self.close_plan()
+            }
             (Key::Esc | Key::Left | Key::Backspace, true) => return self.look(None),
             (Key::Char('+'), false) => {
-                self.mode = Mode::Begin(Typed::default());
+                self.mode = Mode::Begin(Field::default());
                 return Effect::None;
             }
             (Key::Tab, _) => return Effect::Tickets,
@@ -842,6 +1060,14 @@ impl App {
         let Some(r) = self.row() else {
             return Effect::None;
         };
+        if self.plan.is_some() {
+            // The run's own keys come back with its page.
+            return match k {
+                Key::Char('v') => self.close_plan(),
+                Key::Char('L') => Effect::Copy(r.link),
+                _ => Effect::None,
+            };
+        }
         let key = match k {
             Key::Enter | Key::Right => "enter",
             Key::Char('e') => "e",
@@ -856,6 +1082,7 @@ impl App {
             Key::Char('o') => "o",
             Key::Char('p') => "p",
             Key::Char('l') => "l",
+            Key::Char('v') => "v",
             Key::Char('L') => "L",
             Key::Char('m') => "m",
             Key::Char('y') => "y",
@@ -886,6 +1113,11 @@ impl App {
                 "c" => format!("{} isn't interrupted.", r.ticket),
                 "r" => format!("{} can't be tried again now.", r.ticket),
                 "d" => format!("{} has no copy on this machine to read.", r.ticket),
+                "s" if r.group == Group::Working => {
+                    format!("{} is being cancelled, so it reads nothing more.", r.ticket)
+                }
+                "s" => format!("{} is over: it reads no messages.", r.ticket),
+                "v" => format!("{} has no plan on this machine.", r.ticket),
                 "x" => format!("{} isn't working.", r.ticket),
                 "m" => format!("{} can't move any more: its coding started.", r.ticket),
                 "e" => format!("This is the only run {} had.", r.ticket),
@@ -927,7 +1159,9 @@ impl App {
                 self.fold();
             }
             ("s", _) => {
-                let t = self.drafts.remove(&r.run_id).unwrap_or_default();
+                let (t, private) = self.drafts.remove(&r.run_id).unwrap_or_default();
+                self.private = private || answers(&r) || !self.no_answer(&r.run_id);
+                self.recall = Recall::of(&r.repo);
                 self.mode = Mode::Say(r, t);
             }
             ("i", _) => return Effect::Interrupt(r),
@@ -950,9 +1184,15 @@ impl App {
                 self.made = None;
                 return e;
             }
+            ("v", _) => {
+                let from_list = self.inside.is_none();
+                let e = self.look(Some(r.run_id.clone()));
+                self.open_plan(&r, from_list);
+                return e;
+            }
             ("L", _) => return Effect::Copy(r.link),
             ("y", Some(a)) => return Effect::Answer(a, AskAnswer::Once),
-            ("w", Some(a)) => return Effect::Answer(a, AskAnswer::Always),
+            ("w", Some(a)) => self.mode = Mode::Always(a),
             ("n", Some(a)) => return Effect::Answer(a, AskAnswer::Deny),
             ("y", None) => return Effect::Start(r.ticket),
             _ => {}
@@ -968,24 +1208,28 @@ impl App {
             Mode::Keys => Foot::Keys,
             Mode::Say(r, t) => Foot::Input {
                 ask: format!("To {}", r.ticket),
-                text: t.string(),
-                at: t.at,
-                hints: if r.since > 0 && r.state == "interrupted" {
-                    vec![("enter", "send and go on"), ("esc", "it keeps waiting")]
-                } else if r.since > 0 && r.state == "running" {
-                    vec![
-                        ("enter", "after this step"),
-                        ("ctrl-s", "now"),
-                        ("esc", "don't send"),
-                    ]
-                } else {
-                    vec![("enter", "send"), ("esc", "don't send")]
+                text: t.clone(),
+                hints: {
+                    let mut v = if r.since > 0 && r.state == "interrupted" {
+                        vec![("enter", "send and go on"), ("esc", "it keeps waiting")]
+                    } else if r.since > 0 && r.state == "running" {
+                        vec![
+                            ("enter", "after this step"),
+                            ("ctrl-s", "now"),
+                            ("esc", "don't send"),
+                        ]
+                    } else {
+                        vec![("enter", "send"), ("esc", "don't send")]
+                    };
+                    if self.recall.texts.len() > 1 {
+                        v.push(("up", "sent before"));
+                    }
+                    v
                 },
             },
             Mode::Begin(t) => Foot::Input {
                 ask: "Start which ticket".into(),
-                text: t.string(),
-                at: t.at,
+                text: t.clone(),
                 hints: vec![
                     ("enter", "start it on this machine"),
                     ("esc", "don't start"),
@@ -993,13 +1237,20 @@ impl App {
             },
             Mode::Find(t) => Foot::Input {
                 ask: "Find".into(),
-                text: t.string(),
-                at: t.at,
+                text: t.clone(),
                 hints: vec![("enter", "find"), ("esc", "don't")],
             },
             Mode::Cancel(r) => Foot::Confirm {
                 ask: runs::cancel_words(r),
                 hints: vec![("y", "cancel the run"), ("n", "keep going")],
+            },
+            Mode::Always(a) => Foot::Confirm {
+                ask: format!(
+                    "Allow {} in every run of {} from now on?",
+                    crate::style::clean(&a.subject),
+                    a.repo
+                ),
+                hints: vec![("y", "always allow it"), ("n", "not that")],
             },
             Mode::Move(r) => Foot::Confirm {
                 ask: format!("Where should {} run instead?", r.ticket),
@@ -1040,12 +1291,15 @@ impl App {
         }
         let foot = self.foot();
         // What the picked run does, on the list too.
-        let peek = if self.inside.is_none() && self.reads == self.picked && self.works_here() {
-            let all = merge(&self.log, &self.work, &Talked::default(), true);
-            view::peek(&all, 4, w, &p)
-        } else {
-            Vec::new()
+        let shown = self.row();
+        let entries = match &shown {
+            Some(r) if self.reads == r.run_id || self.talked.run == r.run_id => self.entries_of(r),
+            _ => Rc::default(),
         };
+        let doing = shown
+            .as_ref()
+            .filter(|r| self.reads == r.run_id)
+            .and_then(|r| self.now_words(r));
         let g = Page {
             status: self.status.as_ref(),
             rows: &self.rows,
@@ -1058,7 +1312,8 @@ impl App {
             h,
             wide: 0,
             p,
-            peek: &peek,
+            steps: &entries,
+            doing: doing.as_ref(),
         };
         if self.help {
             return view::help_page(&g, &mut self.help_at);
@@ -1066,7 +1321,7 @@ impl App {
         let Some(id) = &self.inside else {
             return view::list_page(&g);
         };
-        let r = self.row().unwrap_or_else(|| Row {
+        let r = shown.unwrap_or_else(|| Row {
             run_id: id.clone(),
             ticket: id.clone(),
             said: crate::runs::Said {
@@ -1079,7 +1334,13 @@ impl App {
         });
         let live = r.since > 0;
         let whole = self.whole.is_some();
-        let sw = if whole {
+        let over = match (whole, &self.plan) {
+            (true, _) => 1,
+            // Which tasks are done changes it too.
+            (_, Some(_)) => 2 + (r.tasks_done % 200) as u8,
+            _ => 0,
+        };
+        let sw = if over > 0 {
             w.saturating_sub(1).max(1)
         } else {
             view::steps_width(w, &r)
@@ -1088,12 +1349,11 @@ impl App {
             sw,
             self.news + self.log.len(),
             live,
-            whole,
+            over,
             self.work.version as usize,
             format!("{}{}", self.all, self.open.len()),
         );
         if self.made.as_ref() != Some(&made) {
-            let entries = merge(&self.log, &self.work, &self.talked, live);
             let how = How {
                 w: sw,
                 plan: &r.plan,
@@ -1102,7 +1362,11 @@ impl App {
                 times: whole,
                 live,
             };
-            self.laid = Rc::new(view::lay(&entries, &how, &p));
+            self.laid = Rc::new(if self.plan.is_some() {
+                view::lay_plan(&r, &self.open, self.all, sw, &p)
+            } else {
+                view::lay(&entries, &how, &p)
+            });
             self.made = Some(made);
         }
         let laid = self.laid.clone();
@@ -1112,6 +1376,14 @@ impl App {
             }
         }
         let (lines, area) = match &self.whole {
+            None if self.plan.is_some() => view::plan_page(
+                &g,
+                &r,
+                &laid,
+                self.top.unwrap_or(0),
+                self.step_at(),
+                self.all,
+            ),
             Some(l) => view::log_page(&g, &r, &laid, l.top, &l.find),
             None => view::run_page(
                 &g,
@@ -1120,7 +1392,6 @@ impl App {
                     laid: &laid,
                     top: self.top,
                     picked: self.step_at(),
-                    now: self.now_words(&r),
                     all: self.all,
                 },
             ),
@@ -1129,10 +1400,40 @@ impl App {
         lines
     }
 
-    /// Whether the picked run works on this machine now.
+    /// A run's steps, made again only when something new came.
+    fn entries_of(&mut self, r: &Row) -> Rc<Vec<Entry>> {
+        let live = r.since > 0;
+        let new: Merged = (
+            r.run_id.clone(),
+            self.log.len(),
+            self.work.version as usize,
+            self.news,
+            live,
+            r.state.clone(),
+        );
+        if self.merged.as_ref() != Some(&new) {
+            // What was read of another run isn't this one's.
+            let (log, work): (&[runlog::Line], &Work) = if self.reads == r.run_id {
+                (&self.log, &self.work)
+            } else {
+                (&[], &Work::default())
+            };
+            let nothing = Talked::default();
+            let talked = if self.talked.run == r.run_id {
+                &self.talked
+            } else {
+                &nothing
+            };
+            let goes_on = live && r.state != "interrupted";
+            self.entries = Rc::new(merge(log, work, talked, live, goes_on));
+            self.merged = Some(new);
+        }
+        self.entries.clone()
+    }
+
+    /// Whether the picked run is held on this machine now.
     fn works_here(&self) -> bool {
-        self.row()
-            .is_some_and(|r| r.since > 0 && r.group == Group::Working)
+        self.row().is_some_and(|r| r.since > 0)
     }
 
     /// What a run here does now, and for how many seconds.
@@ -1175,7 +1476,11 @@ impl App {
             };
             return Some((what, 0));
         }
-        Some((self.work.doing.clone(), secs(&self.work.doing_at)))
+        let mut what = self.work.doing.clone();
+        if let n @ 2.. = self.work.at_once() {
+            what.push_str(&format!(", and {} more at once", n - 1));
+        }
+        Some((what, secs(&self.work.doing_at)))
     }
 
     /// Reads this machine's files again.
@@ -1186,24 +1491,30 @@ impl App {
         self.read_steps();
     }
 
-    /// Reads on in the run looked into, or the picked one while it works.
+    /// Reads on in the run looked into, or the picked one: all of it while
+    /// it works, else only its log, so the mark moves at once past a run
+    /// with a long stream.
     fn read_steps(&mut self) {
-        let id = match &self.inside {
-            Some(id) => id.clone(),
-            None if self.works_here() => self.picked.clone(),
-            None => return,
+        let (id, work) = match &self.inside {
+            Some(id) => (id.clone(), true),
+            None if self.picked.is_empty() => return,
+            None => (self.picked.clone(), self.works_here()),
         };
-        if self.reads != id {
+        if self.reads != id || (work && !self.reads_work) {
             self.log.clear();
             self.log_at = 0;
             self.work = Work::default();
             self.made = None;
+            self.merged = None;
+            self.reads_work = work;
             self.reads.clone_from(&id);
         }
         let (lines, at) = runlog::read_from(&id, self.log_at);
         self.log_at = at;
         self.log.extend(lines);
-        self.work.read(&id);
+        if self.reads_work {
+            self.work.read(&id);
+        }
     }
 }
 
@@ -1211,21 +1522,26 @@ impl App {
 
 /// From the thread beside the screen.
 enum News {
-    Known(Known),
+    /// The server's rows, that of a run looked into which isn't among them,
+    /// and when they were asked for.
+    Known(Known, Option<Box<RunRow>>, Instant),
     Asks(Vec<Ask>),
     Talk(String, Box<Conversation>),
     /// A run that can't be read: why.
     NoTalk(String, String),
     /// A key's answer.
     Did(Tone, String),
-    /// A message that wasn't sent: to which run, its words, and why.
-    NotSent(String, String, String),
+    /// A message to a run: its words, whether they may be kept, and what
+    /// CoderHelm says or why it didn't go.
+    Said(Box<Row>, String, bool, Result<String, String>, Instant),
 }
 
 /// To it.
 enum Want {
     /// The run looked into.
     Look(Option<String>),
+    /// The picked run on the list, when it works elsewhere.
+    Glance(Option<String>),
     /// Something here changed: ask again now.
     Again,
 }
@@ -1235,6 +1551,9 @@ const BUSY: Duration = Duration::from_secs(20);
 const IDLE: Duration = Duration::from_secs(60);
 const ASKS: Duration = Duration::from_secs(4);
 const TALK: Duration = Duration::from_secs(2);
+const GLANCE: Duration = Duration::from_secs(5);
+/// How long the mark rests on a run before CoderHelm is asked about it.
+const RESTS: Duration = Duration::from_millis(400);
 
 #[derive(Clone)]
 struct Tell {
@@ -1257,13 +1576,18 @@ fn beside(r: Remote, rx: Receiver<Want>, tell: Tell) {
     let mut last_known: Option<Instant> = None;
     let mut last_asks: Option<Instant> = long_ago;
     let mut last_talk: Option<Instant> = None;
+    let mut every = TALK;
     let mut had_asks = false;
     let due = |at: Option<Instant>, every: Duration| at.is_none_or(|t| t.elapsed() >= every);
     let mut elsewhere = false;
     loop {
         match rx.recv_timeout(Duration::from_secs(1)) {
-            Ok(Want::Look(run)) => {
-                look = run;
+            Ok(want @ (Want::Look(_) | Want::Glance(_))) => {
+                (look, every) = match want {
+                    Want::Glance(run) => (run, GLANCE),
+                    Want::Look(run) => (run, TALK),
+                    Want::Again => unreachable!("matched above"),
+                };
                 cursor.clear();
                 last_talk = None;
             }
@@ -1275,7 +1599,7 @@ fn beside(r: Remote, rx: Receiver<Want>, tell: Tell) {
             Err(RecvTimeoutError::Disconnected) => return,
         }
         if let Some(run) = &look {
-            if due(last_talk, TALK) {
+            if due(last_talk, every) {
                 last_talk = Some(Instant::now());
                 match r.conversation(run, &cursor) {
                     Ok(c) => {
@@ -1319,7 +1643,7 @@ fn beside(r: Remote, rx: Receiver<Want>, tell: Tell) {
             crate::handover::refresh(last_known.is_none());
             last_known = Some(Instant::now());
             let known = runs::known();
-            let ids: Vec<String> = here
+            let mut ids: Vec<String> = here
                 .iter()
                 .filter(|e| {
                     !known
@@ -1328,12 +1652,29 @@ fn beside(r: Remote, rx: Receiver<Want>, tell: Tell) {
                 })
                 .map(|e| e.run_id.clone())
                 .collect();
+            let inside = look.as_ref().filter(|_| every == TALK);
+            let other = inside.filter(|id| !here.iter().any(|e| e.run_id == **id));
+            // First: only so many are answered.
+            ids.splice(0..0, other.cloned());
+            let asked = Instant::now();
             if let Ok(rows) = r.runs_of(&ids) {
-                elsewhere = rows.iter().any(|r| r.mine && r.status == "running");
-                tell.send(News::Known(runs::learn(&rows, true)));
+                let other = rows.iter().find(|r| Some(&r.run_id) == other);
+                elsewhere = rows
+                    .iter()
+                    .any(|r| (r.mine || Some(r) == other) && r.status == "running");
+                let other = other.cloned().map(Box::new);
+                tell.send(News::Known(runs::learn(&rows, true), other, asked));
             }
         }
     }
+}
+
+/// Whether the run waits for an answer now, also when that can't be read.
+fn asks_now(r: &Remote, run: &str) -> bool {
+    r.runs_of(&[run.to_string()]).map_or(true, |rows| {
+        rows.iter()
+            .any(|x| x.run_id == run && (x.status == "needs_input" || !x.questions.is_empty()))
+    })
 }
 
 /// Does what a key asked, on its own thread; the answer comes back as a
@@ -1342,8 +1683,12 @@ fn act(r: Option<Remote>, e: Effect, tell: Tell, again: Option<Sender<Want>>) {
     std::thread::spawn(move || {
         let (tone, said) = match &e {
             Effect::Open(link) => {
-                crate::notify::open(link);
-                (Tone::Dim, "Opened in your browser.".to_string())
+                if crate::notify::open(link) {
+                    (Tone::Dim, "Opened in your browser.".to_string())
+                } else {
+                    // Nothing here opens it: the link itself, to select.
+                    (Tone::Text, link.clone())
+                }
             }
             Effect::Copy(link) => match crate::notify::copy(link) {
                 true => (Tone::Good, format!("Copied {link}")),
@@ -1359,8 +1704,11 @@ fn act(r: Option<Remote>, e: Effect, tell: Tell, again: Option<Sender<Want>>) {
                     ));
                     return;
                 };
+                // Its answer can end the question, and rows read after that
+                // say nothing of it: so it is asked for before, too.
+                let calm = !matches!(&e, Effect::Say(row, ..) if asks_now(r, &row.run_id));
                 let done = match &e {
-                    Effect::Say(row, text, now) => {
+                    Effect::Say(row, text, now, _) => {
                         crate::steer_cli::tell(r, &row.run_id, text, *now, row.since > 0)
                     }
                     Effect::Retry(row) => r
@@ -1376,13 +1724,15 @@ fn act(r: Option<Remote>, e: Effect, tell: Tell, again: Option<Sender<Want>>) {
                     }
                     _ => return,
                 };
-                match done {
-                    Err(why) if matches!(e, Effect::Say(..)) => {
-                        if let Effect::Say(row, text, _) = e {
-                            tell.send(News::NotSent(row.run_id, text, why));
-                        }
-                        return;
+                if let Effect::Say(row, text, _, keep) = e {
+                    let at = Instant::now();
+                    if let (Ok(_), Some(a)) = (&done, again) {
+                        let _ = a.send(Want::Again);
                     }
+                    tell.send(News::Said(Box::new(row), text, keep && calm, done, at));
+                    return;
+                }
+                match done {
                     Ok(t) => (Tone::Good, t),
                     Err(t) => (Tone::Bad, t),
                 }
@@ -1433,12 +1783,8 @@ fn page(text: &str, command: &str) {
 /// The screen, on the list or inside `run`, until the person leaves.
 /// The tab's title: how many runs wait for the person, else how many work.
 fn title(rows: &[Row]) -> String {
-    let n = |g: Group| rows.iter().filter(|r| r.group == g).count();
-    let on = rows
-        .iter()
-        .filter(|r| r.group == Group::Working && !r.queued)
-        .count();
-    match (n(Group::NeedsYou), on) {
+    let n = |s: Stage| rows.iter().filter(|r| r.stage == s).count();
+    match (n(Stage::NeedsYou), n(Stage::Working)) {
         (0, 0) => "CoderHelm".into(),
         (0, 1) => "1 running · CoderHelm".into(),
         (0, w) => format!("{w} running · CoderHelm"),
@@ -1498,6 +1844,8 @@ pub fn run(run: Option<String>) -> i32 {
     }
     let still = still();
     let mut read = Instant::now();
+    let mut rests = (String::new(), Instant::now());
+    let mut glance: Option<String> = None;
     let mut states: Vec<(String, String)> = Vec::new();
     loop {
         s.title(&title(&app.rows));
@@ -1511,7 +1859,7 @@ pub fn run(run: Option<String>) -> i32 {
             && app
                 .rows
                 .iter()
-                .any(|r| r.group == Group::Working && r.since > 0);
+                .any(|r| r.stage == Stage::Working && r.since > 0);
         let step = Duration::from_millis(if moving { 200 } else { 1000 });
         let event = s.wait(step);
         if let (Event::Key(_) | Event::Paste(_), Some(r)) = (&event, &remote) {
@@ -1604,20 +1952,38 @@ pub fn run(run: Option<String>) -> i32 {
         }
         // Claude's next step shows as soon as it is written.
         app.read_steps();
+        // A picked run that works elsewhere has its news at CoderHelm.
+        if app.inside.is_some() {
+            glance = None;
+        } else {
+            if rests.0 != app.picked {
+                rests = (app.picked.clone(), Instant::now());
+            }
+            let away = app
+                .row()
+                .filter(|r| r.since == 0 && !matches!(r.stage, Stage::Ended | Stage::WithYou))
+                .map(|r| r.run_id);
+            if away != glance && (away.is_none() || rests.1.elapsed() >= RESTS) {
+                glance.clone_from(&away);
+                ask(Want::Glance(away));
+            }
+        }
         if !still {
             app.tick = (chrono::Utc::now().timestamp_millis() / 200) as usize;
         }
         while let Ok(n) = news.try_recv() {
             match n {
-                News::Known(k) => {
+                News::Known(k, other, asked) => {
                     known = k;
-                    app.set_rows(runs::rows_with(&known));
+                    app.other = other.map(|r| *r);
+                    app.learned(runs::rows_with(&known), asked);
                 }
                 News::Asks(a) => app.asks = a,
                 News::Talk(run, c) => {
-                    if app.inside.as_deref() == Some(run.as_str()) {
-                        app.talked.absorb(&run, *c);
-                        app.news += 1;
+                    if app.inside.as_deref() == Some(run.as_str())
+                        || (app.inside.is_none() && app.picked == run)
+                    {
+                        app.heard(&run, *c);
                     }
                 }
                 News::NoTalk(run, why) => {
@@ -1626,8 +1992,13 @@ pub fn run(run: Option<String>) -> i32 {
                         app.say_note(Tone::Bad, why);
                     }
                 }
-                News::NotSent(run, text, why) => {
-                    app.not_sent(run, &text);
+                News::Said(r, text, keep, Ok(said), at) => {
+                    app.sent(&r, &text, keep, at);
+                    app.say_note(Tone::Good, said);
+                    app.read_here(&known);
+                }
+                News::Said(r, text, keep, Err(why), at) => {
+                    app.not_sent(&r, &text, keep, at);
                     app.say_note(Tone::Bad, format!("{why} s puts back what you wrote."));
                 }
                 News::Did(tone, t) => {
@@ -1698,6 +2069,12 @@ mod tests {
         let then = Instant::now() - READ_FIRST * 2;
         a.seen.values_mut().for_each(|t| *t = then);
         a.slid = None;
+    }
+
+    /// `k`, long enough after a text was closed.
+    fn later(a: &mut App, k: Key) -> Effect {
+        a.typed = None;
+        a.on_key(k)
     }
 
     fn typed(a: &mut App, s: &str) {
@@ -1803,7 +2180,7 @@ mod tests {
     fn saying_something_types_a_line_and_sends_it() {
         let _h = home::testenv::home("watch-say");
         let mut a = app();
-        a.on_key(Key::Char('s'));
+        later(&mut a, Key::Char('s'));
         typed(&mut a, "use the old helpr");
         a.on_key(Key::Left);
         typed(&mut a, "e");
@@ -1812,26 +2189,181 @@ mod tests {
         // The letters are text here, not keys.
         assert!(text(&mut a).contains("after this step"));
         assert!(matches!(a.on_key(Key::Enter),
-            Effect::Say(r, t, false) if r.run_id == "r1" && t == "use the old helpe firstr"));
-        a.on_key(Key::Char('s'));
+            Effect::Say(r, t, false, true) if r.run_id == "r1" && t == "use the old helpe firstr"));
+        later(&mut a, Key::Char('s'));
         assert_eq!(a.on_key(Key::Esc), Effect::None);
         assert!(text(&mut a).contains("Nothing sent."));
         // What was written is never lost: closed by hand, or not sent.
-        a.on_key(Key::Char('s'));
+        later(&mut a, Key::Char('s'));
         typed(&mut a, "keep the icon");
         a.on_key(Key::Quit);
         assert!(text(&mut a).contains("s puts back what you wrote"));
         a.on_key(Key::Down);
-        a.on_key(Key::Char('s'));
+        later(&mut a, Key::Char('s'));
         assert!(!text(&mut a).contains("keep the icon"), "another run");
         a.on_key(Key::Esc);
         a.on_key(Key::Up);
-        a.on_key(Key::Char('s'));
+        later(&mut a, Key::Char('s'));
         assert!(matches!(a.on_key(Key::Now),
-            Effect::Say(r, t, true) if r.run_id == "r1" && t == "keep the icon"));
-        a.not_sent("r1".into(), "keep the icon");
-        a.on_key(Key::Char('s'));
+            Effect::Say(r, t, true, true) if r.run_id == "r1" && t == "keep the icon"));
+        let r = a.row().unwrap();
+        a.not_sent(&r, "keep the icon", true, Instant::now());
+        later(&mut a, Key::Char('s'));
         assert!(text(&mut a).contains("To FERN-12 › keep the icon"));
+    }
+
+    /// A text is an answer when its run asks as it is opened, while it is
+    /// written, as it goes, or as CoderHelm takes it.
+    #[test]
+    fn a_text_is_no_answer_only_when_the_run_never_asked() {
+        let _h = home::testenv::home("watch-private");
+        let keeps = |e: Effect| match e {
+            Effect::Say(_, _, _, keep) => keep,
+            e => panic!("{e:?}"),
+        };
+        let kept = || !crate::sent::of("fernway/shop").is_empty();
+        let calm = app().every;
+        let mut asks = calm.clone();
+        let at = asks.iter().position(|r| r.run_id == "r1").unwrap();
+        asks[at].stage = Stage::NeedsYou;
+        let gone: Vec<Row> = calm.iter().filter(|r| r.run_id != "r1").cloned().collect();
+        for (then, back) in [(&asks, true), (&asks, false), (&gone, false)] {
+            let mut a = app();
+            a.on_key(Key::Char('s'));
+            typed(&mut a, "hunter two");
+            a.set_rows(then.clone());
+            if back {
+                // It asks no more when it goes: it was asked all the same.
+                a.set_rows(calm.clone());
+            }
+            assert!(!keeps(a.on_key(Key::Enter)));
+        }
+        // Left and taken up again it stays an answer.
+        let mut a = app();
+        a.on_key(Key::Char('s'));
+        typed(&mut a, "hunter two");
+        a.set_rows(asks.clone());
+        a.on_key(Key::Esc);
+        a.set_rows(calm.clone());
+        later(&mut a, Key::Char('s'));
+        assert!(!keeps(a.on_key(Key::Enter)));
+        // It asks once the text is on its way, or the run is gone by then.
+        let r = calm[at].clone();
+        let now = Instant::now;
+        for then in [&asks, &gone] {
+            let mut a = app();
+            // The rows here know nothing of the question yet.
+            let before = now();
+            a.sent(&r, "hunter two", true, now());
+            a.not_sent(&r, "begun", true, now());
+            a.not_sent(&r, "hunter two", true, now());
+            assert!(!kept());
+            // Rows asked for before it went say nothing of it either.
+            a.learned(calm.clone(), before - READ_FIRST);
+            assert!(!kept());
+            a.learned(then.clone(), now());
+            assert!(!kept());
+            a.learned(calm.clone(), now());
+            assert!(!kept());
+        }
+        // Its own page says that it asks before any row does.
+        let mut asking = conversation("");
+        (asking.run_id, asking.status) = ("r1".into(), "needs_input".into());
+        let mut a = app();
+        a.on_key(Key::Char('s'));
+        typed(&mut a, "hunter two");
+        a.heard("r1", asking.clone());
+        assert!(!keeps(a.on_key(Key::Enter)));
+        a.sent(&r, "hunter two", true, now());
+        a.heard("r1", asking);
+        a.sent(&r, "hunter two", false, now());
+        a.learned(calm.clone(), now());
+        assert!(!kept());
+        a.sent(&r, "Keep the icon", true, now());
+        assert!(!kept());
+        a.learned(calm.clone(), now());
+        assert_eq!(crate::sent::of("fernway/shop"), ["Keep the icon"]);
+    }
+
+    /// The rest of a paste whose first line sent the text stops nothing.
+    #[test]
+    fn letters_right_after_a_text_are_no_keys() {
+        let _h = home::testenv::home("watch-tail");
+        for end in [Key::Enter, Key::Now, Key::Esc] {
+            let mut a = app();
+            a.on_key(Key::Char('s'));
+            typed(&mut a, "keep it");
+            a.on_key(end);
+            for c in "i x c+".chars() {
+                let k = if c == ' ' { Key::Space } else { Key::Char(c) };
+                assert_eq!(a.on_key(k), Effect::None);
+                assert!(matches!(a.mode, Mode::Keys), "{c}");
+            }
+            assert_eq!(a.on_key(Key::Enter), Effect::None);
+            // The arrows move at once, and a moment later all keys work.
+            let was = a.picked.clone();
+            a.on_key(Key::Down);
+            assert_ne!(a.picked, was);
+            a.on_key(Key::Up);
+            assert!(matches!(
+                later(&mut a, Key::Char('i')),
+                Effect::Interrupt(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn up_brings_back_what_was_sent_and_down_what_is_written() {
+        let _h = home::testenv::home("watch-recall");
+        for t in ["Keep the icon", "Use the label"] {
+            crate::sent::keep("fernway/shop", t);
+        }
+        crate::sent::keep("fernway/site", "Another repository");
+        let mut a = app();
+        assert_eq!(a.row().unwrap().repo, "fernway/shop");
+        let now = |a: &App| match &a.mode {
+            Mode::Say(_, t) => t.string(),
+            _ => panic!("closed"),
+        };
+        later(&mut a, Key::Char('s'));
+        typed(&mut a, "And the co");
+        // Up past the oldest and down past the newest stay where they are.
+        let mut seen = Vec::new();
+        for k in [Key::Up, Key::Up, Key::Up, Key::Down, Key::Down, Key::Down] {
+            assert_eq!(a.on_key(k), Effect::None);
+            seen.push(now(&a));
+        }
+        assert_eq!(
+            seen,
+            [
+                "Use the label",
+                "Keep the icon",
+                "Keep the icon",
+                "Use the label",
+                "And the co",
+                "And the co"
+            ]
+        );
+        // One brought back is changed and sent as any other.
+        a.on_key(Key::Up);
+        typed(&mut a, " too");
+        a.on_key(Key::Down);
+        assert_eq!(now(&a), "And the co");
+        a.on_key(Key::Up);
+        assert!(matches!(a.on_key(Key::Enter),
+            Effect::Say(_, t, false, true) if t == "Use the label too"));
+        // What was begun is there again, after that and after Esc.
+        later(&mut a, Key::Char('s'));
+        assert_eq!(now(&a), "And the co");
+        a.on_key(Key::Up);
+        a.on_key(Key::Esc);
+        later(&mut a, Key::Char('s'));
+        assert_eq!(now(&a), "And the co");
+        a.on_key(Key::Esc);
+        // With no message being written the arrows move the mark.
+        let was = a.picked.clone();
+        a.on_key(Key::Down);
+        assert_ne!(a.picked, was);
     }
 
     #[test]
@@ -1839,12 +2371,12 @@ mod tests {
         let _h = home::testenv::home("watch-title");
         let mut a = app();
         for r in &mut a.rows {
-            r.group = Group::Recent;
+            r.stage = Stage::Ended;
         }
         assert_eq!(title(&a.rows), "CoderHelm");
-        a.rows[0].group = Group::Working;
+        a.rows[0].stage = Stage::Working;
         assert_eq!(title(&a.rows), "1 running · CoderHelm");
-        a.rows[1].group = Group::NeedsYou;
+        a.rows[1].stage = Stage::NeedsYou;
         assert_eq!(title(&a.rows), "1 needs you · CoderHelm");
     }
 
@@ -1887,12 +2419,12 @@ mod tests {
         a.on_key(Key::Char('+'));
         assert_eq!(a.on_key(Key::Enter), Effect::None);
         assert!(text(&mut a).contains("Nothing started."));
-        a.on_key(Key::Char('+'));
+        later(&mut a, Key::Char('+'));
         typed(&mut a, "FERN-40");
         assert!(text(&mut a).contains("Start which ticket › FERN-40"));
         assert_eq!(a.on_key(Key::Enter), Effect::Begin("FERN-40".into()));
         a.on_key(Key::End);
-        assert_eq!(a.on_key(Key::Char('r')), Effect::None);
+        assert_eq!(later(&mut a, Key::Char('r')), Effect::None);
         a.rows.last_mut().unwrap().can_retry = true;
         assert!(matches!(a.on_key(Key::Char('r')), Effect::Retry(_)));
     }
@@ -1965,10 +2497,23 @@ mod tests {
             a.on_key(Key::Char('y')),
             Effect::Answer(_, AskAnswer::Once)
         ));
+        // For good only after a second look, and only for this question.
+        assert_eq!(a.on_key(Key::Char('w')), Effect::None);
+        assert!(text(&mut a)
+            .contains("Allow fonts.example.com in every run of fernway/shop from now on?"));
+        drawn(&mut a);
+        assert_eq!(a.on_key(Key::Enter), Effect::None);
+        assert!(text(&mut a).contains("Nothing allowed."));
+        drawn(&mut a);
+        a.on_key(Key::Char('w'));
+        // The answer to a question not read yet isn't one.
+        assert_eq!(a.on_key(Key::Char('y')), Effect::None);
+        drawn(&mut a);
         assert!(matches!(
-            a.on_key(Key::Char('w')),
+            a.on_key(Key::Char('y')),
             Effect::Answer(_, AskAnswer::Always)
         ));
+        drawn(&mut a);
         assert!(matches!(
             a.on_key(Key::Char('n')),
             Effect::Answer(_, AskAnswer::Deny)
@@ -2043,7 +2588,7 @@ mod tests {
             let mut a = steps(n);
             assert_eq!(marked(&mut a), "");
             a.on_key(Key::Up);
-            let want = |i: usize| format!("▎● Run echo step {i}");
+            let want = |i: usize| format!("▎✓ Run echo step {i}");
             assert!(marked(&mut a).starts_with(&want(n - 1)), "{}", text(&mut a));
             for i in (0..n - 1).rev() {
                 a.on_key(Key::Up);
@@ -2150,6 +2695,7 @@ mod tests {
         };
         let mut a = app();
         a.look(Some("r1".into()));
+        a.reads = "r1".into();
         a.log = vec![
             l(203, "start", "Round 0 started on this machine: planning"),
             l(202, "prep", "Getting the code from GitHub"),
@@ -2198,7 +2744,7 @@ mod tests {
             l(9, "reply", "I'll keep it."),
             l(40, "step", "Edited a.ts"),
         ];
-        let got: Vec<String> = merge(&log, &Work::default(), &t, true)
+        let got: Vec<String> = merge(&log, &Work::default(), &t, true, true)
             .into_iter()
             .map(|e| e.text)
             .collect();
@@ -2228,5 +2774,18 @@ mod tests {
         assert!(t.contains("FERN-20  Sort the size filter"), "{t}");
         assert!(t.contains("CoderHelm: I'll keep it."), "{t}");
         assert!(t.contains("Coding"), "{t}");
+        // Its row brings what a conversation doesn't have.
+        a.other = Some(RunRow {
+            run_id: "r9".into(),
+            started_at: utc(NOW - 14 * 60),
+            pr_number: 431,
+            pr_url: "https://github.com/fernway/shop/pull/431".into(),
+            ..Default::default()
+        });
+        a.made = None;
+        let t = text(&mut a);
+        assert!(t.contains("started 14m ago"), "{t}");
+        let keys = view::keys_for(a.row().as_ref(), &[]);
+        assert!(keys.contains(&("p", "pull request")), "{keys:?}");
     }
 }

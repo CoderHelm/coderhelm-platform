@@ -135,6 +135,16 @@ pub fn unverified_line(why: &str) -> String {
     )
 }
 
+/// The same for a fix that was `held` before the run that gave no result:
+/// both are said, never "the first run".
+pub fn unverified_after_hold(why: &str, held: &str) -> String {
+    format!(
+        "Unverified: {}. The fix was held before that: {}. CI decides.",
+        why.trim(),
+        held.trim().trim_end_matches('.')
+    )
+}
+
 /// A check the sandbox runs before a push, from the repository's own files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PkgStep {
