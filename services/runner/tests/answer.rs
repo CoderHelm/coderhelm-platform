@@ -387,7 +387,7 @@ fn without_an_answer_a_program_hears_from_when_what_it_reads_is() {
     let all = v["all"].as_array().unwrap();
     let listed = all.iter().find(|r| r["run_id"] == WORKS).unwrap();
     for v in [&one, listed] {
-        for k in ["working", "now", "can"] {
+        for k in ["working", "needs_you", "now", "can"] {
             assert!(v.get(k).is_none(), "{k}: {v}");
         }
         assert!(v["as_of"].as_str().is_some_and(|t| t.ends_with('Z')), "{v}");

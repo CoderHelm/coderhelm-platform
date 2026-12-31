@@ -181,7 +181,14 @@ fn both(row: &Row, e: Option<&Entry>, x: Option<&RunRow>, server: Option<&RunNow
     };
     let session = e.is_some_and(|e| !e.model.is_empty());
     let more = match row.state.as_str() {
-        "running" if row.since > 0 && session && row.said.words != "Cancelling" => Some(INTERRUPT),
+        "running"
+            if row.since > 0
+                && session
+                && row.said.words != "Cancelling"
+                && row.action != crate::view::INTERRUPTING =>
+        {
+            Some(INTERRUPT)
+        }
         "interrupted" | "awaiting_start" if row.group == Group::NeedsYou => Some(CONTINUE),
         _ => None,
     };
@@ -285,7 +292,7 @@ fn put(v: &mut Value, n: &RunNow) {
 /// isn't known, and the rest is from its last answer, `at`.
 fn unanswered(v: &mut Value, at: Option<&String>) {
     let Some(o) = v.as_object_mut() else { return };
-    for k in ["working", "now", "now_since", "can"] {
+    for k in ["working", "needs_you", "now", "now_since", "can"] {
         o.remove(k);
     }
     if let Some(at) = at {
@@ -408,7 +415,8 @@ fn full(
     let here = is_here(row);
     let own = |theirs: usize| e.filter(|_| here || theirs == 0);
     let tasks = match own(view.tasks.len()) {
-        Some(e) if !e.plan.is_empty() => tasks(e, n.working),
+        // Which one it is at, and which wait, is only known from an answer.
+        Some(e) if !e.plan.is_empty() => tasks(e, n.working && (here || x.is_some())),
         _ => view.tasks,
     };
     let steps = match own(view.steps.len()) {
@@ -567,6 +575,38 @@ mod tests {
         // It reported on no task: how many are done isn't known.
         assert_eq!((n.tasks_done, n.tasks_total), (None, Some(7)));
         assert!(n.context.is_none() && n.model.is_empty());
+    }
+
+    /// Without an answer about a run elsewhere, which task it is at and which
+    /// ones wait isn't known either.
+    #[test]
+    fn without_an_answer_no_task_is_said_to_wait() {
+        let e = Entry {
+            ended_at: at(3),
+            ..coding()
+        };
+        let r = row(&e, false, Some(says("running")));
+        let states = |x: Option<&RunRow>| {
+            let mut v = json!({});
+            full(&mut v, &r, Some(&e), x, None, &Work::default());
+            let all = v["tasks"].as_array().unwrap().clone();
+            let state = |t: Value| t["state"].as_str().unwrap_or("").to_string();
+            all.into_iter().map(state).collect::<Vec<_>>()
+        };
+        assert_eq!(states(Some(&says("running")))[3], "next");
+        assert_eq!(states(None), ["done", "stuck", "", ""]);
+    }
+
+    /// An interrupt that is under way isn't asked for again.
+    #[test]
+    fn a_run_that_is_being_interrupted_offers_no_interrupt() {
+        let e = Entry {
+            action: crate::view::INTERRUPTING.into(),
+            ..coding()
+        };
+        let r = row(&e, true, None);
+        let n = both(&r, Some(&e), None, Some(&RunNow::default()));
+        assert!(n.can.is_empty(), "{:?}", n.can);
     }
 
     /// A server from before this says less, and nothing is made up.

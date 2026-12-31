@@ -236,8 +236,8 @@ pub(crate) fn row_of(i: &Item, person: &str) -> RunRow {
             rec.state,
             Some(LocalState::Queued | LocalState::Offered | LocalState::WaitingForMachine)
         );
-    let queued =
-        matches!(status.as_str(), "pending" | "queued") || (status == "running" && waits_there);
+    let queued = matches!(status.as_str(), "pending" | "queued")
+        || (run_now::goes_on(&status) && waits_there);
     let local = rec.executor == Executor::Local;
     let first_says = local
         .then(|| super::by_branch::says_first(&rec, i))
@@ -426,7 +426,7 @@ pub async fn team_runs(
         }
         Err(e) => return unread(e),
     }
-    if runs.iter().any(|r| r.queued && r.status == "running") {
+    if runs.iter().any(|r| r.queued && run_now::goes_on(&r.status)) {
         match super::runner::line_of(&state, &c).await {
             Ok(line) => {
                 for r in runs.iter_mut().filter(|r| r.queued) {
@@ -527,7 +527,7 @@ pub async fn now(
         Err(_) => return unavailable("Run not read for a program", "the read failed"),
     };
     let mut row = row_of(&item, person);
-    if row.queued && row.status == "running" {
+    if row.queued && run_now::goes_on(&row.status) {
         // The rest is right without it: it only says less.
         if let Ok(line) = super::runner::line_of(&state, &c).await {
             if let Some((since, place)) = line.get(&row.run_id) {

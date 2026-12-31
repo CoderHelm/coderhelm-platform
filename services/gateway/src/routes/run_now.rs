@@ -272,10 +272,16 @@ fn works(i: &Item, rec: &RunRecord, row: &RunRow) -> bool {
         && text(i, "github_wait").trim().is_empty()
 }
 
+/// The run isn't over: it works, or it waits for its checks and a round for
+/// its pull request may be there.
+pub(crate) fn goes_on(status: &str) -> bool {
+    [rs::RUNNING, rs::AWAITING_CI].contains(&status)
+}
+
 /// Its person interrupted it on the machine and it isn't over: a run that
 /// ended leaves the word on its record.
 fn waits_there(rec: &RunRecord, row: &RunRow) -> bool {
-    row.interrupted && [rs::RUNNING, rs::AWAITING_CI].contains(&rec.status.as_str())
+    row.interrupted && goes_on(&rec.status)
 }
 
 /// The first sentence of the pull request's line, which says what it waits on.
@@ -297,6 +303,28 @@ fn with_reason(what: &str, why: &str) -> String {
     }
 }
 
+/// What a round on a machine that stands still waits for, and since when it
+/// waits for a person. `None` for a run without one.
+fn round_waits(
+    rec: &RunRecord,
+    machine: &str,
+    asked: Option<DateTime<Utc>>,
+) -> Option<(String, Option<DateTime<Utc>>)> {
+    use LocalState as L;
+    if rec.executor != Executor::Local || !goes_on(&rec.status) {
+        return None;
+    }
+    Some(match rec.state? {
+        L::AwaitingStart => ("Waits for its person to start it.".into(), None),
+        L::Limit => ("Waits for its person's Claude plan to reset.".into(), None),
+        L::HeldFiles => ("Waits for its person to keep or drop files.".into(), None),
+        L::NeedsAnswer => ("Waits for an answer.".into(), asked),
+        L::StoppedReporting => (format!("{machine} stopped reporting."), None),
+        L::Refused => ("Its last changes weren't taken.".into(), None),
+        _ => return None,
+    })
+}
+
 /// What it does, waits for or came to, and since when.
 fn sentence(
     i: &Item,
@@ -304,7 +332,6 @@ fn sentence(
     row: &RunRow,
     working: bool,
 ) -> (String, Option<DateTime<Utc>>) {
-    use LocalState as L;
     if let Some(who) = person_of(i) {
         return (format!("{who} took it over and works on it."), None);
     }
@@ -344,19 +371,15 @@ fn sentence(
         }
         return (step_title(&step), began);
     }
+    let github = text(i, "github_wait");
+    if rec.status == rs::RUNNING && !github.trim().is_empty() {
+        return (github, None);
+    }
+    if let Some(said) = round_waits(rec, machine, since) {
+        return said;
+    }
     match rec.status.as_str() {
-        rs::RUNNING => match (rec.executor == Executor::Local, rec.state) {
-            _ if !text(i, "github_wait").trim().is_empty() => (text(i, "github_wait"), None),
-            (true, Some(L::AwaitingStart)) => ("Waits for its person to start it.".into(), None),
-            (true, Some(L::Limit)) => ("Waits for its person's Claude plan to reset.".into(), None),
-            (true, Some(L::HeldFiles)) => {
-                ("Waits for its person to keep or drop files.".into(), None)
-            }
-            (true, Some(L::NeedsAnswer)) => ("Waits for an answer.".into(), since),
-            (true, Some(L::StoppedReporting)) => (format!("{machine} stopped reporting."), None),
-            (true, Some(L::Refused)) => ("Its last changes weren't taken.".into(), None),
-            _ => (String::new(), None),
-        },
+        rs::RUNNING => (String::new(), None),
         rs::AWAITING_CI => (
             waits_on(i).unwrap_or_else(|| format!("Waits for the checks of {pull}.")),
             None,
@@ -467,7 +490,7 @@ pub(crate) fn live(i: &Item, row: &RunRow, who: &Who) -> RunNow {
             && person_of(i).is_none()
             && (row.status == rs::NEEDS_INPUT
                 || waits_there(&rec, row)
-                || (rec.status == rs::RUNNING && held)),
+                || (goes_on(&rec.status) && held)),
         now,
         now_since: since.map(said).unwrap_or_default(),
         last_sign_of_life: heard
@@ -1070,6 +1093,49 @@ mod tests {
         assert_eq!(n.now, "Checking the changes the machine sent");
         let (n, _) = told(&on("cancelled", "initial", "running", &[]));
         assert_eq!((n.working, n.now.as_str()), (false, "Cancelled."));
+    }
+
+    /// A round for the pull request that stands still on a machine is what
+    /// the run waits for, not the checks.
+    #[test]
+    fn a_fix_round_that_stands_still_says_what_it_waits_for() {
+        for (state, now, needs) in [
+            ("needs_answer", "Waits for an answer.", true),
+            (
+                "held_files",
+                "Waits for its person to keep or drop files.",
+                true,
+            ),
+            ("awaiting_start", "Waits for its person to start it.", true),
+            (
+                "limit",
+                "Waits for its person's Claude plan to reset.",
+                false,
+            ),
+            (
+                "stopped_reporting",
+                "Priya's MacBook stopped reporting.",
+                false,
+            ),
+            ("refused", "Its last changes weren't taken.", false),
+            // No machine has taken it yet.
+            ("queued", "Waits for Priya's MacBook to take it.", false),
+            ("pushed", "Waits for the checks of pull request #31.", false),
+        ] {
+            let there = [
+                ("executor", "local"),
+                ("runner_machine", "Priya's MacBook"),
+                ("local_round_kind", "ci_fix"),
+                ("pr_number", "31"),
+                ("local_state", state),
+            ];
+            let n = said_of(&item("awaiting_ci", &there), &PRIYA);
+            assert_eq!(
+                (n.working, n.now.as_str(), n.needs_you),
+                (false, now, needs),
+                "{state}"
+            );
+        }
     }
 
     #[test]
