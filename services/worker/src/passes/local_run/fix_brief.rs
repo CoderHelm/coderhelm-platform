@@ -392,11 +392,19 @@ pub(crate) async fn plan_for_fix(
         return (summary.to_string(), b.plan);
     }
     let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
-    for prefix in common::course_facts::openspec_prefixes(&msg.team_id, &msg.ticket_id, &repo) {
+    let prefixes = |r: &str| {
+        common::course_facts::openspec_prefixes(&msg.team_id, &msg.ticket_id, r).into_iter()
+    };
+    // A plan across repositories is kept under the one it was made in.
+    let home = crate::passes::plan_continue::plan_home(state, &msg.team_id, run_id, &repo).await;
+    let home = home.ok().flatten();
+    let home = home.iter().flat_map(|h| prefixes(h).take(1));
+    for prefix in home.chain(prefixes(&repo)) {
         let tasks = s3_text(state, &format!("{prefix}/tasks.md")).await;
         if tasks.trim().is_empty() {
             continue;
         }
+        let tasks = common::plan_repos::tasks_in(&tasks, &repo);
         let proposal = s3_text(state, &format!("{prefix}/proposal.md")).await;
         return (
             common::truncate_str(&proposal, 4000).to_string(),

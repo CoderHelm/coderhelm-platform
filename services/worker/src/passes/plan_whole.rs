@@ -4,6 +4,9 @@
 //! It once saved its ticked part over the plan's own `tasks.md`: the next
 //! step read a plan of one repository and built only that one. Now a round
 //! ticks lines of the saved list and writes nothing else ([`tick_round`]),
+//! in whichever repository it codes: the plan has one list, kept under the
+//! repository it was made in ([`saved_list`]). What a repository's branch
+//! does of its part is written there too ([`rewrite_part`]),
 //! and a list that was cut down before is put back from the bucket's
 //! earlier versions of it ([`whole_again`]).
 
@@ -14,6 +17,7 @@ use common::plan_repos::PlanRepos;
 use tracing::{info, warn};
 
 use super::implement::tick_files;
+use crate::models::TicketMessage;
 use crate::WorkerState;
 
 /// A task line's box and its text.
@@ -27,20 +31,23 @@ fn task(line: &str) -> Option<(bool, &str)> {
         .map(|t| (true, t.trim()))
 }
 
+/// Whether a `## owner/name` line starts `repo`'s part; `None` for a line
+/// that starts none.
+fn heads(line: &str, repo: &str) -> Option<bool> {
+    line.strip_prefix("## ")
+        .map(|h| h.trim().eq_ignore_ascii_case(repo))
+}
+
 /// `list` with `f` given each line of `repo`'s part (`## owner/name`), or
 /// every line of a list with no such part; a line it answers is replaced.
 /// `None` when nothing changes.
 fn in_part(list: &str, repo: &str, mut f: impl FnMut(&str) -> Option<String>) -> Option<String> {
-    let head = |l: &str| {
-        l.strip_prefix("## ")
-            .map(|h| h.trim().eq_ignore_ascii_case(repo))
-    };
-    let parts = list.lines().any(|l| head(l) == Some(true));
+    let parts = list.lines().any(|l| heads(l, repo) == Some(true));
     let mut here = !parts;
     let mut changed = false;
     let mut lines: Vec<String> = Vec::new();
     for line in list.lines() {
-        if let Some(ours) = head(line).filter(|_| parts) {
+        if let Some(ours) = heads(line, repo).filter(|_| parts) {
             here = ours;
         }
         let new = if here { f(line) } else { None };
@@ -60,6 +67,60 @@ pub(crate) fn tick_round(saved: &str, repo: &str, round: &str, paths: &[&str]) -
         task(line).filter(|(done, t)| !done && given.contains(t))?;
         tick_files(line, paths)
     })
+}
+
+/// The saved list that has this repository's tasks: where it is kept, and
+/// its text (`None` when a plan of one repository has none saved yet). An
+/// error when it can't be read or doesn't have them: it is left alone then.
+pub(crate) async fn saved_list(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: Option<&str>,
+) -> Result<(String, Option<String>), ()> {
+    let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
+    let across = match run_id {
+        Some(id) => super::plan_continue::plan_home(state, &msg.team_id, id, &repo).await?,
+        None => None,
+    };
+    let home = across.as_deref().unwrap_or(&repo);
+    let (owner, name) = home.split_once('/').ok_or(())?;
+    let prefix = super::openspec_prefix(&msg.team_id, &msg.ticket_id, owner, name);
+    let key = format!("{prefix}/tasks.md");
+    let list = super::read_saved(state, &key).await?;
+    let list = list.filter(|t| !t.trim().is_empty());
+    let has = list.as_deref().is_some_and(|l| {
+        home.eq_ignore_ascii_case(&repo) || l.lines().any(|l| heads(l, &repo) == Some(true))
+    });
+    if across.is_some() && !has {
+        return Err(());
+    }
+    Ok((key, list))
+}
+
+/// Each line of this repository's part of the saved plan as `f` writes it.
+pub(crate) async fn rewrite_part(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: &str,
+    f: impl Fn(&str) -> String + Send,
+) {
+    let Ok((key, Some(list))) = saved_list(state, msg, Some(run_id)).await else {
+        return;
+    };
+    let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
+    let Some(new) = in_part(&list, &repo, |l| Some(f(l))) else {
+        return;
+    };
+    let put = state.s3.put_object().bucket(&state.config.bucket_name);
+    let put = put.key(&key).body(new.into_bytes().into());
+    if let Err(e) = put.content_type("text/markdown").send().await {
+        warn!(run_id, key, error = %e, "What a repository did of the plan couldn't be saved");
+    }
+}
+
+/// `text` with every task open.
+pub(crate) fn unticked(text: &str) -> String {
+    text.replace("- [x]", "- [ ]").replace("- [X]", "- [ ]")
 }
 
 /// Whether the list has a part per repository.
@@ -88,7 +149,7 @@ fn names_another(text: &str, repo: &str) -> bool {
 
 /// The whole plan with what `repo`'s part says of its tasks since: their
 /// ticks and the reasons written behind them.
-fn with_since(whole: &str, repo: &str, part: &str) -> String {
+pub(crate) fn with_since(whole: &str, repo: &str, part: &str) -> String {
     let mut since: Vec<(&str, &str)> = part
         .lines()
         .filter_map(|l| task(l).map(|(_, t)| (t, l)))
