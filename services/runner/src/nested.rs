@@ -198,7 +198,16 @@ impl<'a> Files<'a> {
         let by = format!("--exclude-from={}", self.left_out.display());
         let listed = self.ask(&["ls-files", "-z", "--others", "-i", &by, "--directory"])?;
         let named = |f: &String| format!("{}/{f}", self.n);
-        let listed: Vec<String> = entries(&listed).iter().map(named).collect();
+        let mut listed: Vec<String> = entries(&listed).iter().map(named).collect();
+        // git also names a folder whose files are all left out, each by a rule
+        // of its own: a later file in it may be meant for the change.
+        let dirs: Vec<String> = listed
+            .iter()
+            .filter(|f| f.ends_with('/'))
+            .cloned()
+            .collect();
+        let dirs = self.listed(&dirs)?;
+        listed.retain(|f| !f.ends_with('/') || dirs.contains(f));
         let env = self.others()?.into_iter().filter(|f| own_env_file(f));
         let mut env: Vec<String> = env.map(|f| named(&f)).collect();
         let ignored = ignored(&self.c.worktree, self.c, &env)?;
@@ -1430,6 +1439,28 @@ mod tests {
         std::fs::remove_dir_all(app.join(".git")).unwrap();
         again("four.txt", "without its git folder");
         assert!(taken.iter().all(|f| wt.join(f).is_file()));
+    }
+
+    /// A folder that only has files left out isn't left out itself: what the run
+    /// writes there later is in the change, also without the git folder.
+    #[test]
+    fn a_folder_with_only_left_out_files_takes_new_ones() {
+        let (_h, _clone, wt, _) = copy("nested-only-left-out");
+        let app = made_in(&wt, "app");
+        std::fs::create_dir_all(app.join(".git/info")).unwrap();
+        std::fs::write(app.join(".git/info/exclude"), "notes/\n*.private\n").unwrap();
+        for f in ["web/a.private", "notes/a.txt"] {
+            let at = app.join(f);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, "x\n").unwrap();
+        }
+        assert!(git::commit_all(&wt, "work").unwrap());
+        assert_eq!(of_app(&wt), ["app/a.txt"]);
+        std::fs::remove_dir_all(app.join(".git")).unwrap();
+        std::fs::write(app.join("web/b.txt"), "new\n").unwrap();
+        std::fs::write(app.join("notes/b.txt"), "new\n").unwrap();
+        assert!(git::commit_all(&wt, "more").unwrap());
+        assert_eq!(of_app(&wt), ["app/a.txt", "app/web/b.txt"]);
     }
 
     /// With a remote it is no longer the run's alone, and its files are in the
