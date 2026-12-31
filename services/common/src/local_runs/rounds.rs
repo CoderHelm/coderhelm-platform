@@ -105,9 +105,9 @@ pub fn settled(rec: &RunRecord, waits: bool) -> Option<Set> {
 /// the run, which has no write of its own for it: one is over when no step
 /// works and no fix `waits` on the run. A run that is over has none at work.
 pub fn shown(rec: &RunRecord, waits: bool) -> Vec<RoundView> {
-    use crate::run_status::{COMPLETED, OVER, PENDING, QUEUED, RUNNING};
+    use crate::run_status::{PENDING, QUEUED, RUNNING};
     let status = rec.status.as_str();
-    let ended = OVER.contains(&status) || status == COMPLETED;
+    let ended = super::place::over(status);
     let steps = waits || [PENDING, QUEUED, RUNNING].contains(&status);
     let mut list = rec.rounds.clone();
     for r in list.iter_mut().filter(|r| r.state == WORKING) {
@@ -218,6 +218,13 @@ mod tests {
         let rec = run("awaiting_ci");
         let rec = after(&rec, began(&rec, 2, RoundKind::CiFix, false, 100));
         assert_eq!(shown(&rec, false)[0].state, "working", "a machine has it");
+        for over in ["closed", "failed", "cancelled", "completed", "no_change"] {
+            let rec = RunRecord {
+                status: over.into(),
+                ..rec.clone()
+            };
+            assert_eq!(shown(&rec, false)[0].state, "done", "{over}");
+        }
     }
 
     #[test]
