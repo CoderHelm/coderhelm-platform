@@ -859,7 +859,7 @@ pub fn cmd_say_json(args: &[String]) -> i32 {
             };
             println!(
                 "{}",
-                json!({ "version": 1, "done": false, "error": text(&why) })
+                json!({ "version": 1, "done": false, "error": style::clean(&why) })
             );
             return code;
         }
