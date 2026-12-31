@@ -90,7 +90,9 @@ pub fn decide(args: &Value) -> Prompt {
         if cmd.is_empty() {
             return Prompt::Deny("There was no command to ask about.".into());
         }
-        if let Some(w) = runner_api::commands::denied_first_word(&cmd) {
+        let never = runner_api::commands::denied_first_word(&cmd)
+            .or_else(|| runner_api::commands::never_in(runs));
+        if let Some(w) = never {
             return Prompt::Deny(format!(
                 "Runs never run `{w}` on this machine; do the work another way."
             ));
@@ -531,6 +533,24 @@ mod tests {
         ] {
             let p = decide(&json!({"tool_name": "Bash", "input": {"command": c}}));
             assert!(matches!(p, Prompt::Deny(_)), "{c} was asked about");
+        }
+    }
+
+    #[test]
+    fn a_denied_program_in_any_part_is_never_asked_about() {
+        let ask = |c: &str| decide(&json!({"tool_name": "Bash", "input": {"command": c}}));
+        for c in [
+            "npm test && docker compose up",
+            "FOO=1 npm test; kubectl get pods",
+            "node a.js | open x.html",
+            "echo $(aws s3 ls)",
+            "npm test # quick check\ngcloud info",
+        ] {
+            assert!(matches!(ask(c), Prompt::Deny(_)), "{c} was asked about");
+        }
+        // A script of the repository that starts one itself is its own.
+        for c in ["FOO=1 npm run docker:up", "node a.js && rm -r dist"] {
+            assert!(matches!(ask(c), Prompt::Ask(..)), "{c} wasn't asked about");
         }
     }
 

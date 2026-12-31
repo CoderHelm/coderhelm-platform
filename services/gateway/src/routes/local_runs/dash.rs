@@ -799,6 +799,20 @@ pub fn refused_shape<'a>(shapes: impl IntoIterator<Item = &'a str>) -> Option<St
         .find_map(runner_api::commands::shape_refusal)
 }
 
+/// The commands a person allows that wouldn't hold as a rule: the machine,
+/// the repository and the shape.
+fn refused_rules(set: &PersonSettings) -> Vec<(&str, &str, &str)> {
+    let mut out = Vec::new();
+    for (device, list) in &set.allowed_commands {
+        let bad = |c: &&runner_api::machines::AllowedCommand| {
+            c.on && runner_api::commands::rule_refusal(&c.shape).is_some()
+        };
+        let each = list.iter().filter(bad);
+        out.extend(each.map(|c| (device.as_str(), c.repo.as_str(), c.shape.as_str())));
+    }
+    out
+}
+
 /// Why the person's settings can't be saved.
 pub fn settings_invalid(set: &PersonSettings) -> Option<&'static str> {
     if set.team_work.len() > 20
@@ -952,6 +966,23 @@ pub async fn save_settings(
             d.host.trim(),
             runner_api::asks::domain_refusal(&d.host).unwrap_or("")
         ));
+    }
+    // A new rule the runner would drop isn't saved. One that is there from
+    // before stays, so that it never stands in the way of other settings.
+    let new = refused_rules(&set);
+    if !new.is_empty() {
+        let was = match tables(&state)
+            .settings_of(&claims.team_id, &claims.sub)
+            .await
+        {
+            Ok(w) => w,
+            Err(e) => return unavailable("Settings not read for a save", e),
+        };
+        let had = refused_rules(&was);
+        let mut new = new.iter().filter(|r| !had.contains(r));
+        if let Some(why) = new.find_map(|r| runner_api::commands::rule_refusal(r.2)) {
+            return invalid(&why);
+        }
     }
     // Commands only for the person's own machines.
     if !set.allowed_commands.is_empty()
