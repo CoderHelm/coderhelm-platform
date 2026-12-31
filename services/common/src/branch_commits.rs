@@ -32,6 +32,27 @@ pub fn written_by_app(c: &serde_json::Value, app: &str) -> bool {
     }
 }
 
+/// The person whose machine wrote the commit `c`, which CoderHelm's `app` put
+/// there in their name: their login, or `Err` with the name GitHub has when
+/// it links no account. What somebody pushed themselves is not in here.
+pub fn from_a_machine(c: &serde_json::Value, app: &str) -> Option<Result<String, String>> {
+    let text = |p: &str| c.pointer(p).and_then(|v| v.as_str()).unwrap_or("");
+    let own = format!("+{app}@users.noreply.github.com");
+    let put = match text("/committer/login") {
+        "" => text("/commit/committer/email").ends_with(&own),
+        by => by.eq_ignore_ascii_case(app),
+    };
+    let author = text("/author/login");
+    let apps = match author {
+        "" => text("/commit/author/email").ends_with(&own),
+        by => by.eq_ignore_ascii_case(app),
+    };
+    (put && !apps).then(|| match author {
+        "" => Err(text("/commit/author/name").to_string()),
+        login => Ok(login.to_string()),
+    })
+}
+
 /// Adds a compare page's commits to `ahead`; whether another page is to be
 /// read ([`LISTED`] are enough to answer). An error when the page doesn't
 /// list the commits it says there are: one left out may be a person's.
@@ -101,6 +122,28 @@ pub fn people(ahead: &[serde_json::Value], app: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_commit_of_a_machines_work_names_its_person() {
+        let app = "coderhelm[bot]";
+        let by = |author: &str, committer: &str| json!({"author": {"login": author}, "committer": {"login": committer}});
+        let ana = || Some(Ok("ana-moreau".to_string()));
+        assert_eq!(from_a_machine(&by("ana-moreau", app), app), ana());
+        assert_eq!(from_a_machine(&by(app, app), app), None);
+        assert_eq!(from_a_machine(&by(app, "web-flow"), app), None);
+        // Pushed by hand, or made with GitHub's own button.
+        assert_eq!(from_a_machine(&by("ana-moreau", "ana-moreau"), app), None);
+        assert_eq!(from_a_machine(&by("ana-moreau", "web-flow"), app), None);
+        let own = "7+coderhelm[bot]@users.noreply.github.com";
+        let unlinked = json!({"author": null, "committer": null, "commit": {
+            "author": {"name": "Ana Moreau", "email": "ana@fernway.example"},
+            "committer": {"name": app, "email": own}}});
+        let name = Some(Err("Ana Moreau".to_string()));
+        assert_eq!(from_a_machine(&unlinked, app), name);
+        let apps = json!({"commit": {"author": {"name": app, "email": own},
+            "committer": {"name": app, "email": own}}});
+        assert_eq!(from_a_machine(&apps, app), None);
+    }
 
     #[test]
     fn only_the_people_are_named_and_each_once() {

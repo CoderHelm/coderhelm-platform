@@ -84,6 +84,12 @@ pub(crate) struct Git {
     pub pull: Option<Pull>,
     /// Another pull request, as GitHub answers it.
     pub other: Option<Value>,
+    /// More of them, each with its commits.
+    pub others: BTreeMap<u64, (Value, Vec<Value>)>,
+    /// `main` has a merge queue, and whether the pull request is in it.
+    pub queue: Option<bool>,
+    /// The last comment written on the pull request.
+    pub on_the_pull: String,
     /// What was said on issue 7.
     pub said: Vec<String>,
     /// The `tests` check on the pull request's head: `None` while it runs.
@@ -92,6 +98,21 @@ pub(crate) struct Git {
     pub own_review: Option<String>,
     /// Who approved the head.
     pub approved_by: Vec<&'static str>,
+    /// Who approved an earlier commit, and which.
+    pub approved_before: Vec<(&'static str, String)>,
+    /// After so many more reads of the reviews, only this person approves.
+    pub approvals_change: Option<(u32, &'static str)>,
+    /// People who may only read the repository.
+    pub only_read: Vec<&'static str>,
+    /// The pull request has more commits than GitHub lists.
+    pub endless_commits: bool,
+    /// Commits that are on `main` besides those here.
+    pub on_main: Vec<String>,
+    /// Who asks for changes, after every approval.
+    pub objects: Option<&'static str>,
+    /// The person who opened the pull request and wrote its commits.
+    pub opened_by: Option<&'static str>,
+    pub fails_reading_the_pulls_commits: bool,
     pub unknown: Vec<String>,
     /// GitHub answers every request for a path that ends so with an error.
     pub refuses: Option<&'static str>,
@@ -133,9 +154,20 @@ impl Git {
             pull: None,
             own_review: None,
             other: None,
+            others: BTreeMap::new(),
+            queue: None,
+            on_the_pull: String::new(),
             said: vec![],
             ci: None,
             approved_by: vec![],
+            approved_before: vec![],
+            approvals_change: None,
+            only_read: vec![],
+            endless_commits: false,
+            on_main: vec![],
+            objects: None,
+            opened_by: None,
+            fails_reading_the_pulls_commits: false,
             unknown: vec![],
             refuses: None,
             refuses_once: None,
@@ -259,7 +291,10 @@ impl Git {
         // As GitHub does, each with its account.
         let account = |who: &Value| {
             let mut a = who.clone();
-            a["login"] = who["name"].clone();
+            // The app writes a person's commit with the address of theirs.
+            let of = |e: &str| Some(e.split_once('+')?.1.split_once('@')?.0.to_string());
+            let login = who["email"].as_str().and_then(of);
+            a["login"] = login.map_or(who["name"].clone(), Value::from);
             a
         };
         let parents: Vec<Value> = c.parents.iter().map(|p| json!({"sha": p})).collect();
@@ -400,6 +435,29 @@ impl Git {
         self.refs.insert(name, sha);
     }
 
+    /// Who made each commit.
+    pub fn authors(&self) -> HashMap<String, (Value, Value)> {
+        let of =
+            |(sha, c): (&String, &Commit)| (sha.clone(), (c.author.clone(), c.committer.clone()));
+        self.commits.iter().map(of).collect()
+    }
+
+    pub fn has_authors(&mut self, all: HashMap<String, (Value, Value)>) {
+        for (sha, by) in all {
+            if let Some(c) = self.commits.get_mut(&sha) {
+                (c.author, c.committer) = by;
+            }
+        }
+    }
+
+    /// Every commit is CoderHelm's alone, as after a squash of its own.
+    pub fn squashed_by_coderhelm(&mut self) {
+        for c in self.commits.values_mut() {
+            let app = json!({"name": "coderhelm[bot]", "date": "2030-01-01T00:00:00Z"});
+            (c.author, c.committer) = (app.clone(), app);
+        }
+    }
+
     /// Somebody commits one file on `branch`, or makes it with that commit.
     pub fn somebody_writes(&mut self, branch: &str, path: &str, text: &str) -> String {
         let name = format!("heads/{branch}");
@@ -490,7 +548,8 @@ impl Git {
             "merged": p.merged, "merged_at": p.merged.then_some("2030-01-02T00:00:00Z"),
             "mergeable": clean, "mergeable_state": if clean { "clean" } else { "dirty" }, "rebaseable": true,
             "html_url": format!("https://github.com/fernway/{name}/pull/1"),
-            "user": {"login": "coderhelm[bot]", "type": "Bot", "id": 7},
+            "user": self.opened_by.map_or(json!({"login": "coderhelm[bot]", "type": "Bot", "id": 7}),
+                |l| json!({"login": l, "type": "User", "id": 9})),
             "head": {"ref": p.branch, "sha": self.head(), "repo": repo},
             "base": {"ref": "main", "sha": self.refs["heads/main"], "repo": repo},
             "labels": [], "assignees": [], "requested_reviewers": [], "requested_teams": [],
@@ -582,6 +641,28 @@ impl Git {
                     json!({"data": {"markPullRequestReadyForReview": {"pullRequest": {"isDraft": false}}}}),
                 ));
             }
+            if q.contains("enqueuePullRequest") {
+                self.queue = Some(true);
+                return Some((
+                    200,
+                    json!({"data": {"enqueuePullRequest": {"mergeQueueEntry": {"state": "QUEUED"}}}}),
+                ));
+            }
+            if q.contains("dequeuePullRequest") {
+                self.queue = Some(false);
+                return Some((200, json!({"data": {"dequeuePullRequest": {}}})));
+            }
+            if q.contains("mergeQueueEntry") {
+                let entry =
+                    (self.queue == Some(true)).then(|| json!({"state": "QUEUED", "position": 1}));
+                return Some((
+                    200,
+                    json!({"data": {"repository": {"pullRequest": {
+                        "merged": false, "headRefOid": self.head(), "mergeQueueEntry": entry,
+                        "timelineItems": {"nodes": []}
+                    }}}}),
+                ));
+            }
             return Some((
                 200,
                 json!({"data": {"repository": {"pullRequest": {
@@ -600,7 +681,7 @@ impl Git {
                        "allow_squash_merge": true, "allow_merge_commit": true, "allow_rebase_merge": true}),
             )),
             // A branch's commits, newest first.
-            ("GET", ["commits"]) if query.starts_with("sha=") => {
+            ("GET", ["commits"]) if query.starts_with("sha=") && !query.contains("&since=") => {
                 let of = query["sha=".len()..].split('&').next()?;
                 let Some(mut at) = self.commit_of(of) else {
                     return Some(missing());
@@ -833,6 +914,9 @@ impl Git {
             ("GET", ["branches"]) => Some((200, json!([]))),
             // Merges need the `tests` check, as the repository's rule says.
             ("GET", ["rules", "branches", name]) if *name != "main" => Some((200, json!([]))),
+            ("GET", ["rules", "branches", ..]) if self.queue.is_some() => {
+                Some((200, json!([{"type": "merge_queue", "parameters": {}}])))
+            }
             ("GET", ["rules", "branches", ..]) => Some((
                 200,
                 json!([{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "tests"}]}}]),
@@ -845,6 +929,9 @@ impl Git {
                 ))
             }
             ("GET", ["branches", _, "protection", ..]) => Some(missing()),
+            ("GET", ["collaborators", who, "permission"]) if self.only_read.contains(who) => {
+                Some((200, json!({"permission": "read", "role_name": "read"})))
+            }
             ("GET", ["collaborators", _, "permission"]) => {
                 Some((200, json!({"permission": "write", "role_name": "write"})))
             }
@@ -857,6 +944,27 @@ impl Git {
                     merged: false,
                 });
                 Some((201, self.pull_json()))
+            }
+            ("GET", ["commits"]) if query.contains("sha=main&since=") => {
+                let all = self.on_main.iter().map(|c| json!({"sha": c}));
+                Some((200, json!(all.collect::<Vec<_>>())))
+            }
+            ("GET", ["pulls"]) if query.contains("&base=") => {
+                let into = query.split('&').find_map(|q| q.strip_prefix("base="))?;
+                let into = into.replace("%2F", "/");
+                let others = self.others.values().map(|(pr, _)| pr);
+                let list: Vec<&Value> = others
+                    .filter(|p| p["base"]["ref"] == into.as_str())
+                    .filter(|p| p["state"] != "closed" || !query.contains("state=open"))
+                    .collect();
+                Some((200, json!(list)))
+            }
+            ("GET", ["pulls", n]) if self.others.contains_key(&n.parse().ok()?) => {
+                Some((200, self.others[&n.parse().ok()?].0.clone()))
+            }
+            ("GET", ["pulls", n, "commits"]) if *n != "1" => {
+                let of = self.others.get(&n.parse().ok()?);
+                Some((200, json!(of.map(|(_, c)| c.clone()).unwrap_or_default())))
             }
             ("GET", ["pulls"]) => {
                 let closed = query.contains("state=closed");
@@ -901,6 +1009,10 @@ impl Git {
             {
                 Some((200, self.other.clone()?))
             }
+            ("POST", ["issues", "1", "comments"]) | ("PATCH", ["issues", "comments", _]) => {
+                self.on_the_pull = s("body");
+                Some((201, json!({"id": 1})))
+            }
             ("POST", ["issues", "7", "comments"]) => {
                 self.said.push(s("body"));
                 Some((201, json!({"id": self.said.len(), "body": s("body")})))
@@ -916,6 +1028,22 @@ impl Git {
                 let head = self.head();
                 Some((200, json!(self.changed(&self.base, &head))))
             }
+            ("GET", ["pulls", "1", "commits"]) if self.fails_reading_the_pulls_commits => {
+                Some((422, json!({"message": "Not now"})))
+            }
+            ("GET", ["pulls", "1", "commits"]) if self.endless_commits => {
+                let one = self.commit_json(&self.head());
+                Some((200, json!(vec![one; 100])))
+            }
+            ("GET", ["pulls", "1", "commits"]) if self.opened_by.is_some() => {
+                let by = json!({"login": self.opened_by, "type": "User"});
+                let who = json!({"name": self.opened_by, "email": "someone@example.com"});
+                Some((
+                    200,
+                    json!([{"sha": self.head(), "author": by, "committer": by, "parents": [],
+                        "commit": {"message": "Mine", "author": who, "committer": who}}]),
+                ))
+            }
             ("GET", ["pulls", "1", "commits"]) => {
                 let of = self.between(&self.base, &self.head());
                 Some((
@@ -924,12 +1052,19 @@ impl Git {
                 ))
             }
             ("GET", ["pulls", "1", "reviews"]) => {
+                match &mut self.approvals_change {
+                    Some((0, who)) => self.approved_by = vec![*who],
+                    Some((left, _)) => *left -= 1,
+                    None => {}
+                }
                 let head = self.head();
-                let all: Vec<Value> = self
-                    .approved_by
-                    .iter()
-                    .map(|l| {
-                        json!({"id": 3, "state": "APPROVED", "commit_id": head, "body": "",
+                let before = self.approved_before.iter().map(|(l, at)| (l, at));
+                let all: Vec<Value> = before
+                    .chain(self.approved_by.iter().map(|l| (l, &head)))
+                    .map(|(l, at)| (l, at, "APPROVED"))
+                    .chain(self.objects.iter().map(|l| (l, &head, "CHANGES_REQUESTED")))
+                    .map(|(l, at, state)| {
+                        json!({"id": 3, "state": state, "commit_id": at, "body": "",
                                "submitted_at": "2030-01-02T00:00:00Z", "author_association": "MEMBER",
                                "user": {"login": l, "type": "User", "id": 8}})
                     })

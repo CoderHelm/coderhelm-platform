@@ -5729,6 +5729,7 @@ async fn a_run_given_back_goes_on_from_its_branch_and_no_step_loses_work() {
     assert!(went, "{said}\n{}", w.dump());
     assert!(went_on(&w), "{said}\n{}", w.dump());
     assert_ne!(w.record().await.state, Some(LocalState::TakenOver));
+    assert_eq!(w.record().await.wrote.people, [w.priya().sub]);
     // Runs are kept by their id, not under a sort key.
     let rows = w.f.store.rows("runs");
     let row = rows.iter().find(|r| r["run_id"] == run).unwrap();

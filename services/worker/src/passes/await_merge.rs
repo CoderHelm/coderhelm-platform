@@ -556,6 +556,11 @@ pub(crate) fn decide_gate(v: &GateView) -> GateDecision {
         (Some(_), _) => lines.extend(holding_lines(&v.bot_holding)),
         (None, _) => lines.push((Mark::Waiting, "Waiting for CoderHelm's review".to_string())),
     }
+    if v.require_human && !human_present && v.approvals.blocking_by.is_empty() {
+        let no = v.approvals.cant_write.iter();
+        let no = no.map(|l| super::review_actions::no_say(l));
+        lines.extend(no.map(|l| (Mark::Waiting, l)));
+    }
     if v.require_human {
         lines.push(if human_present {
             let by = if v.approvals.approved_at_head.is_empty() {
@@ -984,6 +989,9 @@ struct GateRecord {
     last_touched: i64,
     /// The head CoderHelm last added to the base branch's merge queue.
     queue_head: String,
+    /// The head CoderHelm was about to add there: known also when the answer
+    /// couldn't be written down.
+    queue_asked: String,
     /// When CoderHelm last merged the base into the branch (epoch seconds).
     base_merge_at: Option<i64>,
     /// The last judgment of a moved base (`base_change::judge_base`): the
@@ -1036,6 +1044,7 @@ async fn load_record(state: &WorkerState, msg: &AwaitMergeMessage) -> Result<Gat
         head_sha: text(item, "head_sha"),
         last_touched: common::merge_gate::last_touched(item),
         queue_head: text(item, "queue_head"),
+        queue_asked: text(item, "queue_asked"),
         base_merge_at: num(item, "base_merge_at"),
         base_judged: text(item, "base_judged"),
         base_judged_reach: text(item, "base_judged_reach"),
@@ -1782,7 +1791,7 @@ async fn evaluate(
     };
     let earlier_approval_holds = approvals.approved_at_head.is_empty()
         && (by_app || review_decision.is_none())
-        && super::review_actions::earlier_approval_holds(
+        && !super::review_actions::whose_approval_holds(
             github,
             owner,
             repo,
@@ -1790,7 +1799,8 @@ async fn evaluate(
             &msg.head_sha,
             &approvals,
         )
-        .await;
+        .await
+        .is_empty();
     let requested: Vec<String> = pr["requested_reviewers"]
         .as_array()
         .map(|a| {
@@ -1920,22 +1930,16 @@ async fn evaluate(
     // Work written on a person's machine is the person's: it merges only
     // with someone else's approval, their write access and no gate flag
     // (`local_run::merge_rule`).
+    let mut writers = Vec::new();
+    let ci_passed = quarantined.is_some() || view.ci.as_ref().is_some_and(|c| c.passed > 0);
     if decision.action == Action::Merge {
-        if let Some(line) = super::local_run::merge_rule::check(
-            state,
-            github,
-            &msg.team_id,
-            owner,
-            repo,
-            msg.pr_number,
-            &view.approvals.approved_by,
-            quarantined.is_some() || view.ci.as_ref().is_some_and(|c| c.passed > 0),
-        )
-        .await
-        {
+        let (said, why) = a_machines_work(state, github, msg, ci_passed).await?;
+        writers = said.writers;
+        if let Some(line) = said.waits {
             decision.action = Action::WaitForPeople;
             decision.state = STATE_WAITING_APPROVAL;
-            decision.lines.push((Mark::Waiting, line));
+            let lines = why.into_iter().chain([line]);
+            decision.lines.extend(lines.map(|l| (Mark::Waiting, l)));
         }
     }
     // A follow-up working on (or waiting for) the person's machine: the
@@ -1953,6 +1957,19 @@ async fn evaluate(
             decision.action = Action::WaitForPeople;
         }
         decision.lines.push((Mark::Waiting, line));
+    }
+    // GitHub would merge what is queued all the same.
+    if decision.action == Action::WaitForPeople
+        && leaves_queue(state, github, msg, record, &pr).await?
+    {
+        let base = &msg.base_branch;
+        let line = format!("Taken out of `{base}`'s merge queue until nothing here is open");
+        decision.lines.push((Mark::Waiting, line));
+    }
+    // A comment holds a few lines and is cut after them
+    // (`common::comment_style`): what is still open comes first.
+    if decision.action == Action::WaitForPeople {
+        decision.lines.sort_by_key(|(m, _)| *m == Mark::Done);
     }
     // What the gate waits on, for the run page: the first item not done.
     let detail = decision
@@ -1982,7 +1999,9 @@ async fn evaluate(
             // team channel (`incidents::nt_alerts_channel_alerts_only`).
             let person_gap = view.require_human
                 && !person_key(&view)
-                && (!view.approvals.approved_by.is_empty() || !view.approvals.dismissed.is_empty());
+                && (!view.approvals.approved_by.is_empty()
+                    || !view.approvals.cant_write.is_empty()
+                    || !view.approvals.dismissed.is_empty());
             if watched || person_gap || view.blocked.is_some() {
                 publish_status(state, github, msg, record, &status).await;
             }
@@ -2028,12 +2047,93 @@ async fn evaluate(
                 &cfg,
                 decision.lines,
                 quarantined,
+                &writers,
             )
             .await
         }
     }
 }
 
+/// What the rule for work that a person's machine wrote some of says
+/// (`local_run::merge_rule`), with the approvals as they are now. When it
+/// waits, also why approvals that are there don't count.
+async fn a_machines_work(
+    state: &WorkerState,
+    github: &GitHubClient,
+    msg: &AwaitMergeMessage,
+    ci_passed: bool,
+) -> Result<(super::local_run::merge_rule::Said, Vec<String>), BoxError> {
+    use super::local_run::merge_rule::check;
+    use super::review_actions::{whose_approval_holds, why_not_counted};
+    let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
+    let (base, head) = (&msg.base_branch, &msg.head_sha);
+    let approvals = fetch_approvals(github, owner, repo, msg.pr_number, head).await?;
+    let by = whose_approval_holds(github, owner, repo, base, head, &approvals).await;
+    let on = (owner, repo, msg.pr_number);
+    let team = msg.team_id.as_str();
+    let said = check(state, github, team, on, &by, ci_passed).await?;
+    let mut why = Vec::new();
+    if said.waits.is_some() {
+        let at = (base.as_str(), head.as_str());
+        why = why_not_counted(github, (owner, repo), at, &approvals, &said.writers).await;
+    }
+    Ok((said, why))
+}
+
+/// Takes the pull request out of the merge queue CoderHelm put it in: it waits
+/// for a person again. Whether it was in there. It is added again once nothing
+/// is open.
+async fn leaves_queue(
+    state: &WorkerState,
+    github: &GitHubClient,
+    msg: &AwaitMergeMessage,
+    record: &mut GateRecord,
+    pr: &serde_json::Value,
+) -> Result<bool, BoxError> {
+    let head = &msg.head_sha;
+    if head.is_empty() || (record.queue_head != *head && record.queue_asked != *head) {
+        return Ok(false);
+    }
+    let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
+    let read = github.merge_queue_state(owner, repo, msg.pr_number).await?;
+    let read = common::merge_standing::queue_read(&read);
+    if read.merged {
+        return Ok(false);
+    }
+    if read.entry.is_some() {
+        let id = pr["node_id"].as_str().filter(|s| !s.is_empty());
+        let id = id.ok_or("the pull request has no node id")?;
+        github.dequeue_pull_request(id).await?;
+        info!(
+            pr = msg.pr_number,
+            "await-merge: taken out of the merge queue, it waits for a person"
+        );
+    }
+    forget_queue(state, msg, record).await?;
+    Ok(read.entry.is_some())
+}
+
+/// CoderHelm has this head in no merge queue.
+async fn forget_queue(
+    state: &WorkerState,
+    msg: &AwaitMergeMessage,
+    record: &mut GateRecord,
+) -> Result<(), BoxError> {
+    state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", attr_s(&msg.team_id))
+        .key("sk", attr_s(&record_key(msg)))
+        .update_expression("REMOVE queue_head, queue_asked")
+        .send()
+        .await?;
+    record.queue_head.clear();
+    record.queue_asked.clear();
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn merge(
     state: &WorkerState,
     github: &GitHubClient,
@@ -2042,6 +2142,7 @@ async fn merge(
     cfg: &OnApproveConfig,
     mut lines: Vec<(Mark, String)>,
     quarantined: Option<Vec<String>>,
+    writers: &[String],
 ) -> Result<Next, BoxError> {
     let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
     // The person who asked for the work said not to merge it (read from the
@@ -2133,7 +2234,7 @@ async fn merge(
     // queue's answer as the proof; it never merges the base into the branch
     // for it, and never calls the merge endpoint.
     if queue_on(github, msg).await? {
-        return through_queue(state, github, msg, record, lines).await;
+        return through_queue(state, github, msg, record, lines, writers).await;
     }
     // One merge attempt per head at a time: two wakes that arrive at once
     // both reach here, and only one asks GitHub to merge. The other reads
@@ -2171,6 +2272,7 @@ async fn merge(
                 &msg.head_sha,
                 &cfg.merge_method,
                 judged.as_deref(),
+                writers,
             )
             .await;
         if let (Ok(MergeOutcome::BaseMoved(base)), None) = (&outcome, &judged) {
@@ -2201,7 +2303,9 @@ async fn merge(
         .await;
     }
     match outcome? {
-        MergeOutcome::NeedsPerson => waits_for_person(state, github, msg, record, lines).await,
+        MergeOutcome::NeedsPerson => {
+            waits_for_person(state, github, msg, record, lines, writers).await
+        }
         MergeOutcome::Merged => {
             after_merge(state, github, msg, record, cfg, lines, quarantined).await
         }
@@ -2378,14 +2482,21 @@ async fn waits_for_person(
     msg: &AwaitMergeMessage,
     record: &mut GateRecord,
     mut lines: Vec<(Mark, String)>,
+    writers: &[String],
 ) -> Result<Next, BoxError> {
     warn!(
         pr = msg.pr_number,
         "await-merge: no person approved this change, not merging"
     );
-    let line = super::review_actions::NO_PERSON.to_string();
-    set_state(state, msg, STATE_WAITING_APPROVAL, &line).await;
-    lines.push((Mark::Waiting, line));
+    let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
+    let at = (msg.base_branch.as_str(), msg.head_sha.as_str());
+    let mut why = vec![super::review_actions::NO_PERSON.to_string()];
+    if let Ok(a) = fetch_approvals(github, owner, repo, msg.pr_number, at.1).await {
+        let on = (owner, repo);
+        why.extend(super::review_actions::why_not_counted(github, on, at, &a, writers).await);
+    }
+    set_state(state, msg, STATE_WAITING_APPROVAL, &why.join(". ")).await;
+    lines.extend(why.into_iter().map(|l| (Mark::Waiting, l)));
     let body = render_status(
         &msg.head_sha,
         &msg.base_branch,
@@ -2408,6 +2519,7 @@ async fn through_queue(
     msg: &AwaitMergeMessage,
     record: &mut GateRecord,
     mut lines: Vec<(Mark, String)>,
+    writers: &[String],
 ) -> Result<Next, BoxError> {
     use common::merge_standing::{queue_read, queue_step, QueueStep};
     let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
@@ -2415,12 +2527,18 @@ async fn through_queue(
     let read = queue_read(&github.merge_queue_state(owner, repo, msg.pr_number).await?);
     let mut step = queue_step(&read, &msg.head_sha, &record.queue_head);
     if step == QueueStep::Enqueue {
-        match github
-            .enqueue_pull_request(owner, repo, msg.pr_number, &msg.head_sha)
-            .await?
-        {
+        record_queue(state, msg, "queue_asked").await?;
+        record.queue_asked = msg.head_sha.clone();
+        let added = github
+            .enqueue_pull_request(owner, repo, msg.pr_number, &msg.head_sha, writers)
+            .await?;
+        // Whoever queues it now is a person.
+        if !matches!(added, MergeOutcome::Queued) {
+            forget_queue(state, msg, record).await?;
+        }
+        match added {
             MergeOutcome::Queued => {
-                record_queue_sent(state, msg).await?;
+                record_queue(state, msg, "queue_head").await?;
                 record.queue_head = msg.head_sha.clone();
                 info!(pr = msg.pr_number, "await-merge: added to the merge queue");
                 step = QueueStep::InQueue {
@@ -2429,7 +2547,7 @@ async fn through_queue(
                 };
             }
             MergeOutcome::NeedsPerson => {
-                return waits_for_person(state, github, msg, record, lines).await
+                return waits_for_person(state, github, msg, record, lines, writers).await
             }
             MergeOutcome::HeadMoved(reason) => {
                 info!(pr = msg.pr_number, reason = %reason, "await-merge: head moved at enqueue time — stopping");
@@ -2460,6 +2578,12 @@ async fn through_queue(
                 return Err(format!("unexpected answer from the merge queue: {other:?}").into())
             }
         }
+    }
+    // It is in there, and that CoderHelm put it there wasn't written down.
+    let in_queue = matches!(step, QueueStep::InQueue { .. });
+    if in_queue && record.queue_asked == msg.head_sha && record.queue_head != msg.head_sha {
+        record_queue(state, msg, "queue_head").await?;
+        record.queue_head = msg.head_sha.clone();
     }
     let line = queue_line(base, &step);
     let (gate_state, next) = match &step {
@@ -3117,16 +3241,22 @@ async fn record_base_merge(state: &WorkerState, msg: &AwaitMergeMessage, sha: &s
     }
 }
 
-/// Records the head CoderHelm added to the merge queue: a later read that
-/// finds it out of the queue, unmerged, is a dequeue.
-async fn record_queue_sent(state: &WorkerState, msg: &AwaitMergeMessage) -> Result<(), BoxError> {
+/// Records the head CoderHelm adds to the merge queue (`queue_asked`) or added
+/// to it (`queue_head`): a later read that finds that one out of the queue,
+/// unmerged, is a dequeue.
+async fn record_queue(
+    state: &WorkerState,
+    msg: &AwaitMergeMessage,
+    field: &str,
+) -> Result<(), BoxError> {
     state
         .dynamo
         .update_item()
         .table_name(&state.config.settings_table_name)
         .key("pk", attr_s(&msg.team_id))
         .key("sk", attr_s(&record_key(msg)))
-        .update_expression("SET queue_head = :h")
+        .update_expression("SET #f = :h")
+        .expression_attribute_names("#f", field)
         .expression_attribute_values(":h", attr_s(&msg.head_sha))
         .send()
         .await?;
