@@ -391,7 +391,7 @@ pub(crate) async fn check(
     // The repository's CI decides the rest: `await_merge` comes here only
     // with no check red or running, and `ci_passed` says one of them passed.
     let there = match rec {
-        Some(r) => super::machine_checks::load_in(state, team, &r.run_id, &full).await,
+        Some(r) => super::machine_checks::read_in(state, team, &r.run_id, &full).await?,
         None => None,
     };
     let outside = |failed: bool| -> Vec<String> {

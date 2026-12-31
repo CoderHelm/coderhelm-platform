@@ -164,7 +164,7 @@ pub async fn hold(
 /// The ticket of one of CoderHelm's own pull requests, from its run. The
 /// repository's runs are read newest first, a page at a time, until the one
 /// for this pull request is found (a filter applies after a page's limit, so
-/// one page can miss it).
+/// one page can miss it). An error when there are more runs than are read.
 async fn run_ticket_of_pr(
     state: &WorkerState,
     team_id: &str,
@@ -205,10 +205,14 @@ async fn run_ticket_of_pr(
         }
         start = out.last_evaluated_key().cloned();
         if start.is_none() {
-            break;
+            return Ok(None);
         }
     }
-    Ok(None)
+    warn!(
+        team_id,
+        repo, number, "The run of a pull request wasn't among the runs read"
+    );
+    Err("the repository has more runs than are read for one pull request".to_string())
 }
 
 /// Pages of a repository's runs read to find one pull request's run.

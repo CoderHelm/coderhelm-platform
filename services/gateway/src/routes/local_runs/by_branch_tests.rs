@@ -374,6 +374,54 @@ async fn a_run_closed_and_reopened_is_still_its_persons() {
     assert_eq!(o.started(), 1);
 }
 
+/// Closing a run stops its pull request's gate; one the gate put in the merge
+/// queue is looked at once more, and that look takes it out.
+#[tokio::test]
+async fn closing_a_run_sends_a_look_at_what_is_queued() {
+    use crate::routes::run_close;
+    for (run, queued) in [("BYQ1", true), ("BYQ2", false)] {
+        let o = Own::taken(run).await;
+        let url = format!("https://github.com/{REPO}/pull/7");
+        set(&o.state, o.run, "pr_url", &url).await;
+        let (owner, name) = REPO.split_once('/').unwrap();
+        let mut gate = vec![
+            ("pk", json!(TEAM)),
+            ("sk", json!(common::merge_gate::record_sk(owner, name, 7))),
+            ("state", json!("waiting_ci")),
+            ("chain_id", json!("chain-1")),
+            ("head_sha", json!("c0ffee")),
+            ("base_branch", json!("main")),
+            ("installation_id", json!(7)),
+        ];
+        if queued {
+            gate.push(("queue_head", json!("c0ffee")));
+        }
+        let table = o.state.config.settings_table_name.clone();
+        o.f.store.put(&table, &gate);
+        let sent = o.f.store.sent().len();
+        let who = Extension(claims(SAM, "member", Some("sam-lee")));
+        let (state, at) = (State(o.state.clone()), Path(o.run.to_string()));
+        let closed = run_close::close_run(state, who, at, None).await.unwrap();
+        assert_eq!(closed.0, StatusCode::OK, "{:?}", closed.1 .0);
+        let looks: Vec<_> = o.f.store.sent()[sent..]
+            .iter()
+            .filter_map(|b| match serde_json::from_str(b) {
+                Ok(WorkerMessage::AwaitMerge(m)) => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(looks.len(), usize::from(queued), "{looks:?}");
+        for m in looks {
+            assert_eq!((m.pr_number, m.installation_id), (7, 7));
+            assert_eq!(
+                (m.head_sha.as_str(), m.base_branch.as_str()),
+                ("c0ffee", "main")
+            );
+            assert!(m.chain_id.starts_with("stopped-"), "{m:?}");
+        }
+    }
+}
+
 /// How a ticket is started again on its run's page.
 #[derive(Clone, Copy, Debug)]
 enum Again {

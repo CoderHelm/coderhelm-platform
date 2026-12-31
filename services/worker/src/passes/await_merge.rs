@@ -1545,8 +1545,11 @@ async fn show_stopped(
 /// not stopped? A stop moves the record to a new chain, so this catches one
 /// that landed while the gate was reading CI.
 async fn still_armed(state: &WorkerState, msg: &AwaitMergeMessage) -> Result<bool, BoxError> {
-    let r = load_record(state, msg).await?;
-    Ok(tick(&msg.chain_id, &r.chain_id, r.stopped.is_some()) == Tick::Continue)
+    Ok(is_armed(msg, &load_record(state, msg).await?))
+}
+
+fn is_armed(msg: &AwaitMergeMessage, now: &GateRecord) -> bool {
+    tick(&msg.chain_id, &now.chain_id, now.stopped.is_some()) == Tick::Continue
 }
 
 /// Requeue after an error on the shared requeue schedule. Errors never end
@@ -1995,7 +1998,8 @@ async fn evaluate(
     // Its checks run again or failed after it was queued. That alone is the
     // queue's to judge; a missing approval is not.
     if !people && decision.action != Action::Merge && queued_here(record, &msg.head_sha) {
-        let (said, why) = a_machines_work(state, github, msg, ci_passed).await?;
+        // `true`: no check that passed yet is no reason to leave the queue.
+        let (said, why) = a_machines_work(state, github, msg, true).await?;
         if let Some(line) = said.waits {
             people = true;
             let lines = why.into_iter().chain([line]);
@@ -2075,13 +2079,15 @@ async fn evaluate(
             Ok(Next::Stop)
         }
         Action::Merge => {
-            if !still_armed(state, msg).await? {
+            let is = load_record(state, msg).await?;
+            if !is_armed(msg, &is) {
                 info!(
                     pr = msg.pr_number,
                     "await-merge: stopped or re-armed while reading CI — not merging"
                 );
-                // The stop, or the newer arming, decides on the queue.
-                record.stays_queued = true;
+                // Stopped, it leaves the queue here. A newer arming decides
+                // on the queue itself.
+                record.stays_queued = is.stopped.is_none();
                 return Ok(Next::Stop);
             }
             merge(
@@ -4223,6 +4229,30 @@ async fn sweep_one(
 }
 
 /// Enqueue an AwaitMerge tick with `attempts` and an SQS delay.
+/// After a stop: the look that takes the pull request out of the merge queue,
+/// when the gate put it there (`common::merge_gate::look_after_stop`).
+pub(crate) async fn look_after_stop(
+    state: &WorkerState,
+    team_id: &str,
+    (owner, repo, pr): (&str, &str, u64),
+) {
+    let (db, table) = (&state.dynamo, &state.config.settings_table_name);
+    match common::merge_gate::look_after_stop(db, table, team_id, owner, repo, pr).await {
+        Ok(None) => {}
+        Ok(Some(look)) => {
+            if !send(state, &look, 0, 0).await {
+                warn!(
+                    team_id,
+                    pr, "await-merge: stopped, and the look at the merge queue wasn't sent"
+                );
+            }
+        }
+        Err(e) => {
+            warn!(team_id, pr, error = %e, "await-merge: stopped, and its record couldn't be read for the merge queue")
+        }
+    }
+}
+
 async fn send(state: &WorkerState, msg: &AwaitMergeMessage, attempts: u32, delay: i32) -> bool {
     if state.config.ticket_queue_url.is_empty() {
         return false;

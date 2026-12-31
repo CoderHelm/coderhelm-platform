@@ -76,10 +76,15 @@ pub(crate) async fn keep(
 /// The run's re-check, when its last landed round was checked on the
 /// machine.
 pub(crate) async fn load(state: &WorkerState, team: &str, run: &str) -> Option<Kept> {
-    if super::land::rec_text(state, team, run, "local_trust").await != TRUST {
-        return None;
+    read(state, team, run).await.ok().flatten()
+}
+
+/// The same, or why it couldn't be read.
+async fn read(state: &WorkerState, team: &str, run: &str) -> Result<Option<Kept>, String> {
+    if super::land::read_text(state, team, run, "local_trust").await? != TRUST {
+        return Ok(None);
     }
-    tables(state).blob(&key(team, run)).await.ok().flatten()
+    tables(state).blob(&key(team, run)).await
 }
 
 /// Where one repository's re-check is kept, in a run across several.
@@ -104,21 +109,30 @@ pub(crate) async fn keep_in(
 /// The re-check of the run's work in `repo` (`owner/name`): that
 /// repository's own in a run across several, else the run's. None once the
 /// cloud went on with the run, in any repository: its trust is gone then.
+/// None as well when it couldn't be read ([`read_in`] says so).
 pub(crate) async fn load_in(
     state: &WorkerState,
     team: &str,
     run: &str,
     repo: &str,
 ) -> Option<Kept> {
-    if super::land::rec_text(state, team, run, "local_trust")
-        .await
-        .is_empty()
-    {
-        return None;
+    read_in(state, team, run, repo).await.ok().flatten()
+}
+
+/// What [`load_in`] gives, or why it couldn't be read.
+pub(crate) async fn read_in(
+    state: &WorkerState,
+    team: &str,
+    run: &str,
+    repo: &str,
+) -> Result<Option<Kept>, String> {
+    let trust = super::land::read_text(state, team, run, "local_trust").await?;
+    if trust.is_empty() {
+        return Ok(None);
     }
-    match tables(state).blob(&repo_key(team, run, repo)).await {
-        Ok(Some(k)) => Some(k),
-        _ => load(state, team, run).await,
+    match tables(state).blob(&repo_key(team, run, repo)).await? {
+        Some(k) => Ok(Some(k)),
+        None => read(state, team, run).await,
     }
 }
 
