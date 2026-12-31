@@ -1572,7 +1572,7 @@ pub mod code_graph;
 /// to the planner and the coder (`common::code_map`).
 pub(crate) mod code_map;
 pub(crate) mod comes_back;
-mod completeness;
+pub(crate) mod completeness;
 pub mod conventions;
 pub mod conversation;
 /// Navigator: what each sprint item's plan and pull request add and use.
@@ -1703,7 +1703,7 @@ pub mod pr_rest_fill;
 mod pr_risk;
 pub mod pr_watch;
 pub mod preview;
-mod proof;
+pub(crate) mod proof;
 pub(crate) mod proof_routes;
 pub(crate) mod pull_ended;
 mod push_checks;
