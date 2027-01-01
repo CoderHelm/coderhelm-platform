@@ -77,6 +77,8 @@ Your runs share your Claude plan's limits with the rest of your Claude use.
 
 A run never works in your own checkout. It works in its own copy: a new git worktree of your clone, at the base branch, once you saved **How this repo runs on your Mac** on Your machine (or `coderhelm project use`), and otherwise a copy CoderHelm keeps under `~/.coderhelm`. Your branch, your uncommitted changes and your files are never touched. When you saved them, the runner also copies the gitignored files the app needs (such as `.env.local`, local config and a repo `.npmrc`) into the run's copy, runs your setup command once before Claude starts, uses your login shell's PATH and version managers, and checks the work with the repository's tests, lint and git hooks. Those local files never leave the machine.
 
+A repository a run creates in its copy, such as a new project with its own git folder, is part of the change as plain files. What the copy's own `.gitignore` leaves out stays out. A repository the run cloned, and a submodule, are not part of the change. When one of them has work that is not on its remote, the whole copy stays where it is and the run's log says where and why. `coderhelm project clean` lists those copies with their size and reason, and `coderhelm project clean <folder>` deletes one with the work in it.
+
 In that copy, Claude Code runs with a fixed safety profile built into the runner:
 
 - It can read and change the repository's files, and run the repository's own scripts and your languages' common build, test, lint and format commands. Commands run as in CI, nothing waits for a keypress, and a command that never ends is stopped after 5 minutes.

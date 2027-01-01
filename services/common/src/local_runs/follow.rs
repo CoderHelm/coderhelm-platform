@@ -186,7 +186,9 @@ pub fn decide(i: &FollowInput<'_>) -> Step {
     if i.run_choice == RunChoice::Cloud {
         return Step::Cloud(RouteReason::OverrideCloud);
     }
-    if is_fix {
+    // "Run the next round on my machine" goes before the general choices.
+    let once = i.run_choice == RunChoice::LocalOnce;
+    if is_fix && !once {
         match i.fixes {
             FixChoice::Never => return Step::Cloud(RouteReason::RoundCloudOnly),
             FixChoice::WhileActive if !i.counts.person_active => {
@@ -195,7 +197,7 @@ pub fn decide(i: &FollowInput<'_>) -> Step {
             _ => {}
         }
     }
-    if i.follow_ups == FollowUps::Cloud && i.run_choice != RunChoice::LocalOnce {
+    if i.follow_ups == FollowUps::Cloud && !once {
         return Step::Cloud(RouteReason::RoundCloudOnly);
     }
     // 4. Standing; 5. the caps (for the run, across executors).
@@ -220,7 +222,7 @@ pub fn decide(i: &FollowInput<'_>) -> Step {
     // this one round to their machine.
     let started_local = i.origin.executor == "local" && !i.origin.device.is_empty();
     if !started_local {
-        return if i.run_choice == RunChoice::LocalOnce {
+        return if once {
             Step::AssigneeRule(RouteReason::OverrideLocal)
         } else {
             Step::Cloud(RouteReason::OriginMachine)
@@ -245,7 +247,22 @@ pub fn decide(i: &FollowInput<'_>) -> Step {
         // Online, a slot free, and still not ready: it reported a problem.
         return Step::Cloud(RouteReason::RunnerNotReady);
     }
-    match wait_of(i.offline_choice, p) {
+    let waits = wait_of(i.offline_choice, p);
+    // Every place is taken, and it would take the round with one free: it is
+    // busy, not off. A choice to wait for the machine stays that.
+    let one_free = Machine {
+        free_slots: m.busy + 1,
+        ..m.clone()
+    };
+    if let (true, Some(minutes)) = (m.working > 0, waits) {
+        if ready_for(&one_free, i.repo, p, i.now) {
+            return Step::Queue {
+                device,
+                minutes: minutes.max(p.busy_wait_minutes),
+            };
+        }
+    }
+    match waits {
         Some(0) => Step::Cloud(RouteReason::OriginMachineWaited),
         minutes => Step::Wait { device, minutes },
     }
@@ -567,6 +584,60 @@ mod tests {
         let mut i = input(&p, Some(macbook(5, 0)));
         i.run_choice = RunChoice::Cloud;
         assert_eq!(decide(&i), Step::Cloud(RouteReason::OverrideCloud));
+    }
+
+    #[test]
+    fn one_round_sent_to_the_machine_goes_before_the_general_choices() {
+        let p = policy();
+        for fixes in [FixChoice::Never, FixChoice::WhileActive] {
+            let mut i = input(&p, Some(macbook(5, 0)));
+            i.fixes = fixes;
+            i.counts.person_active = false;
+            i.run_choice = RunChoice::LocalOnce;
+            assert!(matches!(decide(&i), Step::Offer { .. }), "{fixes:?}");
+        }
+    }
+
+    #[test]
+    fn a_machine_with_every_place_taken_is_busy_not_off() {
+        let p = policy();
+        let full = || Machine {
+            free_slots: 0,
+            working: 1,
+            ..macbook(5, 0)
+        };
+        let decided = |m: Machine, c: Fallback| {
+            let mut i = input(&p, Some(m));
+            i.offline_choice = Some(c);
+            decide(&i)
+        };
+        let step = decided(full(), Fallback::CloudNow);
+        let device = "dana-mbp".to_string();
+        assert_eq!(
+            step,
+            Step::Queue {
+                device: device.clone(),
+                minutes: 30
+            }
+        );
+        assert_eq!(step.late_reason(), RouteReason::OriginMachineBusyCloud);
+        // Their choice to wait for it stays.
+        let waits = Step::Wait {
+            device,
+            minutes: None,
+        };
+        assert_eq!(decided(full(), Fallback::Wait), waits);
+        // One that is off, paused or reports a problem isn't waited for.
+        let mut off = full();
+        off.last_seen = NOW - 900;
+        let mut paused = full();
+        paused.paused = true;
+        let mut old = full();
+        old.readiness = vec![runner_api::Readiness::PlanLimit];
+        for m in [off, paused, old] {
+            let step = decided(m, Fallback::CloudNow);
+            assert_eq!(step, Step::Cloud(RouteReason::OriginMachineWaited));
+        }
     }
 
     #[test]

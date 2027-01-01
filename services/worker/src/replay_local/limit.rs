@@ -210,6 +210,46 @@ fn a_plan_that_comes_to_the_cloud_waits_for_the_limit() {
     }
 }
 
+/// Planning that waits for the limit again and again made no step without
+/// progress: it goes on, and isn't stopped or taken as it stands.
+#[test]
+fn waits_while_planning_are_no_steps_without_progress() {
+    deep(|| async {
+        use crate::passes::steps;
+        let mut r = Replay::new().await;
+        r.ready_machine().await;
+        r.step(r.ticket(Some(ANA))).await;
+        r.limit_is(1000);
+        r.a_machine_has_planned().await;
+        // The cloud began to plan and has no plan yet.
+        let plan = steps::PlanState::new("fernway", "shop", "main");
+        steps::save_plan(&r.state, TEAM, &r.run, &plan).await;
+        let why = RouteReason::AssigneeOfflineWaited;
+        let next = r.machine_ends_plan("", why).await;
+        r.step(next).await;
+        for _ in 0..4 {
+            r.waits_for_the_limit().await;
+            let kept = steps::load(&r.state, TEAM, &r.run).await;
+            assert!(kept.planning().is_some(), "{}", r.whole_story());
+            r.taken = r.aws.store.sent().len();
+            r.the_limit_is_raised().await;
+            r.limit_is(1000);
+            r.go_on().await;
+            // As when that wake is long over.
+            let long_ago = [("token_woken_at", text("2026-01-01T00:00:00+00:00"))];
+            r.tables().set_run(TEAM, &r.run, &long_ago).await.unwrap();
+        }
+        r.waits_for_the_limit().await;
+        r.taken = r.aws.store.sent().len();
+        r.the_limit_is_raised().await;
+        let (next, asked) = (r.next(), r.steps().len());
+        r.step(next).await;
+        let (steps, story) = (r.steps()[asked..].to_vec(), r.whole_story());
+        assert!(steps.contains(&"plan"), "{steps:?} {story}");
+        assert!(!story.contains("made no progress"), "{story}");
+    });
+}
+
 /// A machine plans, and the code is the cloud's by a person's choice: the run
 /// waits before its code is begun, and goes on from the machine's plan.
 #[test]

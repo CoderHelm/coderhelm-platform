@@ -1829,6 +1829,24 @@ mod ci_triage_tests {
     }
 }
 
+/// The run's record as it is now.
+async fn fresh_run_record(
+    state: &WorkerState,
+    msg: &ResumeMessage,
+) -> Result<std::collections::HashMap<String, AttributeValue>, String> {
+    let read = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.runs_table_name)
+        .consistent_read(true)
+        .key("team_id", attr_s(&msg.team_id))
+        .key("run_id", attr_s(&msg.run_id))
+        .send()
+        .await;
+    let item = read.map_err(|e| format!("{e:?}"))?.item;
+    item.ok_or_else(|| "Run record not found".to_string())
+}
+
 /// Resume a run after receiving a webhook event (CI pass/fail, PR comment, etc).
 pub async fn run(
     state: &WorkerState,
@@ -2009,6 +2027,25 @@ pub async fn run(
         }
     };
 
+    // Read again: whoever had the slot meanwhile may have ended the run or
+    // left a round on it.
+    let run_record = match fresh_run_record(state, &msg).await {
+        Ok(record) => record,
+        Err(e) => {
+            warn!(run_id = msg.run_id, error = %e, "The run couldn't be read again; the resume comes again");
+            send_delayed_resume(state, &msg, 120).await;
+            return Ok(());
+        }
+    };
+    let status = run_record.get("status").and_then(|v| v.as_s().ok());
+    if status.is_none_or(|s| s != common::run_status::AWAITING_CI) {
+        if status.is_some_and(|s| matches!(s.as_str(), "completed" | "merged")) {
+            record_late_green(state, &msg, &run_record).await;
+        }
+        info!(run_id = msg.run_id, status = ?status, "The run moved on while this waited for its writer slot");
+        return Ok(());
+    }
+
     // GitHub's hourly limit is spent for this installation (this worker or
     // another met it): no read here would be answered, and a read that
     // fails is how a round was once ended. The resume waits for the reset
@@ -2154,6 +2191,32 @@ pub async fn run(
             "Dropping stale CI events (older commit or superseded by a later result)"
         );
         mark_events_processed(state, &msg.run_id, &stale_events).await;
+    }
+    // Whatever moved the head (a fix round here or on a machine, a person):
+    // planned work the pull request still lists is judged on it, and so is a
+    // change no check could judge yet. A failed check's fix comes first, and
+    // moves it again.
+    if let Some(head) = branch_head.as_deref() {
+        if !events.iter().any(|e| e.event_type == "ci_failed") {
+            let look = Box::pin(recheck_listed_work(
+                state,
+                &msg,
+                &run_record,
+                head,
+                created_at,
+                &start,
+            ))
+            .await?;
+            if look == Look::Over {
+                return Ok(());
+            }
+            // The pull request isn't offered before the last look. What a
+            // person asked meanwhile doesn't wait for it.
+            if look == Look::Again && events.iter().all(|e| e.event_type == "ci_passed") {
+                send_delayed_resume(state, &msg, 120).await;
+                return Ok(());
+            }
+        }
     }
     // The ticket's outside steps CoderHelm runs (a deploy, the end-to-end
     // run, a staging migration): an approval answered or a workflow ended
@@ -7301,8 +7364,14 @@ async fn run_pending_round(
             if kind == run_round::Kind::SecurityFix {
                 recheck_security(state, msg, &mut ctx, &pr).await;
                 // Planned work still listed starts its rounds now.
-                if start_planned_work(state, msg, &ctx, &pr, created_at, start).await? {
-                    return Ok(());
+                match start_planned_work(state, msg, &ctx, &pr, created_at, start, false).await? {
+                    Planned::Parked | Planned::RoundThere => return Ok(()),
+                    // Not ready before somebody could read what is left.
+                    Planned::Unread => {
+                        waits_for_ci_again(state, msg, &ctx, &pr, created_at, start, 120).await?;
+                        return Ok(());
+                    }
+                    Planned::Nothing => {}
                 }
             }
             mark_pr_ready(state, &msg.team_id, &ctx.github, owner, repo, pr_number).await;
@@ -7331,7 +7400,9 @@ async fn run_pending_round(
             }
             if kind == run_round::Kind::SecurityFix {
                 recheck_security(state, msg, &mut ctx, &pr).await;
-                if start_planned_work(state, msg, &ctx, &pr, created_at, start).await? {
+                let planned =
+                    start_planned_work(state, msg, &ctx, &pr, created_at, start, false).await?;
+                if planned == Planned::Parked {
                     return Ok(());
                 }
             }
@@ -8024,7 +8095,8 @@ mod conflict_retry_tests {
 /// didn't run, the items stay (with what it found now) and it stays a draft.
 /// Starts the planned-work rounds when the pull request still lists planned
 /// work not done (after a parked security round): the first round is parked
-/// for a fresh invocation. False when nothing is listed.
+/// for a fresh invocation. With `where_none`, only while no other round is on
+/// the run.
 async fn start_planned_work(
     state: &WorkerState,
     msg: &ResumeMessage,
@@ -8032,7 +8104,8 @@ async fn start_planned_work(
     pr: &PrRef<'_>,
     created_at: Option<chrono::DateTime<chrono::Utc>>,
     start: &std::time::Instant,
-) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    where_none: bool,
+) -> Result<Planned, Box<dyn std::error::Error + Send + Sync>> {
     let body = match ctx
         .github
         .get_pull_request(pr.owner, pr.repo, pr.number)
@@ -8041,7 +8114,12 @@ async fn start_planned_work(
         Ok(p) => p["body"].as_str().unwrap_or("").to_string(),
         Err(e) => {
             warn!(run_id = msg.run_id, error = %e, "Could not read the PR for planned work not done");
-            return Ok(false);
+            let known = super::proof::load_planned(state, &msg.team_id, &msg.run_id).await;
+            if known.is_some_and(|v| !v.left.is_empty()) {
+                let listed = Some(super::proof::OWED_LISTED);
+                super::proof::save_owed(state, &msg.team_id, &msg.run_id, listed).await;
+            }
+            return Ok(Planned::Unread);
         }
     };
     // What a review took out is not built again unless the ticket asks for
@@ -8169,10 +8247,21 @@ async fn start_planned_work(
     }
     let (build, _) =
         super::change_wait::split_planned(state, &ctx.ticket_msg, &msg.run_id, &sorted.build).await;
-    let Some(round) = super::finish_planned::first_round_of(&build, chrono::Utc::now()) else {
-        return Ok(false);
+    let Some(mut round) = super::finish_planned::first_round_of(&build, chrono::Utc::now()) else {
+        return Ok(Planned::Nothing);
     };
-    super::round::record(state, &msg.team_id, &msg.run_id, &round).await;
+    // A comment's round took the last one up and pushed nothing: this one is
+    // the next, under the same limits.
+    if let Some(t) = super::proof::tried(state, &msg.team_id, &msg.run_id).await {
+        (round.number, round.stalled) = (t.number.saturating_add(1), t.stalled);
+    }
+    if where_none {
+        if !super::round::record_where_none(state, &msg.team_id, &msg.run_id, &round).await {
+            return Ok(Planned::RoundThere);
+        }
+    } else {
+        super::round::record(state, &msg.team_id, &msg.run_id, &round).await;
+    }
     super::add_progress_note(
         state,
         &msg.team_id,
@@ -8183,6 +8272,34 @@ async fn start_planned_work(
         ),
     )
     .await;
+    waits_for_ci_again(state, msg, ctx, pr, created_at, start, 5).await?;
+    Ok(Planned::Parked)
+}
+
+/// What [`start_planned_work`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Planned {
+    /// A round is parked, and its step is queued.
+    Parked,
+    /// Nothing is left to build now.
+    Nothing,
+    /// The pull request couldn't be read: the run owes the round.
+    Unread,
+    /// Another round is on the run, or the run ended.
+    RoundThere,
+}
+
+/// The run waits for its checks again, and is looked at in `secs` seconds.
+/// Not a run that ended meanwhile.
+async fn waits_for_ci_again(
+    state: &WorkerState,
+    msg: &ResumeMessage,
+    ctx: &FixContext,
+    pr: &PrRef<'_>,
+    created_at: Option<chrono::DateTime<chrono::Utc>>,
+    start: &std::time::Instant,
+    secs: i32,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if set_run_awaiting_ci(
         state,
         &ctx.ticket_msg,
@@ -8195,9 +8312,9 @@ async fn start_planned_work(
     )
     .await?
     {
-        send_delayed_resume(state, msg, 5).await;
+        send_delayed_resume(state, msg, secs).await;
     }
-    Ok(true)
+    Ok(())
 }
 
 /// The check before the pull request, run again on the branch for a
@@ -8315,11 +8432,432 @@ async fn recheck_planned_work(
             state,
             &msg.team_id,
             &msg.run_id,
-            &super::proof::PlannedVerdict { head, left },
+            &super::proof::PlannedVerdict {
+                head,
+                repo: format!("{}/{}", pr.owner, pr.repo),
+                left,
+            },
         )
         .await;
     }
     Some(found)
+}
+
+/// What follows a look at a pull request's planned work.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Look {
+    Done,
+    /// The change was never judged and one more look is left, or its pull
+    /// request couldn't be read.
+    Again,
+    /// Nothing more in this step: a round for the planned work is parked, or
+    /// the run ended or is somebody else's now.
+    Over,
+}
+
+/// The pull request lists planned work that was judged on an earlier head, or
+/// no check could judge the change yet: the branch is judged as it is now,
+/// and the list says what is still not done, or goes. A head is looked at
+/// [`super::proof::MAX_LOOKS`] times. When none could judge it, a list stays,
+/// and a change without one says under Open items that it wasn't checked.
+async fn recheck_listed_work(
+    state: &WorkerState,
+    msg: &ResumeMessage,
+    run_record: &std::collections::HashMap<String, AttributeValue>,
+    head: &str,
+    created_at: Option<chrono::DateTime<chrono::Utc>>,
+    start: &std::time::Instant,
+) -> Result<Look, Box<dyn std::error::Error + Send + Sync>> {
+    use super::proof::{self, PlannedVerdict, Unjudged};
+    let text = |k: &str| {
+        run_record
+            .get(k)
+            .and_then(|v| v.as_s().ok())
+            .cloned()
+            .unwrap_or_default()
+    };
+    let num = |k: &str| {
+        run_record
+            .get(k)
+            .and_then(|v| v.as_n().ok())
+            .and_then(|n| n.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let before = serde_json::from_str::<PlannedVerdict>(&text(proof::PLANNED_FIELD));
+    let before = before.unwrap_or_default();
+    let unjudged = serde_json::from_str::<Unjudged>(&text(proof::UNJUDGED_FIELD)).ok();
+    let listed = !before.left.is_empty();
+    let owed = text(proof::OWED_FIELD);
+    // Judged on this head, and the round for what is left never began.
+    let judged_here = before.head == head;
+    let nothing_to_do = match judged_here {
+        true => !listed || owed.is_empty(),
+        false => !listed && unjudged.is_none(),
+    };
+    if head.is_empty() || nothing_to_do {
+        return Ok(Look::Done);
+    }
+    let tries = unjudged.filter(|u| u.head == head).map_or(0, |u| u.tries);
+    if !judged_here && tries >= proof::MAX_LOOKS {
+        return Ok(Look::Done);
+    }
+    // A round between two of its steps goes first: it may move the head. A
+    // comment's round that nobody works on any more didn't finish.
+    let on_it = run_round::Round::from_item(run_record);
+    let left_behind = on_it.filter(|r| {
+        r.kind == run_round::Kind::Feedback
+            && !super::local_run::fix_route::a_comment_goes_first(run_record)
+    });
+    if run_record.contains_key(run_round::FIELD) && left_behind.is_none() {
+        return Ok(Look::Again);
+    }
+    let tried = Unjudged {
+        head: head.to_string(),
+        tries: tries + 1,
+    };
+    let again = if judged_here || (!listed && tried.tries < proof::MAX_LOOKS) {
+        Look::Again
+    } else {
+        Look::Done
+    };
+    let (repo_full, branch, url) = (text("repo"), text("branch"), text("pr_url"));
+    let Some((owner, repo)) = repo_full.split_once('/') else {
+        return Ok(Look::Done);
+    };
+    let pr = PrRef {
+        owner,
+        repo,
+        branch: &branch,
+        number: num("pr_number"),
+        url: &url,
+    };
+    if branch.is_empty() || pr.number == 0 {
+        return Ok(Look::Done);
+    }
+    let Ok(github) = GitHubClient::new(
+        &state.secrets.github_app_id,
+        &state.secrets.github_private_key,
+        msg.installation_id,
+        &state.http,
+    ) else {
+        return Ok(Look::Done);
+    };
+    if let Some(round) = left_behind {
+        let again = crate::models::WorkerMessage::Resume(msg.clone());
+        if super::local_run::fix_route::hold(state, &msg.team_id, &msg.run_id, &again).await? {
+            return Ok(Look::Over);
+        }
+        // What it was asked stays on the run, for Resume. A round for planned
+        // work comes after it.
+        let (team_id, run_id) = (&msg.team_id, &msg.run_id);
+        if owed.is_empty() {
+            proof::save_owed(state, team_id, run_id, Some(proof::OWED_LOOK)).await;
+        }
+        let of = round_pr(state, msg, &github, &pr);
+        let why = "its next step never came";
+        super::round::finish_incomplete(state, team_id, run_id, &of, &round, why).await;
+        super::webhooks::emit_run(state, team_id, run_id, "completed").await;
+        return Ok(Look::Over);
+    }
+    // A look that was cut off may not have listed what it found yet.
+    let listing = match judged_here {
+        true => owed == proof::OWED_LISTED,
+        false => listed,
+    };
+    match open_body(&github, &pr, listing).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            if judged_here {
+                proof::save_owed(state, &msg.team_id, &msg.run_id, None).await;
+            }
+            return Ok(Look::Done);
+        }
+        Err(()) => return Ok(Look::Again),
+    }
+    let base_branch = Some(text("base_branch")).filter(|b| !b.is_empty());
+    let target = FixTarget {
+        owner,
+        repo,
+        base_branch: base_branch.as_deref().unwrap_or("main"),
+        ticket_id: &text("ticket_id"),
+        title: &text("title"),
+        issue_number: num("issue_number"),
+    };
+    // Counted before the look: one that is cut off counts too. A verdict
+    // takes the count away, and leaves the mark that a round is owed.
+    if !judged_here {
+        let look = Some(proof::OWED_LOOK);
+        proof::save_owed(state, &msg.team_id, &msg.run_id, look).await;
+        proof::save_unjudged(state, &msg.team_id, &msg.run_id, &tried).await;
+    }
+    let judged = match fix_context(state, msg, run_record, &target).await {
+        Ok(mut ctx) => {
+            let found = recheck_planned_work(state, msg, &mut ctx, &pr).await;
+            record_usage(state, &msg.team_id, &msg.run_id, &ctx.usage).await;
+            found.map(|f| (f, ctx))
+        }
+        Err(e) => {
+            warn!(run_id = msg.run_id, error = %e, "Planned work isn't checked on the new head yet");
+            None
+        }
+    };
+    // Read again: somebody may have edited it while the branch was judged.
+    let body = open_body(&github, &pr, listing).await.ok().flatten();
+    let Some((found, ctx)) = judged else {
+        if listed || again == Look::Again {
+            return Ok(again);
+        }
+        let note = "The change couldn't be compared with its plan: the pull request says so under \
+                    Open items";
+        super::add_progress_note(state, &msg.team_id, &msg.run_id, note).await;
+        if let Some(body) = body {
+            let updated = proof::with_not_judged(&body, true);
+            if let Err(e) =
+                crate::passes::description::save(&github, owner, repo, pr.number, &updated).await
+            {
+                warn!(run_id = msg.run_id, error = %e, "Could not say on the PR that it wasn't checked");
+            }
+        }
+        return Ok(Look::Done);
+    };
+    let saved = match body {
+        None => false,
+        Some(body) => {
+            let updated = super::completeness::with_section(
+                &body,
+                super::completeness::Section::Unfinished,
+                proof::unfinished_section(&found),
+            );
+            let updated = proof::with_not_judged(&updated, false);
+            let kept = if updated == body {
+                Ok(())
+            } else {
+                crate::passes::description::save(&github, owner, repo, pr.number, &updated).await
+            };
+            if let Err(e) = &kept {
+                warn!(run_id = msg.run_id, error = %e, "Could not update the PR's Not finished section");
+            }
+            kept.is_ok()
+        }
+    };
+    if !saved {
+        // The description is still the earlier head's: the next look mends it.
+        if !judged_here {
+            proof::save_planned(state, &msg.team_id, &msg.run_id, &before).await;
+            proof::save_unjudged(state, &msg.team_id, &msg.run_id, &tried).await;
+        }
+        return Ok(again);
+    }
+    let left = proof::planned_work(&found).len();
+    let owes = (left > 0).then_some(proof::OWED_LISTED);
+    proof::save_owed(state, &msg.team_id, &msg.run_id, owes).await;
+    let note = match (left, listed) {
+        (0, true) => {
+            "The planned work the pull request listed is done on its new commits".to_string()
+        }
+        (0, false) => "The change is checked now: no planned work is left".to_string(),
+        (n, _) => {
+            format!("{n} planned task(s) are still not done on the pull request's new commits")
+        }
+    };
+    if owed != proof::OWED_LISTED || !judged_here {
+        super::add_progress_note(state, &msg.team_id, &msg.run_id, &note).await;
+    }
+    if left == 0 {
+        return Ok(Look::Done);
+    }
+    build_listed_work(state, msg, &ctx, &pr, created_at, start).await
+}
+
+/// The pull request `pr` of the run of `msg`, for its rounds.
+fn round_pr<'a>(
+    state: &'a WorkerState,
+    msg: &'a ResumeMessage,
+    github: &'a GitHubClient,
+    pr: &PrRef<'a>,
+) -> super::round::Pr<'a> {
+    super::round::Pr {
+        state,
+        run: (&msg.team_id, &msg.run_id),
+        github,
+        owner: pr.owner,
+        repo: pr.repo,
+        branch: pr.branch,
+    }
+}
+
+/// A comment is answered and nothing was pushed: when the run owes a round for
+/// planned work (`proof::OWED_FIELD`), it waits for its checks again and the
+/// resume starts that round. Whether it goes on. A round that didn't finish
+/// (`round_incomplete`), or left work on its branch, stays the person's to
+/// resume, and the mark is taken up after it: another round would take what it
+/// was asked off the run and begin its branch again.
+pub(crate) async fn goes_on_to_planned_work(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    installation_id: u64,
+) -> bool {
+    if !super::proof::is_owed(state, team_id, run_id).await {
+        return false;
+    }
+    let msg = ResumeMessage {
+        team_id: team_id.to_string(),
+        run_id: run_id.to_string(),
+        installation_id,
+        ..Default::default()
+    };
+    let Ok(record) = fresh_run_record(state, &msg).await else {
+        return false;
+    };
+    let text = |k: &str| record.get(k).and_then(|v| v.as_s().ok()).cloned();
+    let (repo_full, branch) = (
+        text("repo").unwrap_or_default(),
+        text("branch").unwrap_or_default(),
+    );
+    let Some((owner, repo)) = repo_full.split_once('/').filter(|_| !branch.is_empty()) else {
+        return false;
+    };
+    let Ok(github) = GitHubClient::new(
+        &state.secrets.github_app_id,
+        &state.secrets.github_private_key,
+        installation_id,
+        &state.http,
+    ) else {
+        return false;
+    };
+    let pr = super::round::Pr {
+        state,
+        run: (team_id, run_id),
+        github: &github,
+        owner,
+        repo,
+        branch: &branch,
+    };
+    if super::round::planned_work_waits(&pr, &run_round::wip_branch(&branch)).await {
+        info!(
+            run_id,
+            "The ended round left work on its branch: the planned work waits for it"
+        );
+        return false;
+    }
+    let goes_on = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .update_expression(
+            "SET #s = :ac, status_run_id = :sri, current_pass = :ac, updated_at = :t",
+        )
+        .condition_expression(format!(
+            "#s IN (:completed, :running) AND attribute_exists(#owed) \
+             AND attribute_not_exists(#round) AND attribute_not_exists(#inc) AND {} AND {}",
+            common::local_runs::store::NOT_TAKEN,
+            common::local_runs::store::NO_MACHINE
+        ))
+        .set_expression_attribute_values(Some(
+            common::local_runs::store::no_machine_values()
+                .map(|(k, v)| (k.to_string(), v))
+                .into(),
+        ))
+        .expression_attribute_names("#s", "status")
+        .expression_attribute_names("#round", run_round::FIELD)
+        .expression_attribute_names("#inc", run_round::INCOMPLETE_FIELD)
+        .expression_attribute_names("#owed", super::proof::OWED_FIELD)
+        .expression_attribute_values(":ac", attr_s("awaiting_ci"))
+        .expression_attribute_values(":completed", attr_s("completed"))
+        .expression_attribute_values(":running", attr_s("running"))
+        .expression_attribute_values(":taken", attr_s(common::local_runs::store::TAKEN))
+        .expression_attribute_values(
+            ":sri",
+            common::run_ending::working(common::run_ending::Working::AwaitingCi, run_id).sri_attr(),
+        )
+        .expression_attribute_values(":t", attr_s(&chrono::Utc::now().to_rfc3339()))
+        .send()
+        .await;
+    if let Err(e) = goes_on {
+        if !common::run_fail::is_condition_failed(&e) {
+            warn!(run_id, error = %e, "Could not go on to the planned work the run owes");
+        }
+        return false;
+    }
+    send_delayed_resume(state, &msg, 5).await;
+    true
+}
+
+/// Parks the first round for planned work a look at the pull request still
+/// finds missing, as after its opening. Its rounds have their own limits
+/// (`finish_planned::next`). A run that ended, or that a person has, starts
+/// none, and one with another round on it owes this one until that is over
+/// (`proof::OWED_FIELD`).
+async fn build_listed_work(
+    state: &WorkerState,
+    msg: &ResumeMessage,
+    ctx: &FixContext,
+    pr: &PrRef<'_>,
+    created_at: Option<chrono::DateTime<chrono::Utc>>,
+    start: &std::time::Instant,
+) -> Result<Look, Box<dyn std::error::Error + Send + Sync>> {
+    // Read again: the look took a while.
+    let again = crate::models::WorkerMessage::Resume(msg.clone());
+    if super::local_run::fix_route::hold(state, &msg.team_id, &msg.run_id, &again).await? {
+        return Ok(Look::Over);
+    }
+    if !claim_where_no_round(state, msg).await {
+        info!(
+            run_id = msg.run_id,
+            "Could not claim the run for its planned work, looking again later"
+        );
+        send_delayed_resume(state, msg, 120).await;
+        return Ok(Look::Over);
+    }
+    match start_planned_work(state, msg, ctx, pr, created_at, start, true).await? {
+        Planned::Parked => return Ok(Look::Over),
+        Planned::Unread | Planned::RoundThere => {
+            waits_for_ci_again(state, msg, ctx, pr, created_at, start, 120).await?;
+            return Ok(Look::Over);
+        }
+        Planned::Nothing => {}
+    }
+    // Nothing of it is to build now: the run goes on waiting for its checks.
+    super::proof::save_owed(state, &msg.team_id, &msg.run_id, None).await;
+    let goes_on = set_run_awaiting_ci(
+        state,
+        &ctx.ticket_msg,
+        &msg.run_id,
+        pr.url,
+        pr.number,
+        pr.branch,
+        &ctx.usage,
+        wall_clock_secs(created_at, start),
+    )
+    .await?;
+    Ok(if goes_on { Look::Done } else { Look::Over })
+}
+
+/// The description of a pull request that is open and can be read; with
+/// `listing`, only one that lists planned work not done. An error is one that
+/// couldn't be read.
+async fn open_body(
+    github: &GitHubClient,
+    pr: &PrRef<'_>,
+    listing: bool,
+) -> Result<Option<String>, ()> {
+    let read = github.get_pull_request(pr.owner, pr.repo, pr.number).await;
+    let read = match read {
+        Ok(p) => p,
+        Err(e) => {
+            warn!(pr = pr.number, error = %e, "Could not read the PR's planned work not done");
+            return Err(());
+        }
+    };
+    if read["state"].as_str() != Some("open") {
+        return Ok(None);
+    }
+    let body = read["body"].as_str().unwrap_or("").to_string();
+    let shown = !listing || !super::finish_planned::listed(&body).is_empty();
+    Ok(shown.then_some(body))
 }
 
 /// The files CoderHelm's own review settled as a whole (it asked for less
@@ -8585,6 +9123,67 @@ async fn after_planned_round(
         }
     }
     Ok(())
+}
+
+/// [`recheck_security`] for a comment's round on the run's pull request that
+/// took a security fix up. Without an answer the items stay, and so does the
+/// draft.
+pub(crate) async fn check_security_again(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    installation_id: u64,
+) {
+    let msg = ResumeMessage {
+        team_id: team_id.to_string(),
+        run_id: run_id.to_string(),
+        installation_id,
+        ..Default::default()
+    };
+    let record = match fresh_run_record(state, &msg).await {
+        Ok(r) => r,
+        Err(e) => {
+            warn!(run_id, error = %e, "The run wasn't read; its security items stay");
+            return;
+        }
+    };
+    let text = |k: &str| {
+        let v = record.get(k).and_then(|v| v.as_s().ok());
+        v.cloned().unwrap_or_default()
+    };
+    let num = |k: &str| {
+        let v = record.get(k).and_then(|v| v.as_n().ok());
+        v.and_then(|n| n.parse::<u64>().ok()).unwrap_or(0)
+    };
+    let (repo_full, branch, url) = (text("repo"), text("branch"), text("pr_url"));
+    let Some((owner, repo)) = repo_full.split_once('/') else {
+        return;
+    };
+    let pr = PrRef {
+        owner,
+        repo,
+        branch: &branch,
+        number: num("pr_number"),
+        url: &url,
+    };
+    let base_branch = Some(text("base_branch")).filter(|b| !b.is_empty());
+    let target = FixTarget {
+        owner,
+        repo,
+        base_branch: base_branch.as_deref().unwrap_or("main"),
+        ticket_id: &text("ticket_id"),
+        title: &text("title"),
+        issue_number: num("issue_number"),
+    };
+    match fix_context(state, &msg, &record, &target).await {
+        Ok(mut ctx) => {
+            recheck_security(state, &msg, &mut ctx, &pr).await;
+            record_usage(state, team_id, run_id, &ctx.usage).await;
+        }
+        Err(e) => {
+            warn!(run_id, error = %e, "The security check couldn't begin; the pull request's security items stay");
+        }
+    }
 }
 
 async fn recheck_security(
@@ -13315,6 +13914,34 @@ async fn claim_for_round(state: &WorkerState, msg: &ResumeMessage) -> bool {
         )
         .condition_expression("#s = :expected")
         .expression_attribute_names("#s", "status")
+        .expression_attribute_values(":expected", attr_s("awaiting_ci"))
+        .expression_attribute_values(":new_s", attr_s("running"))
+        .expression_attribute_values(
+            ":sri",
+            common::run_ending::working(common::run_ending::Working::Running, &msg.run_id)
+                .sri_attr(),
+        )
+        .expression_attribute_values(":cp", attr_s("implement"))
+        .expression_attribute_values(":t", attr_s(&chrono::Utc::now().to_rfc3339()))
+        .send()
+        .await
+        .is_ok()
+}
+
+/// [`claim_for_round`], and only while no round is on the run.
+async fn claim_where_no_round(state: &WorkerState, msg: &ResumeMessage) -> bool {
+    state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(&msg.team_id))
+        .key("run_id", attr_s(&msg.run_id))
+        .update_expression(
+            "SET #s = :new_s, status_run_id = :sri, current_pass = :cp, updated_at = :t",
+        )
+        .condition_expression("#s = :expected AND attribute_not_exists(#round)")
+        .expression_attribute_names("#s", "status")
+        .expression_attribute_names("#round", run_round::FIELD)
         .expression_attribute_values(":expected", attr_s("awaiting_ci"))
         .expression_attribute_values(":new_s", attr_s("running"))
         .expression_attribute_values(

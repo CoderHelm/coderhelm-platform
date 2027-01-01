@@ -17,6 +17,7 @@ use common::local_runs::api::machines::{Executor, LocalState, Moment, RouteReaso
 use common::local_runs::api::run::RoundKind;
 use common::local_runs::given::PutKept;
 use common::local_runs::landing;
+use common::local_runs::rounds;
 use common::local_runs::store::{action, state_str, RunRecord, Tables, Work, Write};
 use common::local_runs::{LandMessage, Tick, TickMessage};
 use tracing::{info, warn};
@@ -682,6 +683,8 @@ async fn to_cloud_at(
         sets.push(("local_round", n(w.round)));
         sets.push(("local_round_kind", s(kind.as_str())));
     }
+    let of = work.as_ref().map_or(rec.round, |w| w.round);
+    sets.extend(rounds::moved(&rec, of, kind, reason, now()));
     match t
         .take_over(team, run_id, rec.lease.epoch, landing::MOVER, now(), &sets)
         .await

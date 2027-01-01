@@ -203,6 +203,45 @@ impl Kind {
     }
 }
 
+/// How far the rounds for planned work came: the last one's number, and how
+/// many in a row before it made no progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct Tried {
+    pub number: u32,
+    pub stalled: u32,
+}
+
+/// What the earlier rounds were for that a comment's round took up, where the
+/// kind asks for something once the round is done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct TookUp {
+    /// A security fix: the security check runs again.
+    pub security: bool,
+    /// Planned work: its round is owed again when nothing was pushed.
+    pub planned: Option<Tried>,
+}
+
+impl TookUp {
+    /// This and a round of `kind`.
+    fn with(mut self, kind: Option<Kind>, tried: Tried) -> TookUp {
+        match kind {
+            Some(Kind::SecurityFix) => self.security = true,
+            Some(Kind::PlannedWork) => self.planned = Some(tried),
+            _ => {}
+        }
+        self
+    }
+
+    fn to_attr(self) -> AttributeValue {
+        s(&serde_json::to_string(&self).unwrap_or_default())
+    }
+
+    fn from_map(m: &HashMap<String, AttributeValue>) -> TookUp {
+        serde_json::from_str(&get_s(m, "took_up")).unwrap_or_default()
+    }
+}
+
 /// Whether the round is being worked or waits for a fresh invocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum State {
@@ -276,6 +315,8 @@ pub struct Round {
     pub asked: Vec<String>,
     /// The review comments its last coder had. `None` when it isn't known.
     pub comments: Option<Vec<String>>,
+    /// What a comment's round took up from earlier rounds.
+    pub took_up: TookUp,
 }
 
 /// The branch a round on `pr_branch` keeps its checkpoints on: a branch of
@@ -423,7 +464,15 @@ impl Round {
             last_progress: String::new(),
             asked: Vec::new(),
             comments: None,
+            took_up: TookUp::default(),
         }
+    }
+
+    /// What a round has to see to that takes this one up.
+    pub fn hands_on(&self) -> TookUp {
+        let (number, stalled) = (self.number, self.stalled);
+        self.took_up
+            .with(Some(self.kind), Tried { number, stalled })
     }
 
     /// This round, picked up by a fresh invocation now.
@@ -513,6 +562,7 @@ impl Round {
                 s(&cut(&self.last_progress, 300)),
             ),
             ("asked".to_string(), list_of(&self.asked)),
+            ("took_up".to_string(), self.took_up.to_attr()),
         ]);
         if let Some(ids) = &self.comments {
             m.insert("comments".to_string(), list_of(ids));
@@ -551,6 +601,7 @@ impl Round {
             last_progress: get_s(m, "last_progress"),
             asked: get_list(m, "asked"),
             comments: m.contains_key("comments").then(|| get_list(m, "comments")),
+            took_up: TookUp::from_map(m),
         })
     }
 
@@ -594,6 +645,10 @@ pub struct Incomplete {
     pub held: bool,
     /// The requests the round was to answer ([`Round::asked`]).
     pub asked: Vec<String>,
+    /// [`Round::stalled`].
+    pub stalled: u32,
+    /// [`Round::took_up`].
+    pub took_up: TookUp,
 }
 
 impl Incomplete {
@@ -612,7 +667,15 @@ impl Incomplete {
             base_sha: round.base_sha.clone(),
             held: false,
             asked: round.asked.clone(),
+            stalled: round.stalled,
+            took_up: round.took_up,
         }
+    }
+
+    /// What a round has to see to that takes this one up.
+    pub fn hands_on(&self) -> TookUp {
+        let (number, stalled) = (self.number, self.stalled);
+        self.took_up.with(self.kind, Tried { number, stalled })
     }
 
     /// The round, finished but held from landing for `reason`.
@@ -661,6 +724,8 @@ impl Incomplete {
             ("base_sha".to_string(), s(&self.base_sha)),
             ("held".to_string(), AttributeValue::Bool(self.held)),
             ("asked".to_string(), list_of(&self.asked)),
+            ("stalled".to_string(), n(self.stalled)),
+            ("took_up".to_string(), self.took_up.to_attr()),
         ]))
     }
 
@@ -703,6 +768,8 @@ impl Incomplete {
                 .copied()
                 .unwrap_or(false),
             asked: get_list(m, "asked"),
+            stalled: get_n(m, "stalled"),
+            took_up: TookUp::from_map(m),
         })
     }
 
@@ -721,6 +788,7 @@ impl Incomplete {
         );
         r.wip_branch = self.wip_branch.clone();
         r.asked = self.asked.clone();
+        r.took_up = self.took_up;
         Some(r.parked(false))
     }
 
@@ -1259,6 +1327,39 @@ mod tests {
             BUDGET_SECS as i64
         );
         assert_eq!(again.base_sha, "abc");
+    }
+
+    /// What a comment's round took up is known to whoever takes that one up.
+    #[test]
+    fn a_round_hands_on_what_it_took_up() {
+        let mut planned = Round::start(Kind::PlannedWork, 2, "", "Build it.", false, now());
+        planned.stalled = 1;
+        let tried = Tried {
+            number: 2,
+            stalled: 1,
+        };
+        let left = Incomplete::of(&planned, "out of time", "t");
+        let left = Incomplete::from_attr(&left.to_attr()).unwrap();
+        assert_eq!(left.hands_on(), planned.hands_on());
+        assert_eq!(left.hands_on().planned, Some(tried));
+
+        let mut round = Round::start(Kind::Feedback, 0, "", "Say it shorter.", false, now());
+        assert_eq!(round.hands_on(), TookUp::default());
+        round.took_up = left.hands_on();
+        let back = Round::from_attr(&round.parked(true).to_attr()).unwrap();
+        assert_eq!(back.hands_on(), round.took_up);
+        let mut left = Incomplete::of(&back, "out of time", "t");
+        left.kind = Some(Kind::SecurityFix);
+        let left = Incomplete::from_attr(&left.to_attr()).unwrap();
+        let both = TookUp {
+            security: true,
+            planned: Some(tried),
+        };
+        assert_eq!(left.hands_on(), both);
+        // A record from before this was kept.
+        let old = HashMap::from([("kind".to_string(), s("feedback"))]);
+        let old = Round::from_attr(&AttributeValue::M(old)).unwrap();
+        assert_eq!(old.took_up, TookUp::default());
     }
 
     #[test]

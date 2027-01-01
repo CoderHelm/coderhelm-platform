@@ -1720,7 +1720,10 @@ pub(crate) async fn run_view(
         gate: rec.gate.clone(),
         trust: common::local_runs::trust::known(&rec.trust).to_string(),
         trust_detail: rec.trust.clone(),
-        rounds: rec.rounds.clone(),
+        rounds: common::local_runs::rounds::shown(
+            &rec,
+            item.contains_key(common::run_round::FIELD),
+        ),
         repro: if sees_repo {
             super::evidence::repro_of(&tables(state), team, run_id, rec.round).await
         } else {
@@ -2626,7 +2629,7 @@ fn observe(i: &Item) -> Observed {
     let fix_rounds = rec
         .rounds
         .iter()
-        .filter(|r| r.kind != runner_api::run::RoundKind::Initial)
+        .filter(|r| common::local_runs::rounds::fixes(r))
         .count()
         .max(facts.fix_commits as usize) as u32;
     let minutes_to_pr = match (
@@ -3793,5 +3796,36 @@ mod unit {
         assert_eq!(kept.commits[0].files.len(), 1);
         let all = BTreeSet::from(["README.md".to_string(), "src/a.ts".to_string()]);
         assert!(drop_held(&a, &all).is_none());
+    }
+}
+
+#[cfg(test)]
+mod round_tests {
+    use super::*;
+
+    /// Learning counts the rounds that fixed something, on a machine or in
+    /// the cloud: never the plan, the first code or its going on.
+    #[test]
+    fn learning_counts_fix_rounds_only() {
+        use common::local_runs::rounds::{began, moved, FIELD};
+        use runner_api::run::RoundKind;
+        let mut i = Item::new();
+        let take = |i: &mut Item, (_, v): (&str, AttributeValue)| {
+            i.insert(FIELD.into(), v);
+            RunRecord::from_item(i)
+        };
+        let rec = take(
+            &mut i,
+            began(&RunRecord::default(), 0, RoundKind::Plan, false, 1),
+        );
+        let rec = take(&mut i, began(&rec, 1, RoundKind::Initial, false, 2));
+        let why = runner_api::machines::RouteReason::HandedBack;
+        let rec = take(&mut i, moved(&rec, 1, RoundKind::Initial, why, 3).unwrap());
+        assert_eq!(observe(&i).fix_rounds, 0);
+        let rec = take(&mut i, began(&rec, 2, RoundKind::ReviewFix, false, 4));
+        let rec = take(&mut i, began(&rec, 3, RoundKind::CiFix, false, 5));
+        // The machine checks that one again: the same fix.
+        take(&mut i, began(&rec, 4, RoundKind::CiFix, true, 6));
+        assert_eq!(observe(&i).fix_rounds, 2);
     }
 }

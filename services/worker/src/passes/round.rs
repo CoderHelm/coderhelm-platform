@@ -164,11 +164,41 @@ pub(crate) async fn record(
     run_id: &str,
     round: &Round,
 ) -> bool {
+    write_round(state, team_id, run_id, round, false).await
+}
+
+/// [`record`], but never over a round that is on the run: one between two of
+/// its steps has its work on a branch only the record names.
+pub(crate) async fn record_where_none(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    round: &Round,
+) -> bool {
+    write_round(state, team_id, run_id, round, true).await
+}
+
+async fn write_round(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    round: &Round,
+    where_none: bool,
+) -> bool {
     let first = round.attempt <= 1;
-    let expr = if first {
-        "SET #round = :r, updated_at = :t REMOVE #inc"
+    // A round for planned work is the one a look owed.
+    let pays = round.kind == Kind::PlannedWork;
+    let expr = match (first, pays) {
+        (true, true) => "SET #round = :r, updated_at = :t REMOVE #inc, #owed, #tried",
+        (true, false) => "SET #round = :r, updated_at = :t REMOVE #inc",
+        (false, true) => "SET #round = :r, updated_at = :t REMOVE #owed, #tried",
+        (false, false) => "SET #round = :r, updated_at = :t",
+    };
+    let not_ended = common::run_status::not_ended("#s");
+    let condition = if where_none {
+        format!("{not_ended} AND attribute_not_exists(#round)")
     } else {
-        "SET #round = :r, updated_at = :t"
+        not_ended.to_string()
     };
     let mut req = state
         .dynamo
@@ -177,7 +207,7 @@ pub(crate) async fn record(
         .key("team_id", attr_s(team_id))
         .key("run_id", attr_s(run_id))
         .update_expression(expr)
-        .condition_expression(common::run_status::not_ended("#s"))
+        .condition_expression(condition)
         .expression_attribute_names("#s", "status")
         .expression_attribute_names("#round", run_round::FIELD)
         .expression_attribute_values(":r", round.to_attr())
@@ -185,6 +215,11 @@ pub(crate) async fn record(
         .ended_values();
     if first {
         req = req.expression_attribute_names("#inc", run_round::INCOMPLETE_FIELD);
+    }
+    if pays {
+        req = req
+            .expression_attribute_names("#owed", super::proof::OWED_FIELD)
+            .expression_attribute_names("#tried", super::proof::TRIED_FIELD);
     }
     match req.send().await {
         Ok(_) => true,
@@ -471,19 +506,114 @@ pub(crate) async fn stopped(
     }
 }
 
+/// The unfinished round's request went on with a round that keeps it: the run
+/// no longer says that it waits. Only the one that ended `at`: another may
+/// have ended since.
+pub(crate) async fn taken_up(state: &WorkerState, team_id: &str, run_id: &str, at: &str) {
+    let gone = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .update_expression("REMOVE #inc")
+        .condition_expression("#inc.#at = :at")
+        .expression_attribute_names("#inc", run_round::INCOMPLETE_FIELD)
+        .expression_attribute_names("#at", "at")
+        .expression_attribute_values(":at", attr_s(at))
+        .send()
+        .await;
+    match gone {
+        Ok(_) => {}
+        Err(e) if common::run_fail::is_condition_failed(&e) => {}
+        Err(e) => warn!(run_id, error = %e, "The unfinished round is still on the run"),
+    }
+}
+
+/// Whether `text` has `what` as lines of its own.
+pub(crate) fn says(text: &str, what: &str) -> bool {
+    let (text, what) = (text.trim(), what.trim());
+    !what.is_empty() && format!("\n{text}\n").contains(&format!("\n{what}\n"))
+}
+
+/// The unfinished round a run is left with when its step failed: the round on
+/// the record, else the earlier one that waits there (`before`) with its work
+/// and its request. What a comment (`asked`) said and neither has yet goes
+/// with it, so Resume has it when the step failed before its own round was on
+/// the record.
+fn left_by(
+    round: Option<&Round>,
+    before: Option<Incomplete>,
+    kind: Kind,
+    error: &str,
+    asked: Option<&crate::models::FeedbackMessage>,
+    now: &str,
+) -> Incomplete {
+    let mut inc = match (round, before) {
+        (Some(r), _) => Incomplete::of(r, &run_round::errored(r.kind, error), now),
+        (None, Some(old)) => Incomplete {
+            reason: run_round::errored(kind, error),
+            at: now.to_string(),
+            ..old
+        },
+        (None, None) => {
+            let none = Round::start(kind, 0, "", "", true, chrono::Utc::now());
+            Incomplete::of(&none, &run_round::errored(kind, error), now)
+        }
+    };
+    let Some(msg) = asked else {
+        return inc;
+    };
+    let ask = super::feedback::ask_of(msg, &inc.feedback);
+    if !ask.is_empty() {
+        inc.feedback = match inc.feedback.trim() {
+            // Asked nothing in words before.
+            "" => ask,
+            _ if inc.scoped && inc.kind == Some(Kind::Feedback) => ask,
+            had => format!("{had}\n\n{ask}"),
+        };
+        // A person's comments are what Resume goes on with.
+        inc.took_up = inc.hands_on();
+        inc.kind = Some(Kind::Feedback);
+        inc.scoped = false;
+    }
+    for id in &msg.asked {
+        if !inc.asked.contains(id) {
+            inc.asked.push(id.clone());
+        }
+    }
+    inc
+}
+
 /// After a round's worker failed outright (an error the pass returned):
 /// when the run has an open pull request, it is left completed with the
 /// round named as not finished instead of failed. Returns false when the
 /// run has no pull request (a real failure, for the caller to record) or
-/// was ended already.
+/// was ended already. `asked`: the comment whose round failed; without one
+/// only a run that is running ends here.
 pub(crate) async fn end_unfinished(
     state: &WorkerState,
     team_id: &str,
     run_id: &str,
     kind: Kind,
     error: &str,
-    only_running: bool,
+    asked: Option<&crate::models::FeedbackMessage>,
 ) -> bool {
+    leaves_unfinished(state, team_id, run_id, kind, error, asked)
+        .await
+        .is_some()
+}
+
+/// [`end_unfinished`]: whether the run has the unfinished round now, and with
+/// it what was asked. `None` where that returns false.
+pub(crate) async fn leaves_unfinished(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    kind: Kind,
+    error: &str,
+    asked: Option<&crate::models::FeedbackMessage>,
+) -> Option<bool> {
     let item = match state
         .dynamo
         .get_item()
@@ -495,7 +625,7 @@ pub(crate) async fn end_unfinished(
         .await
     {
         Ok(r) => r.item.unwrap_or_default(),
-        Err(_) => return false,
+        Err(_) => return None,
     };
     let num = |k: &str| {
         item.get(k)
@@ -509,23 +639,29 @@ pub(crate) async fn end_unfinished(
         .cloned()
         .unwrap_or_default();
     if num("pr_number") == 0
-        || (only_running && status != common::run_status::RUNNING)
+        || (asked.is_none() && status != common::run_status::RUNNING)
         || matches!(
             status.as_str(),
             "merged" | "cancelled" | "closed" | "retried" | "archived" | "failed"
         )
     {
-        return false;
+        return None;
     }
-    let round = Round::from_item(&item)
-        .unwrap_or_else(|| Round::start(kind, 0, "", "", true, chrono::Utc::now()));
     let now = chrono::Utc::now().to_rfc3339();
-    let inc = Incomplete::of(&round, &run_round::errored(round.kind, error), &now);
-    if write_incomplete(state, team_id, run_id, &inc).await {
+    let round = Round::from_item(&item);
+    let before = Incomplete::from_item(&item);
+    let said = before.as_ref().map(Incomplete::status_line);
+    let inc = left_by(round.as_ref(), before, kind, error, asked, &now);
+    let wrote = write_incomplete(state, team_id, run_id, &inc).await;
+    if wrote {
         super::webhooks::emit_run(state, team_id, run_id, "completed").await;
     }
-    super::add_progress_note(state, team_id, run_id, &inc.status_line()).await;
-    true
+    // The run says it already when the same message comes again.
+    let line = inc.status_line();
+    if said.as_ref() != Some(&line) {
+        super::add_progress_note(state, team_id, run_id, &line).await;
+    }
+    Some(wrote)
 }
 
 /// Whether a leftover WIP branch is unlanded work on the pull request's
@@ -627,10 +763,91 @@ pub(crate) async fn open_wip(
     let wip = run_round::wip_branch(pr.branch);
     // A leftover WIP branch has no pull request, so this resets it to the
     // pull request's head. One with a machine's work goes first: it has its
-    // person's commits, and such a branch is never reset.
+    // person's commits, and such a branch is never reset. Other work that
+    // isn't on the pull request gets a branch of its own before.
     make_room(pr, &wip, &[]).await?;
+    let mut kept = leftover_aside(pr, &wip).await;
+    for secs in super::local_run::land::TRY_AGAIN_SECS {
+        if kept.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(secs)).await;
+        kept = leftover_aside(pr, &wip).await;
+    }
+    kept.map_err(|e| format!("{NO_ROOM}`{wip}` ({e})"))?;
     github.create_branch(owner, repo, &wip, pr.branch).await?;
     Ok(wip)
+}
+
+/// Work of an earlier round on `wip` that isn't on the pull request gets a
+/// branch of its own, and the run names it. `Err`: that can't be told or done
+/// now, and `wip` has to stay.
+async fn leftover_aside(
+    pr: &Pr<'_>,
+    wip: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (github, owner, repo) = (pr.github, pr.owner, pr.repo);
+    if !github.ref_exists(owner, repo, wip).await? {
+        return Ok(());
+    }
+    let head = github.get_ref(owner, repo, wip).await?;
+    let isnt = match github.get_diff(owner, repo, pr.branch, &head).await {
+        Ok(c) if !adds_work(&c) || is_there(pr, &head, &c).await => return Ok(()),
+        Ok(_) => "isn't",
+        Err(e) => {
+            warn!(wip, error = %e, "What the earlier round left can't be compared; it is kept");
+            "may not be"
+        }
+    };
+    // The short name may be taken by something else.
+    let short = head.get(..7).unwrap_or(&head);
+    for name in [short, head.as_str()] {
+        let aside = format!("{wip}-kept-{name}");
+        if github.new_branch_at(owner, repo, &aside, &head).await? {
+            let line = format!(
+                "An earlier round left work that {isnt} on the pull request. It is on branch `{aside}` now, as another round begins."
+            );
+            super::add_progress_note(pr.state, pr.run.0, pr.run.1, &line).await;
+            return Ok(());
+        }
+        // There from an earlier try, which named it on the run. A person may
+        // have pushed to it since: the work is still in it.
+        if github.get_ref(owner, repo, &aside).await? == head {
+            return Ok(());
+        }
+        let on = github.compare_status(owner, repo, &head, &aside).await;
+        if on.is_ok_and(|s| s == "ahead" || s == "identical") {
+            return Ok(());
+        }
+    }
+    Err(format!("`{wip}-kept-{head}` has something else").into())
+}
+
+/// Whether every file that `compare` names is on the pull request as it is at
+/// `head`: the work landed, and only its branch was left. When that can't be
+/// read, or GitHub may not have named all of them, it isn't.
+async fn is_there(pr: &Pr<'_>, head: &str, compare: &serde_json::Value) -> bool {
+    let changed = changed_from_compare(compare);
+    if changed.len() >= crate::clients::github::COMPARE_FILES_PAGE {
+        return false;
+    }
+    let (ours, theirs) = (
+        blobs(pr.github, pr.owner, pr.repo, head).await,
+        blobs(pr.github, pr.owner, pr.repo, pr.branch).await,
+    );
+    let (Ok(ours), Ok(theirs)) = (ours, theirs) else {
+        return false;
+    };
+    let at = |files: &[(String, String)], path: &str| {
+        files
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, sha)| sha.clone())
+    };
+    changed
+        .iter()
+        .flat_map(|c| std::iter::once(&c.path).chain(c.previous.iter()))
+        .all(|p| at(&ours, p) == at(&theirs, p))
 }
 
 /// Deletes the round's work branch `wip`: the only way one goes. Work of a
@@ -679,16 +896,84 @@ pub(crate) fn a_fix_goes_first(
     parked && goes_on
 }
 
-/// Whether `wip` has commits that the pull request doesn't. One that can't be
+/// Whether a compare with the pull request has commits that change something.
+fn adds_work(compare: &serde_json::Value) -> bool {
+    let files = compare["files"].as_array();
+    compare["ahead_by"].as_u64() != Some(0) && files.is_none_or(|f| !f.is_empty())
+}
+
+/// Whether `wip` has changes that the pull request doesn't. One that can't be
 /// read may have.
 pub(crate) async fn has_work(pr: &Pr<'_>, wip: &str) -> bool {
     if wip.is_empty() || wip == pr.branch {
         return false;
     }
     match pr.github.get_diff(pr.owner, pr.repo, pr.branch, wip).await {
-        Ok(c) => c["ahead_by"].as_u64() != Some(0),
+        Ok(c) => adds_work(&c),
         Err(e) => !crate::clients::github::is_not_found(&*e),
     }
+}
+
+/// A compare of the pull request's branch with `wip`. One GitHub refuses is put
+/// together from the two branches' commits and trees: `None` when the last
+/// hundred of each have none in common.
+pub(crate) async fn compared(
+    pr: &Pr<'_>,
+    wip: &str,
+) -> Result<Option<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>> {
+    let (github, owner, repo) = (pr.github, pr.owner, pr.repo);
+    match github.get_diff(owner, repo, pr.branch, wip).await {
+        Ok(c) => return Ok(Some(c)),
+        Err(e) if crate::clients::github::is_not_found(&*e) => return Err(e),
+        Err(e) => warn!(wip, error = %e, "Compare refused; reading both branches' commits"),
+    }
+    let theirs = github.recent_commits(owner, repo, pr.branch, 100).await?;
+    let ours = github.recent_commits(owner, repo, wip, 100).await?;
+    // A branch that is there has commits.
+    if theirs.is_empty() || ours.is_empty() {
+        return Err("the branches' commits couldn't be read".into());
+    }
+    let sha = |c: &serde_json::Value| c["sha"].as_str().unwrap_or_default().to_string();
+    let known: std::collections::HashSet<String> = theirs.iter().map(sha).collect();
+    let Some(ahead) = ours.iter().position(|c| known.contains(&sha(c))) else {
+        return Ok(None);
+    };
+    let met = sha(&ours[ahead]);
+    let changed = between_trees(github, owner, repo, &met, wip).await?;
+    let files: Vec<serde_json::Value> = changed
+        .iter()
+        .map(|c| {
+            let status = if c.removed { "removed" } else { "modified" };
+            serde_json::json!({"filename": c.path, "status": status})
+        })
+        .collect();
+    let commits: Vec<&serde_json::Value> = ours[..ahead].iter().rev().collect();
+    Ok(Some(serde_json::json!({
+        "ahead_by": ahead, "commits": commits, "files": files,
+        "merge_base_commit": {"sha": met},
+    })))
+}
+
+/// Whether the planned work the run owes waits for what an earlier round left
+/// on `wip`, which the run then says. Work that landed, with only its branch
+/// left, holds nothing up. Neither does a branch nobody can compare: the next
+/// round keeps it aside (`open_wip`).
+pub(crate) async fn planned_work_waits(pr: &Pr<'_>, wip: &str) -> bool {
+    if wip.is_empty() || wip == pr.branch {
+        return false;
+    }
+    let Ok(Some(compare)) = compared(pr, wip).await else {
+        return false;
+    };
+    if !adds_work(&compare) || is_there(pr, wip, &compare).await {
+        return false;
+    }
+    let line = format!(
+        "The pull request still lists planned work. It waits for what an earlier round left on branch `{wip}`: a comment on the pull request goes on with that first."
+    );
+    // Each look finds it waiting; the run says it once.
+    super::add_progress_note_once(pr.state, pr.run.0, pr.run.1, "planned_waits_line", &line).await;
+    true
 }
 
 async fn goes(pr: &Pr<'_>, wip: &str) -> Result<(), String> {
@@ -788,7 +1073,7 @@ pub(crate) async fn round_files(
         return Ok(files);
     }
     let changes = round_changes(pr, wip, base_sha).await?;
-    for c in changes.map(|(c, _)| c).unwrap_or_default() {
+    for c in changes.map(|c| c.files).unwrap_or_default() {
         if !files.contains(&c.path) {
             files.push(c.path);
         }
@@ -1206,31 +1491,47 @@ async fn blobs(
     Ok(files)
 }
 
-/// What a round changed on its WIP branch since `base_sha`, with each
-/// file's counts and patch when the compare gave them (the commit message
-/// is checked against them, `common::push_gate::true_message`). `Ok(None)`
+/// What a round changed on its WIP branch.
+pub(crate) struct Changes {
+    pub files: Vec<Changed>,
+    /// Each file's counts and patch, when the compare gave them: the commit
+    /// message is checked against them (`common::push_gate::true_message`).
+    pub counts: Vec<common::push_gate::FileChange>,
+    /// The messages of its commits, when GitHub gave them.
+    pub messages: Vec<String>,
+}
+
+/// What a round changed on its WIP branch since `base_sha`. `Ok(None)`
 /// when the WIP branch isn't there (the round saved nothing). A compare
 /// GitHub refuses, or cuts short, is read another way: the two trees, file by
 /// file.
-async fn round_changes(
+pub(crate) async fn round_changes(
     pr: &Pr<'_>,
     wip: &str,
     base_sha: &str,
-) -> Result<Option<(Vec<Changed>, Vec<common::push_gate::FileChange>)>, String> {
+) -> Result<Option<Changes>, String> {
     let (github, owner, repo) = (pr.github, pr.owner, pr.repo);
+    let mut messages = Vec::new();
+    let said = |c: &serde_json::Value| -> Vec<String> {
+        let commits = c["commits"].as_array().into_iter().flatten();
+        let said = commits.filter_map(|m| m["commit"]["message"].as_str());
+        said.map(String::from).collect()
+    };
     let first = match github.get_diff(owner, repo, base_sha, wip).await {
         // As many files as GitHub lists at most: there may be more.
         Ok(c)
             if c["files"].as_array().map_or(0, Vec::len)
                 >= crate::clients::github::COMPARE_FILES_PAGE =>
         {
+            messages = said(&c);
             "the compare lists only some of the files".into()
         }
         Ok(c) => {
-            return Ok(Some((
-                changed_from_compare(&c),
-                common::push_gate::changes_of(&c),
-            )))
+            return Ok(Some(Changes {
+                files: changed_from_compare(&c),
+                counts: common::push_gate::changes_of(&c),
+                messages: said(&c),
+            }))
         }
         Err(e) => e,
     };
@@ -1242,7 +1543,11 @@ async fn round_changes(
     }
     warn!(wip, error = %first, "Compare refused; reading the round's changes from the trees");
     match between_trees(github, owner, repo, base_sha, wip).await {
-        Ok(changes) => Ok(Some((changes, Vec::new()))),
+        Ok(files) => Ok(Some(Changes {
+            files,
+            counts: Vec::new(),
+            messages,
+        })),
         Err(e) => Err(format!(
             "its changes couldn't be read ({first}; reading the trees: {e})"
         )),
@@ -1292,7 +1597,12 @@ pub(crate) async fn land_agreeing(
                 .await;
         let own = super::green_fix::own_round(message);
         if !fixes.is_empty() || own {
-            if let Ok(Some((_, counts))) = round_changes(pr, wip, base_sha).await {
+            let changes = match round_changes(pr, wip, base_sha).await {
+                Ok(changes) => changes,
+                Err(why) => return Landed::Refused(why),
+            };
+            if let Some(changes) = changes {
+                let counts = changes.counts;
                 let ours: Vec<(String, String)> =
                     counts.into_iter().map(|c| (c.path, c.patch)).collect();
                 // A fix the checks passed with stays whatever the account
@@ -1353,7 +1663,7 @@ async fn writable_head(pr: &Pr<'_>, ours: &[Changed], base_sha: &str) -> Result<
     let changes = if status == "ahead" {
         round_changes(pr, &head, base_sha)
             .await
-            .map(|c| c.map(|(changes, _)| changes))
+            .map(|c| c.map(|c| c.files))
     } else {
         between_trees(github, owner, repo, base_sha, &head)
             .await
@@ -1391,7 +1701,7 @@ pub(crate) async fn land(pr: &Pr<'_>, wip: &str, base_sha: &str, message: &str) 
         return Landed::Refused("the round has no WIP branch to land".into());
     }
     let (ours, counts) = match round_changes(pr, wip, base_sha).await {
-        Ok(Some(c)) => c,
+        Ok(Some(c)) => (c.files, c.counts),
         Ok(None) => return Landed::Nothing,
         Err(why) => return Landed::Refused(why),
     };
@@ -1508,6 +1818,41 @@ mod tests {
             check_left: true,
             ..Default::default()
         }
+    }
+
+    /// A comment whose step failed stays on the run for Resume, beside what an
+    /// earlier round left there.
+    #[test]
+    fn a_failed_step_leaves_what_it_was_asked() {
+        let msg = crate::models::FeedbackMessage {
+            review_body: "Say it shorter.".into(),
+            asked: vec!["m2".into()],
+            ..Default::default()
+        };
+        let (kind, why, at) = (Kind::Feedback, "no branch", "2030-01-02T00:00:00Z");
+        let first = left_by(None, None, kind, why, Some(&msg), at);
+        assert!(first.feedback.contains("Say it shorter."));
+        assert_eq!((first.kind, first.scoped), (Some(kind), false));
+        assert_eq!(first.asked, ["m2"]);
+        // Resume says nothing new, and failing again takes nothing away.
+        let resume = crate::models::FeedbackMessage::default();
+        let again = left_by(None, Some(first.clone()), kind, why, Some(&resume), at);
+        assert_eq!(again.feedback, first.feedback);
+        assert_eq!(again.asked, first.asked);
+        // Work that waits on its branch keeps its place, with both asks.
+        let mut round = Round::start(kind, 1, "abc", "Name it.", false, chrono::Utc::now());
+        round.wip_branch = "coderhelm-wip/x".into();
+        let held = Incomplete::held(&round, "a check failed", at);
+        let both = left_by(None, Some(held.clone()), kind, why, Some(&msg), at);
+        assert!(both.held && both.wip_branch == held.wip_branch && both.base_sha == "abc");
+        assert!(both.feedback.contains("Name it.") && both.feedback.contains("Say it shorter."));
+        // The round on the record already has the comment.
+        round.feedback = first.feedback.clone();
+        let own = left_by(Some(&round), None, kind, why, Some(&msg), at);
+        assert_eq!(own.feedback, first.feedback);
+        // A look at the checks that fails leaves the held fix as it was.
+        let looked = left_by(None, Some(held.clone()), Kind::ReviewFix, why, None, at);
+        assert_eq!((looked.feedback, looked.kind), (held.feedback, held.kind));
     }
 
     /// What a round was asked for isn't done while its files aren't there.

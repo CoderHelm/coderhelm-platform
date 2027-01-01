@@ -11496,6 +11496,10 @@
           },
           "started_at": {
             "type": "string"
+          },
+          "checks": {
+            "type": "boolean",
+            "description": "It only checks what the round before it wrote."
           }
         }
       },

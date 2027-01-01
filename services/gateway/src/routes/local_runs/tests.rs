@@ -551,6 +551,14 @@ async fn a_runner_connects_claims_reports_uploads_and_finishes() {
     assert_eq!(claimed["epoch"], 1);
     assert_eq!(claimed["clone"]["token"], super::e2e::CLONE_TOKEN);
     assert_eq!(claimed["brief"]["plan"][0]["id"], "t1");
+    // The run's list says who has the round from here on.
+    let rec = tables(&state).run_local(TEAM, "RUN1").await.unwrap();
+    let list = rec.unwrap().rounds;
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!(
+        (list[0].round, list[0].executor, list[0].state.as_str()),
+        (1, runner_api::machines::Executor::Local, "working")
+    );
     let run_token = claimed["run_token"].as_str().unwrap();
     let rc =
         super::token::read_run(run_token, &state.secrets.jwt_secret, super::now() as u64).unwrap();
@@ -2006,4 +2014,149 @@ async fn a_round_that_waits_for_the_machine_is_offered_as_soon_as_it_is_ready() 
     t.delete_work(TEAM, PRIYA, "RUNH2").await.unwrap();
     let (_, v) = poll(&state, &tok, beat()).await;
     assert_eq!(v["offers"][0]["run_id"], "RUNH1", "{v}");
+}
+
+/// "Run the next round on my machine" is taken while a machine of theirs would
+/// be offered the round, and refused in one sentence while none would.
+#[tokio::test]
+async fn the_next_round_on_my_machine_is_offered_and_taken() {
+    use runner_api::machines::{FollowAction, FollowRequest, PersonSettings};
+    let (f, state) = setup().await;
+    let t = tables(&state);
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    seed_run(&f, &state, "RUN1", "SHOP-1").await;
+    let waiting = t.work(TEAM, PRIYA, "RUN1").await.unwrap().unwrap();
+    t.delete_work(TEAM, PRIYA, "RUN1").await.unwrap();
+    let choose = || async {
+        read(
+            super::follow::run_follow_up(
+                State(state.clone()),
+                Extension(claims(PRIYA, "member", Some("priya-raman"))),
+                Path("RUN1".into()),
+                Json(FollowRequest {
+                    action: FollowAction::NextOnMyMachine,
+                }),
+            )
+            .await,
+        )
+        .await
+    };
+    let chosen = || async {
+        let rec = t.run_local(TEAM, "RUN1").await.unwrap().unwrap();
+        rec.follow_choice
+    };
+    let settings = |on: bool, repo: &str| PersonSettings {
+        on,
+        repos: vec![repo.to_string()],
+        ..Default::default()
+    };
+    for (n, on, repo, says) in [
+        (1, false, REPO, "switched off"),
+        (2, true, "larkspur/other", "didn't pick this repository"),
+    ] {
+        let saved = t.save_settings(TEAM, PRIYA, &settings(on, repo), n).await;
+        assert_eq!(saved.unwrap(), Write::Done);
+        let (s, v) = choose().await;
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+        assert!(v["message"].as_str().unwrap().contains(says), "{v}");
+        assert_eq!(chosen().await, "");
+    }
+    // Team work goes by her consent for the machine, and a pause holds it.
+    let text = |v: &str| aws_sdk_dynamodb::types::AttributeValue::S(v.into());
+    let team_work = [("team_kind", text("ci_and_review"))];
+    t.set_run(TEAM, "RUN1", &team_work).await.unwrap();
+    let (s, v) = choose().await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(chosen().await, "local_once");
+    let none = [("local_follow_choice", text(""))];
+    t.set_run(TEAM, "RUN1", &none).await.unwrap();
+    let paused = PersonSettings {
+        paused: true,
+        ..settings(true, REPO)
+    };
+    let saved = t.save_settings(TEAM, PRIYA, &paused, 3).await;
+    assert_eq!(saved.unwrap(), Write::Done);
+    let (s, v) = choose().await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(chosen().await, "");
+    let her_own = [("team_kind", text(""))];
+    t.set_run(TEAM, "RUN1", &her_own).await.unwrap();
+    let saved = t.save_settings(TEAM, PRIYA, &settings(true, REPO), 4).await;
+    assert_eq!(saved.unwrap(), Write::Done);
+    let (s, v) = choose().await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(chosen().await, "local_once");
+    // The round, as it is placed for a run that began in the cloud.
+    let round = Work {
+        follow_up: true,
+        ..waiting
+    };
+    t.put_work(&round).await.unwrap();
+    let (_, v) = poll(&state, &tok, beat()).await;
+    let offer = v["offers"][0]["offer_id"].as_str().expect("an offer");
+    let (s, v) = read(
+        runner::claim(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUN1".into()),
+            Json(ClaimRequest {
+                offer_id: offer.to_string(),
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+}
+
+/// A machine with two places that works on one round is offered a second, and
+/// no third.
+#[tokio::test]
+async fn a_machine_is_offered_rounds_up_to_its_places() {
+    let (f, state) = setup().await;
+    let t = tables(&state);
+    let two = runner_api::machines::PersonSettings {
+        on: true,
+        slots: 2,
+        ..Default::default()
+    };
+    assert_eq!(
+        t.save_settings(TEAM, PRIYA, &two, 1).await.unwrap(),
+        Write::Done
+    );
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    seed_run(&f, &state, "RUN1", "SHOP-1").await;
+    let mut free = beat();
+    free.free_slots = 2;
+    let (_, v) = poll(&state, &tok, free).await;
+    let offer = v["offers"][0]["offer_id"].as_str().unwrap().to_string();
+    let (s, v) = read(
+        runner::claim(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUN1".into()),
+            Json(ClaimRequest { offer_id: offer }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    for (run, ticket) in [("RUN2", "SHOP-2"), ("RUN3", "SHOP-3")] {
+        seed_run(&f, &state, run, ticket).await;
+    }
+    let mut works = beat();
+    works.free_slots = 1;
+    works.held = vec![runner_api::poll::HeldRun {
+        run_id: "RUN1".into(),
+        round: 1,
+        epoch: 1,
+        acked_seq: 0,
+        alive: true,
+        interrupted: false,
+    }];
+    // The offer stays the only one until it is taken.
+    for _ in 0..2 {
+        let (_, v) = poll(&state, &tok, works.clone()).await;
+        assert_eq!(v["offers"].as_array().unwrap().len(), 1, "{v}");
+    }
 }

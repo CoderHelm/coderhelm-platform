@@ -355,11 +355,8 @@ pub(crate) async fn check(
     }
     let wrote = writers(state, team, &work.all, &work.commits, &app).await?;
     let runs = work.runs;
-    let on_a_machine = |r: &&RunRecord| {
-        r.executor == Executor::Local
-            || r.has_a_persons_work()
-            || r.rounds.iter().any(|r| r.executor == Executor::Local)
-    };
+    // By whose work there is, never by a round that a machine only had.
+    let on_a_machine = |r: &&RunRecord| r.executor == Executor::Local || r.has_a_persons_work();
     let rec = runs.iter().find(on_a_machine);
     if rec.is_none() && wrote.names.is_empty() && wrote.unknown.is_empty() {
         return Ok(Said::default());

@@ -61,7 +61,7 @@ fn gs<'a>(i: &'a Item, k: &str) -> &'a str {
 }
 
 /// Statuses after which no step of the run runs.
-fn over(status: &str) -> bool {
+pub(super) fn over(status: &str) -> bool {
     st::OVER.contains(&status)
         || matches!(
             status,

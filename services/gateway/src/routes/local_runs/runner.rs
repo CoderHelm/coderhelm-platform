@@ -1232,15 +1232,6 @@ async fn make_offers(
     // Follow-ups on open pull requests first, then new tickets, oldest
     // first in each (`follow::queue_order`).
     works.sort_by_key(|w| common::local_runs::follow::queue_order(w.follow_up, &w.created_at));
-    let busy = works
-        .iter()
-        .filter(|w| {
-            (w.state == "claimed" && w.device == c.device.device_id)
-                || (w.state == "offered"
-                    && w.offer_device == c.device.device_id
-                    && w.offer_until >= t_now)
-        })
-        .count() as u32;
     let mut offers = Vec::new();
     // Offers still open for this machine are said again.
     for w in works.iter().filter(|w| {
@@ -1259,9 +1250,11 @@ async fn make_offers(
     // As this poll says it is now (the record holds the previous beat).
     let mut now_dev = c.device.clone();
     now_dev.beat = Some(req.clone());
-    let mut machine = now_dev.for_route(busy);
+    let mut machine = now_dev.for_route(now_dev.to_come(&works, t_now));
     machine.last_seen = t_now;
-    machine.free_slots = req.free_slots.min(person.slots);
+    // A setting lowered since its beat holds too.
+    let left = person.slots.saturating_sub(machine.working);
+    machine.free_slots = req.free_slots.min(left);
     for w in works
         .iter()
         .filter(|w| w.state == "queued" || (w.state == "offered" && w.offer_until < t_now))
@@ -1650,6 +1643,39 @@ pub async fn poll(
 
 // ── Claim ──────────────────────────────────────────────────────────────
 
+/// The lease on the round `w`, with it in the run's list of rounds: written
+/// only over the list as it was read, which another round of the run may
+/// have changed since `before`.
+pub(super) async fn claim_round(
+    t: &Tables,
+    w: &Work,
+    holder: &str,
+    at: i64,
+    before: &RunRecord,
+    extra: Vec<(&'static str, AttributeValue)>,
+) -> Result<Option<common::local_runs::lease::Lease>, String> {
+    use common::local_runs::rounds::began;
+    let (team, run, kind) = (w.team_id.as_str(), w.run_id.as_str(), w.kind());
+    let mut now = before.clone();
+    for _ in 0..5 {
+        let mut sets = extra.clone();
+        sets.push(began(&now, w.round, kind, w.checks, at));
+        let read = now.rounds_read.as_str();
+        let lease = t.claim_over(team, run, holder, w.round, kind, at, &sets, Some(read));
+        if let Some(lease) = lease.await? {
+            return Ok(Some(lease));
+        }
+        let Some(newer) = t.run_local(team, run).await? else {
+            return Ok(None);
+        };
+        if newer.rounds_read == now.rounds_read {
+            return Ok(None);
+        }
+        now = newer;
+    }
+    Err("the run's rounds changed at every try".into())
+}
+
 /// What people wrote before this run started is in the brief, and the machine
 /// has it from here. A round that starts once more says so.
 async fn words_given(
@@ -1847,10 +1873,7 @@ pub async fn claim(
         (INTERRUPTED_AT, n(0)),
     ];
     extra.extend(start.iter().map(|(k, v)| (*k, s(v))));
-    let lease = match t
-        .claim_lease(&team_id, &run_id, &holder, w.round, w.kind(), t_now, &extra)
-        .await
-    {
+    let lease = match claim_round(&t, &w, &holder, t_now, &before, extra).await {
         Ok(Some(l)) => l,
         Ok(None) => {
             return fail(
@@ -2785,6 +2808,9 @@ pub async fn finish(
         sets.push(("updated_at", s(&since.to_rfc3339())));
     }
     sets.push((INTERRUPTED_AT, n(0)));
+    if to_cloud == Some("plan_done") {
+        sets.extend(common::local_runs::rounds::done(&rec, rec.round));
+    }
     let because = not_put.as_ref().and_then(|n| n.because.as_deref());
     sets.push((goes_on::STAYS, s(because.unwrap_or_default())));
     let until = not_put.as_ref().and_then(|n| n.until).unwrap_or(0);

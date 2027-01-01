@@ -864,3 +864,40 @@ async fn session_evidence_never_holds_up_a_landing() {
     let rec = t.run_local(TEAM, "RUNL2").await.unwrap().unwrap();
     assert_eq!(rec.lease.holder, "", "the proof still holds the run");
 }
+
+/// A round of the run ended between the claim's read and its write: the
+/// claim's list has that end as well. While somebody holds the run, nothing
+/// is written.
+#[tokio::test]
+async fn a_claim_keeps_what_the_list_of_rounds_got_meanwhile() {
+    use super::runner::claim_round;
+    use common::local_runs::rounds::{began, done};
+    let (f, state) = setup().await;
+    let (run, holder) = ("RUNL3", DEVICE);
+    let t = seed_claimed(&f, &state, run).await;
+    let read = || async { t.run_local(TEAM, run).await.unwrap().unwrap() };
+    let first = began(&read().await, 1, RoundKind::CiFix, false, 100);
+    t.set_run(TEAM, run, &[first]).await.unwrap();
+    let before = read().await;
+    let w = Work {
+        team_id: TEAM.into(),
+        run_id: run.into(),
+        round: 2,
+        kind: Some(RoundKind::ReviewFix),
+        ..Default::default()
+    };
+    let at = super::now();
+    let held = claim_round(&t, &w, holder, at, &before, Vec::new()).await;
+    assert!(held.unwrap().is_none(), "somebody has the run");
+    assert_eq!(read().await.rounds_read, before.rounds_read);
+
+    let ended = [done(&before, 1).unwrap()];
+    let epoch = before.lease.epoch;
+    let over = t.release(TEAM, run, &before.lease.holder, epoch, &ended);
+    assert_eq!(over.await.unwrap(), Write::Done);
+    let lease = claim_round(&t, &w, holder, at, &before, Vec::new()).await;
+    assert!(lease.unwrap().is_some());
+    let list = read().await.rounds;
+    let told: Vec<_> = list.iter().map(|r| (r.round, r.state.as_str())).collect();
+    assert_eq!(told, [(1, "done"), (2, "working")]);
+}

@@ -1750,6 +1750,9 @@ pub struct Ledger {
     /// What the proof check last found (`None`: the judge couldn't answer).
     #[serde(default)]
     pub proof_findings: Option<Vec<Finding>>,
+    /// The proof check's last look gave no judgment.
+    #[serde(default)]
+    pub proof_unjudged: bool,
     /// What the new-feature rules last came to.
     #[serde(default)]
     pub rules_outcome: Option<Result<Option<feature::PrFacts>, String>>,

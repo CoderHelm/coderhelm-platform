@@ -1018,16 +1018,25 @@ def incomplete_reason(kind, pass_name):
     return f"the {label} stopped{where} without reporting back (time limit)"
 
 
+def refused_ending(run):
+    """Why a run ends whose machine sent work that CoderHelm refused, or None."""
+    if run.get("executor") != "local" or run.get("local_state") != "refused":
+        return None
+    return "CoderHelm refused the work its machine sent, and nothing of it was pushed"
+
+
 def incomplete_record(run, pass_name, now_iso):
-    """The `round_incomplete` map for a stuck run whose pull request is open."""
-    rnd = run.get(ROUND_FIELD) or {}
+    """The `round_incomplete` map for a stuck run whose pull request is open.
+    A run without a round on it was resuming the unfinished one it already
+    names: what that one was asked, and its work, stay with it."""
+    rnd = run.get(ROUND_FIELD) or run.get(INCOMPLETE_FIELD) or {}
     if not isinstance(rnd, dict):
         rnd = {}
-    kind = round_kind(run, pass_name)
+    kind = round_kind({ROUND_FIELD: rnd}, pass_name)
     return {
         "kind": kind,
         "number": rnd.get("number", 0),
-        "reason": incomplete_reason(kind, pass_name),
+        "reason": refused_ending(run) or incomplete_reason(kind, pass_name),
         "pushed": [],
         "files": [],
         "at": now_iso,
@@ -1036,6 +1045,10 @@ def incomplete_record(run, pass_name, now_iso):
         # The round's work so far stays on its WIP branch, never the PR's.
         "wip_branch": rnd.get("wip_branch", ""),
         "base_sha": rnd.get("base_sha", ""),
+        "held": bool(rnd.get("held")),
+        "asked": rnd.get("asked") or [],
+        "stalled": rnd.get("stalled", 0),
+        "took_up": rnd.get("took_up", ""),
     }
 
 
@@ -1321,6 +1334,7 @@ def handler(event, context):
                     ),
                     ":err": given_back_ending(run)
                     or waited
+                    or refused_ending(run)
                     or "CI did not conclude within 26h — finalized for human review (auto-cleanup)",
                 }
             )
@@ -1338,7 +1352,7 @@ def handler(event, context):
             if dead:
                 update += " REMOVE #round"
         else:
-            why = given_back_ending(run) or waited or failure_message(pass_name)
+            why = given_back_ending(run) or waited or refused_ending(run) or failure_message(pass_name)
             update = (
                 "SET #s = :new, status_run_id = :sri, run_ending = :run_ending, "
                 "error_message = :err, failed_pass = :pass, updated_at = :now"
@@ -1363,7 +1377,12 @@ def handler(event, context):
         # Only while it is as it was read: it may have finished, or its person
         # or a machine may have gone on with it since.
         still = ["#s = :orig"]
-        for field, name in (("local_state", ":was_state"), ("lease_epoch", ":was_epoch")):
+        # A round that has just begun, or any other step, moves `updated_at`.
+        for field, name in (
+            ("local_state", ":was_state"),
+            ("lease_epoch", ":was_epoch"),
+            ("updated_at", ":was"),
+        ):
             if run.get(field) is None:
                 still.append(f"attribute_not_exists({field})")
             else:

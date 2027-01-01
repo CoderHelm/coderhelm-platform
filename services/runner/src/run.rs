@@ -597,6 +597,18 @@ fn finish(ctx: &Ctx, c: &Claimed, shared: &Shared, e: &End) -> bool {
     false
 }
 
+pub(crate) const NOT_SAVED: &str =
+    "The work couldn't be committed in the run's copy, so not all of it was sent.";
+
+/// How a round ends that sent nothing, though it was finished.
+/// `unsaved`: the work of another of its repositories couldn't be committed.
+pub(crate) fn sent_nothing(worktree: &Path, unsaved: bool) -> &'static str {
+    match unsaved || git::unsaved(worktree) {
+        true => "R-NOT-SAVED",
+        false => "R-NO-CHANGES",
+    }
+}
+
 /// Commits, posts the diff summary, uploads. Returns the gate's verdict.
 #[allow(clippy::too_many_arguments)]
 fn upload_work(
@@ -622,6 +634,11 @@ fn upload_work(
             "work_not_committed",
             &[("run", &c.run_id), ("error", e.class)],
         );
+        crate::runlog::write(&c.run_id, "error", NOT_SAVED);
+        // Part of the work would land as all of it.
+        if kind == UploadKind::Final {
+            return Ok(None);
+        }
     }
     let commits = upload::commits_without(
         worktree,
@@ -826,7 +843,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         // folder goes after.
         let gone = crate::project::remove_worktree_of(&owner, worktree);
         if gone && !ctx.team.keep_clones {
-            home::remove(&home::clone_dir(&b.repo));
+            crate::copies::drop_clone(&b.repo);
         }
         crate::parts::remove(&part_copies.borrow(), ctx.team.keep_clones);
         if (plan_round || multi) && crate::kept::let_go(&run_root) {
@@ -2784,7 +2801,12 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         );
         // Each other repository's work first, then the round's own,
         // which lands them all.
-        let parts_sent = if multi && kind == UploadKind::Final {
+        let unsaved = multi
+            && kind == UploadKind::Final
+            && !crate::parts::saved(&c.run_id, &part_copies.borrow(), &b.ticket_key);
+        let parts_sent = if unsaved {
+            Ok(Some(0))
+        } else if multi && kind == UploadKind::Final {
             upload_parts(
                 ctx,
                 c,
@@ -2797,6 +2819,8 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             Ok(Some(0))
         };
         let own = match parts_sent {
+            // Without one repository's work the others' aren't the round's.
+            _ if unsaved => Ok(None),
             Ok(Some(n)) => upload_work(ctx, c, shared, &worktree, &mut ob, kind, n > 0, rechecked),
             // A part the gate refused: nothing of the round lands.
             Ok(None) => Ok(Some(Verdict::Refused)),
@@ -2808,7 +2832,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                 end = End::new(Outcome::Failed, "R-UPLOAD-REFUSED", None);
             }
             Ok(None) if kind == UploadKind::Final => {
-                end = End::new(Outcome::Failed, "R-NO-CHANGES", None);
+                end = End::new(Outcome::Failed, sent_nothing(&worktree, unsaved), None);
             }
             Ok(_) => {}
             Err(ApiError::EpochMoved) | Err(ApiError::Wipe(_)) => {

@@ -40,6 +40,7 @@ pub mod models;
 pub mod moves;
 pub mod my_mcp;
 pub mod mydb;
+pub mod nested;
 pub mod notify;
 pub mod now;
 pub mod one;

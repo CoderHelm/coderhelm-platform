@@ -4,7 +4,7 @@
 //! terminal, which macOS lets read Documents, Desktop and Downloads;
 //! `use` saves the choices to CoderHelm, as the dashboard does.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use runner_api::project::{CopyFrom, ProjectFound, ProjectSave, RepoProject, ShellChoice};
 
@@ -45,7 +45,10 @@ pub fn run(args: &[String]) -> i32 {
         Some("scan") => scan(),
         Some("link") => link(args.get(1), args.get(2)),
         Some("use") => use_cmd(&args[1..]),
-        Some("clean") => clean(),
+        Some("clean") => match args.get(1) {
+            Some(folder) => clean_one(folder),
+            None => clean(),
+        },
         Some(other) => {
             eprintln!("coderhelm project: no command {other}. Try: coderhelm project show, scan, link, use or clean.");
             2
@@ -492,7 +495,37 @@ fn clean() -> i32 {
     for p in crate::handover::copies() {
         println!("Kept: {}, a copy you took over.", project::label(&p));
     }
+    for line in staying() {
+        println!("{line}");
+    }
     0
+}
+
+/// The copies that stay for work nobody else has: where, how large and why,
+/// and how each goes.
+fn staying() -> Vec<String> {
+    let said = |(p, why): (PathBuf, String)| {
+        let folder = crate::handover::folder_of(&p).unwrap_or_default();
+        format!(
+            "Kept: {}, {} MB. {why}. To delete it with that work: coderhelm project clean {folder}",
+            project::label(&p),
+            project::disk_mb(&p),
+        )
+    };
+    crate::kept::staying().into_iter().map(said).collect()
+}
+
+fn clean_one(folder: &str) -> i32 {
+    match project::remove_staying(folder) {
+        Ok(()) => {
+            println!("Removed the copy {folder}.");
+            0
+        }
+        Err(why) => {
+            eprintln!("{why}");
+            1
+        }
+    }
 }
 
 #[cfg(test)]

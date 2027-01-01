@@ -478,6 +478,46 @@ fn another_repositorys_work_stays_when_the_round_ends_early() {
     }
 }
 
+/// Work that can't be committed in one of the round's copies: nothing lands
+/// as if it were all of it, the round says why, and the work stays here. So
+/// it is after a restart as well.
+#[test]
+fn a_round_whose_work_cant_be_committed_lands_nothing() {
+    let w = World::new("round-not-saved");
+    // Another repository's work lands with the round's own, never alone.
+    let own = |u: &Value| u["repo"].as_str().unwrap_or("").is_empty();
+    let is_final = |u: &Value| u["kind"] == "final" && own(u);
+    for (run, locked) in [("run_1", "checkout"), ("run_2", "payments")] {
+        let steps = json!({"in": ["checkout", "payments"], "locked": locked});
+        let r = w.round(run, &w.main, "", steps, "");
+        assert_eq!(r.finish["code"], "R-NOT-SAVED", "{locked}: {}", r.finish);
+        assert!(!r.uploads.iter().any(is_final), "{locked}: {:?}", r.uploads);
+        let (log, _) = crate::runlog::read_from(run, 0);
+        let said = |l: &crate::runlog::Line| l.text.contains("couldn't be committed");
+        assert!(log.iter().any(said), "{locked}: {log:?}");
+        let repo = if locked == "checkout" { REPO } else { PART };
+        let kept = kept_of(run, repo);
+        assert!(kept.is_some_and(|k| k.contains("+changed")), "{locked}");
+    }
+
+    *w.heard.own_refused.lock().unwrap() = Some(503);
+    w.round("run_3", &w.main, "", json!({}), "");
+    assert!(journal_path("run_3").exists(), "it is sent later");
+    let copy = home::work_dir().join("run_3");
+    // The session's file is committed by now; this one isn't.
+    std::fs::write(copy.join("late.txt"), "late\n").unwrap();
+    let own = crate::copies::of(&copy).unwrap().own;
+    std::fs::write(own.join("index.lock"), "").unwrap();
+    *w.heard.own_refused.lock().unwrap() = None;
+    w.heard.posts.lock().unwrap().clear();
+    let api = Api::signed_in(&w.server);
+    crate::checkpoint::salvage_all(&api, "dev_maple", &[], false);
+    let posts = w.heard.posts.lock().unwrap().clone();
+    assert!(!posts.iter().any(|(_, b)| is_final(b)), "{posts:?}");
+    let ended = posts.iter().find(|(p, _)| p.ends_with("/finish"));
+    assert_eq!(ended.unwrap().1["code"], "R-NOT-SAVED", "{posts:?}");
+}
+
 /// Neither a patch nor the copy itself can go where work is kept: every copy
 /// stays as it is, whoever wants it gone, and goes once its work is kept.
 #[test]

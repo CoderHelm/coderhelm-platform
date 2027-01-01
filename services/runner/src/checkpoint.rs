@@ -282,6 +282,7 @@ pub fn salvage(api: &Api, dev: &str, j: &Journal, key: Option<[u8; 32]>) -> Next
     let worktree = Path::new(&j.worktree);
     let pending = j.pending.as_ref();
     let _held = hold_copy(j);
+    let mut unsaved = false;
     let uploaded: Result<Option<Verdict>, ApiError> =
         match (key, worktree.is_dir() && !j.base_sha.is_empty()) {
             (Some(k), true) => {
@@ -293,22 +294,28 @@ pub fn salvage(api: &Api, dev: &str, j: &Journal, key: Option<[u8; 32]>) -> Next
                 let kind = pending.map_or(UploadKind::Checkpoint, |p| p.kind);
                 if kind == UploadKind::Final {
                     // Anything Claude left after the round's commit.
-                    let _ =
-                        git::commit_all(worktree, &format!("{}: finish the round", j.ticket_key));
+                    let message = format!("{}: finish the round", j.ticket_key);
+                    unsaved = git::commit_all(worktree, &message).is_err();
                 }
-                send(
-                    api,
-                    dev,
-                    &j.run_id,
-                    &j.repo,
-                    j.round,
-                    j.epoch,
-                    &j.base_sha,
-                    &j.ticket_key,
-                    worktree,
-                    &mut ob,
-                    kind,
-                )
+                if unsaved {
+                    // Part of the work would land as all of it.
+                    crate::runlog::write(&j.run_id, "error", crate::run::NOT_SAVED);
+                    Ok(None)
+                } else {
+                    send(
+                        api,
+                        dev,
+                        &j.run_id,
+                        &j.repo,
+                        j.round,
+                        j.epoch,
+                        &j.base_sha,
+                        &j.ticket_key,
+                        worktree,
+                        &mut ob,
+                        kind,
+                    )
+                }
             }
             _ => Ok(None),
         };
@@ -335,6 +342,7 @@ pub fn salvage(api: &Api, dev: &str, j: &Journal, key: Option<[u8; 32]>) -> Next
             }
             return n;
         }
+        AfterUpload::Finish(o, _) if unsaved => (o, "R-NOT-SAVED".into()),
         AfterUpload::Finish(o, c) => (o, c),
     };
     let r = api.finish(

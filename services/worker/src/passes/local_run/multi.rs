@@ -110,7 +110,7 @@ pub(crate) async fn at_plan(
     only: Only,
 ) -> HandOff {
     let t = tables(state);
-    let rec = match t.run_local(&msg.team_id, run_id).await {
+    let rec = match super::read_again!(t.run_local(&msg.team_id, run_id)) {
         Ok(Some(r)) if r.route_reason.is_some() && !only.moving => return HandOff::Cloud,
         Ok(r) => r.unwrap_or_default(),
         Err(e) => {
