@@ -1791,6 +1791,10 @@ pub struct Ledger {
     /// them.
     #[serde(default)]
     pub trace: TraceGaps,
+    /// The test cases (file, title) found to be asked for: never asked
+    /// about again (`planned_cases`).
+    #[serde(default)]
+    pub asked_cases: Vec<(String, String)>,
 }
 
 /// The trace's open items on one head.

@@ -23,6 +23,9 @@
 //! 4-4-4, a 12-digit account in an ECR host or after "account", a
 //! 26-character ULID (a run id) and a `TEAM#` id, with the guard's
 //! documentation placeholders and example ids allowed.
+//!
+//! What looks like a secret goes first, by the check the files get
+//! ([`crate::left_out`]).
 
 use serde_json::Value;
 
@@ -370,10 +373,20 @@ fn drop_ids(text: &str) -> String {
     out
 }
 
-/// `text` as it may be written to GitHub: no id the public text guard
-/// would flag (see the module notes). Text without one comes back as it
-/// was.
+/// `text` as it may be written to GitHub: nothing that looks like a secret
+/// and no id the public text guard would flag (see the module notes). Text
+/// without either comes back as it was.
 pub fn scrub(text: &str) -> String {
+    scrub_on(text, None)
+}
+
+/// [`scrub`] for a review comment on the file `path`.
+fn scrub_on(text: &str, path: Option<&str>) -> String {
+    let text = crate::left_out::tidied_on(text, path);
+    without_ids(&text)
+}
+
+fn without_ids(text: &str) -> String {
     if is_clean(text) {
         return text.to_string();
     }
@@ -397,7 +410,7 @@ pub fn scrub_payload(v: &Value) -> Value {
                 .map(|(k, val)| {
                     let val = match val {
                         Value::String(s) if TEXT_KEYS.contains(&k.as_str()) => {
-                            Value::String(scrub(s))
+                            Value::String(scrub_on(s, o.get("path").and_then(Value::as_str)))
                         }
                         other => scrub_payload(other),
                     };

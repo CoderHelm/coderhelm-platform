@@ -569,7 +569,14 @@ impl Ctx<'_> {
                         chrono::Utc::now().timestamp(),
                     )
                     .await;
-                    return self.after_close(run_id, &steps).await;
+                    let ends = Box::pin(self.after_close(run_id, &steps));
+                    return super::ticket_comments::writing_for(
+                        self.state,
+                        self.team_id,
+                        run_id,
+                        ends,
+                    )
+                    .await;
                 }
                 Err(e)
                     if e.as_service_error()

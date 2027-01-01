@@ -765,7 +765,7 @@ async fn reply(state: &AppState, inc: &Incoming<'_>) {
             "open",
         );
     }
-    if let Err(e) = Box::pin(super::conversation::reply_jira_at(
+    let reply = Box::pin(super::conversation::reply_jira_at(
         state,
         inc.team_id,
         url,
@@ -774,9 +774,8 @@ async fn reply(state: &AppState, inc: &Incoming<'_>) {
         &facts,
         "info",
         "Comment received",
-    ))
-    .await
-    {
+    ));
+    if let Err(e) = writing_for(state, inc.team_id, inc.run_id, reply).await {
         warn!(ticket_id = inc.ticket_id, error = %e, "Jira acknowledgement failed");
     }
 }
@@ -784,6 +783,24 @@ async fn reply(state: &AppState, inc: &Incoming<'_>) {
 /// Most progress notes a run record holds (the worker moves older ones off
 /// the record; see its `run_lists`).
 const MAX_RUN_NOTES: usize = 250;
+
+/// Runs `writes`, which writes about a run on GitHub or its ticket. The run's
+/// page says when something was left out of it (`common::left_out`).
+pub(crate) async fn writing_for<F: std::future::Future>(
+    state: &AppState,
+    team_id: &str,
+    run_id: &str,
+    writes: F,
+) -> F::Output {
+    let stop = common::run_stop::Stop::new(run_id, 0);
+    let out = common::run_stop::scope(stop.clone(), writes).await;
+    let table = &state.config.runs_table_name;
+    if stop.left_out() && common::left_out::first_time(&state.dynamo, table, team_id, run_id).await
+    {
+        note(state, team_id, run_id, common::left_out::PAGE_LINE).await;
+    }
+    out
+}
 
 /// Adds a note to the run page's activity.
 pub(crate) async fn note(state: &AppState, team_id: &str, run_id: &str, message: &str) {

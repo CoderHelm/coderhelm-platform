@@ -33,7 +33,9 @@
 //! - **Reporting nobody asked for** ([`Kind::Reporting`]): new counters and
 //!   log calls in a change whose ticket asks for no report, count or log.
 //! - **A test out of proportion** ([`Kind::TestSize`]): many more test
-//!   lines than changed code lines.
+//!   lines than changed code lines. Where the change is about test
+//!   support code (page objects, helpers), that is the changed code. Which
+//!   cases go is one question ([`Kind::UnaskedCases`], `planned_cases`).
 //! - **An invented outside payload** ([`Kind::InventedPayload`]): a test
 //!   that fakes an outside call with a large payload literal while no probe
 //!   record (`common::e2e::probe`) shows what the outside system returns.
@@ -49,6 +51,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::feature::reuse::{name_similarity, name_words};
+use super::planned_cases;
 
 /// Changed files: (path, status, patch), as the compare API gives them.
 pub type Diff = [(String, String, String)];
@@ -63,6 +66,9 @@ pub enum Kind {
     LogLevel,
     Reporting,
     TestSize,
+    /// Cases of a test out of proportion that nobody asked for
+    /// (`planned_cases`).
+    UnaskedCases,
     InventedPayload,
     MadeUpIds,
     WholePath,
@@ -87,6 +93,7 @@ impl Widening {
             Kind::LogLevel => "A log level changed",
             Kind::Reporting => "Reporting the ticket doesn't ask for",
             Kind::TestSize => "A test out of proportion to the change",
+            Kind::UnaskedCases => "Test cases nobody asked for",
             Kind::InventedPayload => "A test payload nobody observed",
             Kind::MadeUpIds => "Made-up ids where the run looked up real ones",
             Kind::WholePath => "A whole code path rewritten for a few named records",
@@ -135,6 +142,10 @@ impl Widening {
             Kind::TestSize => format!(
                 "The tests are {} for this change. Cut them to the cases the ticket names: the new behaviour and that nothing else changed, through the code's real entry point.",
                 self.what
+            ),
+            Kind::UnaskedCases => format!(
+                "`{}` has {}. Take out those cases and no other.",
+                self.path, self.what
             ),
             Kind::InventedPayload => format!(
                 "`{}` fakes an outside call with a payload nobody observed ({}). Build the fixture from a real response (probe it, or copy an existing fixture in the repository), or test the change below the outside call.",
@@ -211,7 +222,7 @@ pub fn reasons(notes: &str) -> Vec<(String, String)> {
 
 // ── Files and lines ────────────────────────────────────────────────────────
 
-fn is_test(path: &str) -> bool {
+pub(super) fn is_test(path: &str) -> bool {
     super::habits::is_test_path(path)
         || path.to_ascii_lowercase().contains("/e2e/")
         || path.to_ascii_lowercase().starts_with("e2e/")
@@ -1149,18 +1160,42 @@ pub fn reporting(diff: &Diff) -> Vec<Widening> {
 
 // ── Tests ──────────────────────────────────────────────────────────────────
 
+/// Code the tests stand on (page objects, helpers, fixtures in code), not a
+/// test: no test file's name and no case in it.
+fn is_test_support(path: &str, patch: &str) -> bool {
+    let base = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+    is_test(path)
+        && code_file(path)
+        && ![".test.", ".spec.", "_test.", "_spec."]
+            .iter()
+            .any(|m| base.contains(m))
+        && !base.starts_with("test_")
+        && planned_cases::cases(&lines_of(patch, '+')).is_empty()
+}
+
 /// Added test lines against added code lines: a test of more than 200
 /// lines and twice the code, or more than 120 lines and four times it.
+/// In a change with no other code, the test support code it changes is the
+/// code; with neither there is nothing to measure against.
 pub fn test_size(diff: &Diff) -> Vec<Widening> {
     let mut tests = 0;
     let mut code = 0;
+    let about_tests = !diff.iter().any(|(path, status, patch)| {
+        status != "removed"
+            && code_file(path)
+            && !is_test(path)
+            && non_blank(&lines_of(patch, '+')) > 0
+    });
     let mut biggest = (String::new(), 0usize);
     for (path, status, patch) in diff {
         if status == "removed" {
             continue;
         }
-        let n = non_blank(&lines_of(patch, '+'));
-        if is_test(path) {
+        let added = lines_of(patch, '+');
+        let n = non_blank(&added);
+        if about_tests && is_test_support(path, patch) {
+            code += n;
+        } else if is_test(path) {
             tests += n;
             if n > biggest.1 {
                 biggest = (path.clone(), n);
@@ -1169,7 +1204,8 @@ pub fn test_size(diff: &Diff) -> Vec<Widening> {
             code += n;
         }
     }
-    let out_of_proportion = (tests > 200 && tests > 2 * code) || (tests > 120 && tests > 4 * code);
+    let out_of_proportion =
+        code > 0 && ((tests > 200 && tests > 2 * code) || (tests > 120 && tests > 4 * code));
     if !out_of_proportion {
         return Vec::new();
     }

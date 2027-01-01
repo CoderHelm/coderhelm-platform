@@ -1309,8 +1309,8 @@ pub(crate) async fn tools(
 }
 
 /// What a sandbox run of a generator came to.
-#[derive(Clone)]
-enum Ran {
+#[derive(Debug, Clone)]
+pub(crate) enum Ran {
     /// It ran; these files changed (committed when there were any).
     Regenerated(Vec<String>),
     /// It ran and failed: why, and its output.
@@ -1323,6 +1323,9 @@ enum Ran {
     /// This step has too little time left for a sandbox build (or the build
     /// ran out of it): a fresh step runs it.
     OutOfTime,
+    /// After a merge of the base: it ran, and what it wrote was not
+    /// committed.
+    Held(Held),
 }
 
 /// The hosts a generator build may reach beyond the team's list, and the
@@ -1339,6 +1342,7 @@ async fn run_in_sandbox(
     env: &[(String, String)],
     net: &Network<'_>,
     attempt: usize,
+    after_merge: bool,
 ) -> Ran {
     let state = w.state;
     if state.config.sandbox_bucket_name.is_empty() || state.config.sandbox_project_name.is_empty() {
@@ -1402,37 +1406,8 @@ async fn run_in_sandbox(
                 }
                 Read::Commit { changed, dropped } => {
                     EgressBlocks::clear(w.run_id);
-                    if changed.is_empty() {
-                        return match dropped {
-                            Some(why) => Ran::Blocked(ToolingFailure::new(cmd, &why)),
-                            None => Ran::Regenerated(Vec::new()),
-                        };
-                    }
-                    let paths: Vec<String> = changed.iter().map(|(p, _)| p.clone()).collect();
-                    let ops: Vec<FileOp> = changed
-                        .into_iter()
-                        .map(|(path, content)| FileOp::Write { path, content })
-                        .collect();
-                    let conventions =
-                        super::load_git_conventions(state, &w.msg.team_id, &w.msg.ticket_id).await;
-                    let message = conventions.commit_message(
-                        &super::ticket_tokens(w.msg),
-                        &format!("Regenerate generated files ({})", g.name),
-                    );
-                    match w
-                        .github
-                        .batch_write_from(owner, name, w.branch, &message, &ops, &sources)
-                        .await
-                    {
-                        Ok(_) => match dropped {
-                            Some(why) => Ran::Blocked(ToolingFailure::new(cmd, &why)),
-                            None => Ran::Regenerated(paths),
-                        },
-                        Err(e) => Ran::Failed(
-                            format!("its output couldn't be committed ({e})"),
-                            String::new(),
-                        ),
-                    }
+                    let by = (g.name.as_str(), cmd);
+                    commit_generated(w, by, changed, &sources, dropped, after_merge).await
                 }
                 Read::Blocked(f) => Ran::Blocked(f),
                 Read::Failed(why, output) => Ran::Failed(why, output),
@@ -1441,6 +1416,50 @@ async fn run_in_sandbox(
             }
         }
         Err(e) => Ran::NotRun(e.to_string()),
+    }
+}
+
+/// Commits what the generator `name` wrote with `cmd`. `dropped` names what
+/// the sandbox couldn't hand back. After a merge of the base the branch is
+/// looked at once more: the build took minutes.
+pub(crate) async fn commit_generated(
+    w: &LockWork<'_>,
+    (name, cmd): (&str, &str),
+    changed: Vec<(String, String)>,
+    sources: &HashMap<String, crate::clients::github::GitEntry>,
+    dropped: Option<String>,
+    after_merge: bool,
+) -> Ran {
+    let paths: Vec<String> = changed.iter().map(|(p, _)| p.clone()).collect();
+    if !changed.is_empty() {
+        let ops: Vec<FileOp> = changed
+            .into_iter()
+            .map(|(path, content)| FileOp::Write { path, content })
+            .collect();
+        let message = super::load_git_conventions(w.state, &w.msg.team_id, &w.msg.ticket_id)
+            .await
+            .commit_message(
+                &super::ticket_tokens(w.msg),
+                &format!("Regenerate generated files ({name})"),
+            );
+        if after_merge {
+            if let Err(held) = may_write_still(w).await {
+                return Ran::Held(held);
+            }
+        }
+        let (owner, repo) = (&w.msg.repo_owner, &w.msg.repo_name);
+        if let Err(e) = w
+            .github
+            .batch_write_from(owner, repo, w.branch, &message, &ops, sources)
+            .await
+        {
+            let why = format!("its output couldn't be committed ({e})");
+            return Ran::Failed(why, String::new());
+        }
+    }
+    match dropped {
+        Some(why) => Ran::Blocked(ToolingFailure::new(cmd, &why)),
+        None => Ran::Regenerated(paths),
     }
 }
 
@@ -1655,6 +1674,7 @@ async fn regenerate(
             scripts_cmd: &scripts_cmd,
             env: &env,
             net: &net,
+            after_merge: false,
         };
         let ran = run_generator(&sandbox, &g, &build, &mut shared_run, attempt * 10 + i).await;
         match ran {
@@ -1724,6 +1744,10 @@ async fn regenerate(
                     g.name
                 ));
             }
+            // Only after a merge of the base (`rewrite_after_merge`).
+            Ran::Held(held) => {
+                info!(generator = %g.name, why = %held.why, "Generated files not committed")
+            }
             Ran::NotRun(why) => {
                 info!(generator = %g.name, why, "Generator not run in the sandbox");
                 // An earlier build of this run (the coder's run_codegen, or
@@ -1790,6 +1814,8 @@ struct Build<'a> {
     scripts_cmd: &'a Option<String>,
     env: &'a [(String, String)],
     net: &'a Network<'a>,
+    /// It follows a merge of the base ([`rewrite_after_merge`]).
+    after_merge: bool,
 }
 
 /// One generator's run in the sandbox. Package-script generators run
@@ -1809,14 +1835,14 @@ async fn run_generator(
             Some(Ran::Regenerated(_)) => Ran::Regenerated(Vec::new()),
             Some(other) => other.clone(),
             None => {
-                let r = run_in_sandbox(w, g, cmd, b.env, b.net, attempt).await;
+                let r = run_in_sandbox(w, g, cmd, b.env, b.net, attempt, b.after_merge).await;
                 *shared = Some(r.clone());
                 r
             }
         },
         _ => {
             let cmd = sandbox_command(&b.repo.tree, g);
-            run_in_sandbox(w, g, &cmd, b.env, b.net, attempt).await
+            run_in_sandbox(w, g, &cmd, b.env, b.net, attempt, b.after_merge).await
         }
     }
 }
@@ -2047,6 +2073,8 @@ pub struct LockRepair {
     /// Why nothing ran (no sandbox, no time, a refused command), when
     /// nothing did.
     pub not_run: Option<String>,
+    /// After a merge of the base: why what was written isn't on the branch.
+    pub(crate) held: Option<Held>,
 }
 
 impl LockRepair {
@@ -2193,7 +2221,7 @@ pub(crate) struct LockJob<'a> {
     pub node: Option<&'a str>,
     pub deadline: Option<std::time::Instant>,
     /// The build's number in this run (its S3 key).
-    pub nonce: usize,
+    pub build_no: usize,
     pub message: &'a str,
 }
 
@@ -2230,6 +2258,16 @@ pub(crate) async fn run_lock_repair(
     tools: &[common::upgrade_notes::LockTool],
     cmd: &str,
 ) -> LockRepair {
+    lock_repair(job, tools, cmd, None).await
+}
+
+/// [`run_lock_repair`]; `merged` when it follows a merge of the base.
+async fn lock_repair(
+    job: &LockJob<'_>,
+    tools: &[common::upgrade_notes::LockTool],
+    cmd: &str,
+    merged: Option<&LockWork<'_>>,
+) -> LockRepair {
     if !job.sandbox.has_time(job.deadline) {
         return LockRepair::not_run("this step has too little time left for a sandbox build");
     }
@@ -2251,7 +2289,7 @@ pub(crate) async fn run_lock_repair(
         .sandbox
         .run_codegen(
             job.run_id,
-            job.nonce,
+            job.build_no,
             &source,
             cmd,
             job.node,
@@ -2263,18 +2301,37 @@ pub(crate) async fn run_lock_repair(
         Ok(o) => o,
         Err(e) => return LockRepair::not_run(format!("the sandbox build didn't start: {e}")),
     };
-    let (files, mut rep) = read_lock_repair(tools, &o);
+    let (files, rep) = read_lock_repair(tools, &o);
+    let sources = crate::clients::git_mode::archive_sources(&o.executable);
+    commit_locks(job, files, &sources, rep, merged).await
+}
+
+/// Commits the lockfiles a build wrote. After a merge of the base the
+/// branch is looked at once more: the build took minutes.
+pub(crate) async fn commit_locks(
+    job: &LockJob<'_>,
+    files: Vec<(String, String)>,
+    sources: &HashMap<String, crate::clients::github::GitEntry>,
+    mut rep: LockRepair,
+    merged: Option<&LockWork<'_>>,
+) -> LockRepair {
     if files.is_empty() {
         return rep;
+    }
+    if let Some(w) = merged {
+        if let Err(held) = may_write_still(w).await {
+            rep.written.clear();
+            rep.held = Some(held);
+            return rep;
+        }
     }
     let ops: Vec<FileOp> = files
         .into_iter()
         .map(|(path, content)| FileOp::Write { path, content })
         .collect();
-    let sources = crate::clients::git_mode::archive_sources(&o.executable);
     if let Err(e) = job
         .github
-        .batch_write_from(job.owner, job.repo, job.branch, job.message, &ops, &sources)
+        .batch_write_from(job.owner, job.repo, job.branch, job.message, &ops, sources)
         .await
     {
         // Written in the sandbox, not on the branch: say so per lockfile.
@@ -2289,8 +2346,8 @@ pub(crate) async fn run_lock_repair(
 /// every lockfile the branch's changes call for is written by its own
 /// package manager in the sandbox and committed on `w.branch`. Says why
 /// when nothing could run; never an error.
-pub(crate) async fn repair_lockfiles(w: &Work<'_>, nonce: usize) -> LockRepair {
-    repair_lockfiles_with(&sandbox_work(w), nonce).await
+pub(crate) async fn repair_lockfiles(w: &Work<'_>, build_no: usize) -> LockRepair {
+    repair_lockfiles_with(&sandbox_work(w), build_no).await
 }
 
 /// What a sandbox build needs of a run: less than a whole [`Work`], so a
@@ -2307,7 +2364,7 @@ pub(crate) struct LockWork<'a> {
 }
 
 /// [`repair_lockfiles`], from the pieces it needs.
-pub(crate) async fn repair_lockfiles_with(w: &LockWork<'_>, nonce: usize) -> LockRepair {
+pub(crate) async fn repair_lockfiles_with(w: &LockWork<'_>, build_no: usize) -> LockRepair {
     let state = w.state;
     if state.config.sandbox_bucket_name.is_empty() || state.config.sandbox_project_name.is_empty() {
         return LockRepair::not_run("no sandbox is set up");
@@ -2318,7 +2375,7 @@ pub(crate) async fn repair_lockfiles_with(w: &LockWork<'_>, nonce: usize) -> Loc
     else {
         return LockRepair::default();
     };
-    write_lockfiles(w, &tools, &cmd, nonce).await
+    write_lockfiles(w, &tools, &cmd, build_no, false).await
 }
 
 /// Writes `tools`' lockfiles with their package managers in one sandbox
@@ -2328,7 +2385,8 @@ async fn write_lockfiles(
     w: &LockWork<'_>,
     tools: &[common::upgrade_notes::LockTool],
     cmd: &str,
-    nonce: usize,
+    build_no: usize,
+    after_merge: bool,
 ) -> LockRepair {
     let state = w.state;
     if state.config.sandbox_bucket_name.is_empty() || state.config.sandbox_project_name.is_empty() {
@@ -2366,7 +2424,7 @@ async fn write_lockfiles(
         &super::ticket_tokens(w.msg),
         "Regenerate the lockfiles with their package managers",
     );
-    let rep = run_lock_repair(
+    let rep = lock_repair(
         &LockJob {
             github: w.github,
             owner,
@@ -2376,11 +2434,12 @@ async fn write_lockfiles(
             sandbox: &sandbox,
             node: node.as_deref(),
             deadline: w.deadline,
-            nonce: 700 + nonce,
+            build_no: 700 + build_no,
             message: &message,
         },
         tools,
         cmd,
+        after_merge.then_some(w),
     )
     .await;
     info!(
@@ -2407,9 +2466,36 @@ pub struct Rewritten {
     /// Files no tool wrote here, each with why: the base's version stands,
     /// and the pull request's checks show whether it fits.
     pub left: Vec<(String, String)>,
+    /// Files left as the base has them because CoderHelm no longer writes to
+    /// the branch.
+    held: Vec<(Vec<String>, Held)>,
+}
+
+/// Why what a tool wrote after a merge of the base is not committed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Held {
+    /// What follows "because".
+    pub why: String,
+    /// The branch is shared now: no other file is written to it either.
+    pub shared: bool,
 }
 
 impl Rewritten {
+    /// Files CoderHelm did not write again, for one reason.
+    pub(crate) fn hold(&mut self, paths: &[String], held: Held) {
+        let paths = paths.iter().cloned();
+        match self.held.iter_mut().find(|(_, h)| *h == held) {
+            Some((all, _)) => all.extend(paths),
+            None => self.held.push((paths.collect(), held)),
+        }
+    }
+
+    /// Set once the branch turned out to be shared.
+    pub(crate) fn stopped(&self) -> Option<Held> {
+        let mut all = self.held.iter().map(|(_, h)| h);
+        all.find(|h| h.shared).cloned()
+    }
+
     /// A lockfile build's outcome ([`LockRepair`]) for the lockfiles it
     /// was asked to write.
     pub fn locks(&mut self, asked: &[String], rep: &LockRepair) {
@@ -2418,6 +2504,10 @@ impl Rewritten {
                 self.written.push(lock.clone());
             } else if rep.clean.contains(lock) {
                 self.unchanged.push(lock.clone());
+            } else if let (Some(held), false) =
+                (&rep.held, rep.failed.iter().any(|(l, _)| l == lock))
+            {
+                self.hold(std::slice::from_ref(lock), held.clone());
             } else {
                 let why = rep
                     .failed
@@ -2489,11 +2579,59 @@ impl Rewritten {
                 common::truncate_str(why.lines().next().unwrap_or(why).trim(), 200)
             ));
         }
-        format!(
+        let mut note = format!(
             "The merge of `{base}` took `{base}`'s version of the files a tool writes, never a \
-             model's merge of them: {}.",
-            parts.join("; ")
-        )
+             model's merge of them"
+        );
+        if !parts.is_empty() {
+            note = format!("{note}: {}", parts.join("; "));
+        }
+        note.push('.');
+        for (paths, held) in &self.held {
+            let locks = paths
+                .iter()
+                .all(|p| common::lockfile_sync::lock_manager(p).is_some());
+            let (them, tool) = match (paths.len(), locks) {
+                (1, true) => ("it", "its package manager"),
+                (1, false) => ("it", "its own tool"),
+                (_, true) => ("them", "their package managers"),
+                (_, false) => ("them", "their own tools"),
+            };
+            note.push_str(&format!(
+                " CoderHelm didn't write {} again, because {}. If the checks fail on {them}, \
+                 write {them} with {tool}.",
+                list(paths, 6),
+                held.why
+            ));
+        }
+        note
+    }
+}
+
+/// Whether CoderHelm still writes to the branch it brought the base into, or
+/// why not (`shared_branch`): others can come to work from it while a tool
+/// runs. What GitHub doesn't answer is asked once more.
+async fn may_write_still(w: &LockWork<'_>) -> Result<(), Held> {
+    use super::shared_branch::{check_for, SharedBranch, Why};
+    let unread = "it couldn't read whether others work from this branch";
+    let mut again = true;
+    loop {
+        let Err(e) = check_for(w.state, w.github, w.msg, w.branch).await else {
+            return Ok(());
+        };
+        if let Some(s) = e.downcast_ref::<SharedBranch>() {
+            let why = match s.why {
+                Why::Unread => unread.to_string(),
+                _ => format!("the branch is now {}", s.why),
+            };
+            return Err(Held { why, shared: true });
+        }
+        warn!(run_id = w.run_id, branch = w.branch, error = %e, "Whether the branch is shared can't be read");
+        if !std::mem::take(&mut again) {
+            let why = unread.to_string();
+            return Err(Held { why, shared: false });
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     }
 }
 
@@ -2522,7 +2660,7 @@ pub(crate) async fn rewrite_after_merge(w: &LockWork<'_>, paths: &[String]) -> R
     if !locks.is_empty() {
         let asked: Vec<String> = locks.iter().map(|t| t.lockfile.clone()).collect();
         let cmd = common::lockfile_sync::repair_command(&locks);
-        let rep = write_lockfiles(w, &locks, &cmd, MERGE_BUILD).await;
+        let rep = write_lockfiles(w, &locks, &cmd, MERGE_BUILD, true).await;
         out.locks(&asked, &rep);
     }
     let gens = detect(&repo);
@@ -2533,7 +2671,7 @@ pub(crate) async fn rewrite_after_merge(w: &LockWork<'_>, paths: &[String]) -> R
             .cloned()
             .collect()
     };
-    if gens.iter().any(|g| !writes(g).is_empty()) {
+    if out.stopped().is_none() && gens.iter().any(|g| !writes(g).is_empty()) {
         let scripts_cmd = super::detect_codegen_command(w.github, owner, name, w.branch).await;
         let env = super::load_codegen_env(w.state, &w.msg.team_id, owner, name).await;
         let hosts = required_hosts(&repo, &env);
@@ -2547,6 +2685,7 @@ pub(crate) async fn rewrite_after_merge(w: &LockWork<'_>, paths: &[String]) -> R
             scripts_cmd: &scripts_cmd,
             env: &env,
             net: &net,
+            after_merge: true,
         };
         let mut shared: Option<Ran> = None;
         // Every file the builds changed: a shared run names its files once.
@@ -2569,6 +2708,12 @@ pub(crate) async fn rewrite_after_merge(w: &LockWork<'_>, paths: &[String]) -> R
                     "this step had too little time left for a sandbox build",
                 ),
                 Ran::NotRun(why) => out.not_written(&its, &why),
+                Ran::Held(held) => {
+                    out.hold(&its, held);
+                    if out.stopped().is_some() {
+                        break;
+                    }
+                }
             }
         }
         for its in &ran_for {
@@ -2578,10 +2723,16 @@ pub(crate) async fn rewrite_after_merge(w: &LockWork<'_>, paths: &[String]) -> R
     // A path no tool writes at the merged head (its generator went with
     // the base's changes): the base's version is what there is.
     let said = |p: &String| {
-        out.written.contains(p) || out.unchanged.contains(p) || out.left.iter().any(|(l, _)| l == p)
+        out.written.contains(p)
+            || out.unchanged.contains(p)
+            || out.left.iter().any(|(l, _)| l == p)
+            || out.held.iter().any(|(all, _)| all.contains(p))
     };
     let unsaid: Vec<String> = paths.iter().filter(|p| !said(p)).cloned().collect();
-    out.not_written(&unsaid, "no tool of the merged repository writes it");
+    match out.stopped() {
+        Some(held) if !unsaid.is_empty() => out.hold(&unsaid, held),
+        _ => out.not_written(&unsaid, "no tool of the merged repository writes it"),
+    }
     out
 }
 
