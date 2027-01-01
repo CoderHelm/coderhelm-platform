@@ -438,7 +438,7 @@ pub async fn run(state: &WorkerState, msg: &ExpoProofMessage) {
                 st.why = why;
                 if st.required {
                     // A change with no screen needs no label.
-                    match change(state, &github, &c, &st.base_ref, &head).await {
+                    match change(state, &github, &c, &st).await {
                         Ok((_, reach)) if !reach.any() => st.why = reach.line(),
                         Ok(_) => st.screen = true,
                         Err(_) => return,
@@ -446,8 +446,8 @@ pub async fn run(state: &WorkerState, msg: &ExpoProofMessage) {
                 }
                 let made =
                     super::ui_proof::end(state, &github, &run, &c.ui_head, kept.as_ref(), st).await;
-                if let (Some(st), true) = (made.st, made.fresh) {
-                    super::ui_proof::check(&github, &c.owner, &c.repo, &st, &url).await;
+                if made.fresh {
+                    super::ui_proof::say_kept(state, &github, &run, &head).await;
                 }
                 return;
             }
@@ -528,10 +528,11 @@ pub async fn run(state: &WorkerState, msg: &ExpoProofMessage) {
     };
     if msg.person.is_some() {
         let criteria = person_criteria(state, &c.team_id, &pr).await;
-        let missing = prove(
+        let went = prove(
             &go, state, &github, &c, &e, &item, criteria, &mut st, deadline, pull,
         )
         .await;
+        let missing = went != Went::Settled;
         if missing && try_again(state, &c, &head, until, msg).await {
             return;
         }
@@ -541,10 +542,16 @@ pub async fn run(state: &WorkerState, msg: &ExpoProofMessage) {
         return;
     }
     let criteria = super::e2e_proof::criteria_of(state, &c.team_id, &c.run_id).await;
-    let missing = prove(
+    let went = prove(
         &go, state, &github, &c, &e, &item, criteria, &mut st, deadline, pull,
     )
     .await;
+    if went == Went::Unread {
+        // Nothing is settled on it: the watch asks again.
+        release(state, &c, until, None).await;
+        return;
+    }
+    let missing = went == Went::Missing;
     if missing && early {
         // It holds on with its reason, and is made once the checks are done.
         let waits = checks.as_deref().map(expo::waits).unwrap_or_default();
@@ -658,8 +665,14 @@ async fn report(state: &WorkerState, github: &GitHubClient, c: &Candidate, st: &
         state, github, &c.team_id, &c.run_id, &c.owner, &c.repo, c.pr,
     )
     .await;
-    let run_url = super::ui_proof::run_url(state, &c.run_id);
-    super::ui_proof::check(github, &c.owner, &c.repo, st, &run_url).await;
+    let run = super::preview::Pr {
+        team_id: &c.team_id,
+        run_id: &c.run_id,
+        owner: &c.owner,
+        repo: &c.repo,
+        number: c.pr,
+    };
+    super::ui_proof::say_kept(state, github, &run, &st.head).await;
     let items = ui::present::coder_items(st);
     if !items.is_empty() {
         super::resume::queue_own_review_round(
@@ -669,35 +682,57 @@ async fn report(state: &WorkerState, github: &GitHubClient, c: &Candidate, st: &
     }
 }
 
+/// Why it isn't known what a pull request touches.
+enum Unread {
+    /// GitHub didn't give the change, and why.
+    Change(String),
+    /// The app map couldn't be read, and a merge waits for the proof.
+    Map,
+}
+
 /// The files the pull request changes, `(path, status, patch)` each, and the
 /// screens they reach.
 async fn change(
     state: &WorkerState,
     github: &GitHubClient,
     c: &Candidate,
-    base_ref: &str,
-    head: &str,
-) -> Result<(Vec<(String, String, String)>, ui::screens::Reach), String> {
+    st: &State,
+) -> Result<(Vec<(String, String, String)>, ui::screens::Reach), Unread> {
     let changed = github
-        .compare_files_with_patches(&c.owner, &c.repo, base_ref, head)
+        .compare_files_with_patches(&c.owner, &c.repo, &st.base_ref, &st.head)
         .await
         .map_err(|e| {
             warn!(run_id = %c.run_id, pr = c.pr, error = %e, "Simulator proof: the change couldn't be read");
-            e.to_string()
+            Unread::Change(e.to_string())
         })?;
-    let paths: Vec<String> = changed
-        .iter()
-        .filter(|(_, s, _)| s != "removed")
-        .map(|(p, _, _)| p.clone())
-        .collect();
-    let graph = common::app_map::load_graph(&state.s3, &state.config.bucket_name, &c.team_id).await;
+    let map = common::app_map::read_graph(&state.s3, &state.config.bucket_name, &c.team_id).await;
+    let graph = match map {
+        Ok(g) => g.map(|(g, _)| g),
+        Err(e) => {
+            warn!(run_id = %c.run_id, pr = c.pr, error = %e, "Simulator proof: the app map couldn't be read");
+            if st.required {
+                return Err(Unread::Map);
+            }
+            None
+        }
+    };
     let repo = format!("{}/{}", c.owner, c.repo);
-    let reach = ui::screens::reach(graph.as_ref(), &repo, &paths);
+    let reach = ui::screens::reach_of(graph.as_ref(), &repo, &changed);
     Ok((changed, reach))
 }
 
-/// Fills `st` with the proof; whatever stops it is said in `st.why`. True
-/// when what stopped it is the head's update not being published yet.
+/// How a proof went.
+#[derive(Debug, PartialEq, Eq)]
+enum Went {
+    /// It is made, or what stopped it is in `st.why`.
+    Settled,
+    /// The head's update isn't published yet.
+    Missing,
+    /// What the change touches couldn't be read ([`Unread::Map`]).
+    Unread,
+}
+
+/// Fills `st` with the proof; whatever stops it is said in `st.why`.
 #[allow(clippy::too_many_arguments)]
 async fn prove(
     go: &ui::Allowed,
@@ -710,39 +745,46 @@ async fn prove(
     st: &mut State,
     deadline: std::time::Instant,
     pull: expo::Pull<'_>,
-) -> bool {
+) -> Went {
     let repo = format!("{}/{}", c.owner, c.repo);
     let head = st.head.clone();
-    let (changed, reach) = match change(state, github, c, &st.base_ref, &head).await {
+    let (changed, reach) = match change(state, github, c, st).await {
         Ok(f) => f,
-        Err(e) => {
+        Err(Unread::Map) => {
+            st.screen = true;
+            st.why = "the app map couldn't be read, so it isn't known which screens the change \
+                      touches"
+                .into();
+            return Went::Unread;
+        }
+        Err(Unread::Change(e)) => {
             st.screen = true;
             st.why = format!(
                 "the change couldn't be read from GitHub ({})",
                 common::truncate_str(&e, 120)
             );
-            return false;
+            return Went::Settled;
         }
     };
     if !reach.any() {
         st.why = reach.line();
-        return false;
+        return Went::Settled;
     }
     st.screen = true;
     if criteria.is_empty() {
         st.why = "the ticket and the plan name no criterion a person sees to show".into();
-        return false;
+        return Went::Settled;
     }
     let secrets = match secrets(state, &c.team_id, &repo, item).await {
         Ok(s) => s,
         Err(why) => {
             st.why = why;
-            return false;
+            return Went::Settled;
         }
     };
     if state.config.sandbox_bucket_name.is_empty() || state.config.sandbox_project_name.is_empty() {
         st.why = "this install has no sandbox to run the driver in".into();
-        return false;
+        return Went::Settled;
     }
     // The steps, written by the model.
     let design = if c.run_id.is_empty() {
@@ -773,7 +815,7 @@ async fn prove(
         Ok(v) => v,
         Err(why) => {
             st.why = why;
-            return false;
+            return Went::Settled;
         }
     };
     let (written, cuts) = expo::read(&answer, &criteria);
@@ -793,7 +835,7 @@ async fn prove(
             why: "no criterion could be written as steps on a simulator".into(),
             ..Default::default()
         };
-        return false;
+        return Went::Settled;
     }
     // The driver, in the sandbox.
     let cfg = expo::config(e, scenarios.clone(), &st.base_ref);
@@ -807,7 +849,7 @@ async fn prove(
         Ok(v) => v,
         Err(why) => {
             st.why = why;
-            return false;
+            return Went::Settled;
         }
     };
     let source = match super::skill_run::pack(&[
@@ -821,7 +863,7 @@ async fn prove(
         Ok(b) => b,
         Err(e) => {
             st.why = format!("the driver couldn't be packed ({e})");
-            return false;
+            return Went::Settled;
         }
     };
     let sandbox = crate::clients::sandbox::SandboxClient::new(
@@ -869,14 +911,14 @@ async fn prove(
                 "the driver didn't run in the sandbox ({})",
                 common::truncate_str(&hide(o.output.lines().last().unwrap_or("")), 160)
             );
-            return false;
+            return Went::Settled;
         }
         Err(e) => {
             st.why = format!(
                 "the sandbox couldn't run the driver ({})",
                 hide(&e.to_string())
             );
-            return false;
+            return Went::Settled;
         }
     };
     let results: serde_json::Value = out
@@ -902,7 +944,11 @@ async fn prove(
     }
     keep_frames(go, github, c, st, &out.files).await;
     info!(run_id = %c.run_id, pr = c.pr, criteria = st.criteria.len(), secs = st.secs, "Simulator proof made");
-    missing
+    if missing {
+        Went::Missing
+    } else {
+        Went::Settled
+    }
 }
 
 /// Keeps the frames on CoderHelm's own screenshots ref and links them.

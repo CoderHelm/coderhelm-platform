@@ -524,6 +524,9 @@ pub fn summary(st: &State, run_url: &str) -> String {
     crate::truncate_str(&out, 60_000).to_string()
 }
 
+/// The way past a required proof on a commit that has no check for it.
+pub const TURN_OFF_HERE: &str =
+    "An admin can also turn off **Required to merge** in Settings, Repositories, Preview access.";
 /// The way past a required proof that isn't there.
 const TURN_OFF: &str = "An admin can also turn off **Required to merge** in Settings, Repositories, Preview access: the check then lets the merge go, without a push.";
 
@@ -594,6 +597,29 @@ pub fn on_head(kept: Option<&State>, next: Next, run_url: &str) -> Option<Value>
             && (st.finished(&st.head) || !stands(&st.head)))
         .then(|| check_body(st, run_url)),
     }
+}
+
+/// The check of `head` as the run keeps it: what its proof waits for, that
+/// it is being made, or what came of it. `None` when nothing is kept of this
+/// head.
+pub fn kept_body(
+    kept: Option<&State>,
+    wait: Option<&Wait>,
+    head: &str,
+    run_url: &str,
+) -> Option<Value> {
+    let kept = kept.filter(|k| k.head == head);
+    if let Some(w) = wait.filter(|w| w.head == head) {
+        if !kept.is_some_and(|k| k.finished(head)) {
+            return Some(wait_body(w, run_url));
+        }
+    }
+    let st = kept?;
+    Some(if st.recording && st.required {
+        starts_body(st, run_url)
+    } else {
+        check_body(st, run_url)
+    })
 }
 
 /// The check of a required proof that is being made.

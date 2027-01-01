@@ -81,6 +81,13 @@ pub const CLAIM_TRIES_FIELD: &str = "ui_proof_claim_tries";
 /// The newest head anything was written down for. A proof of an older one
 /// that finishes later changes nothing on the run.
 pub const HEAD_FIELD: &str = "ui_proof_head";
+/// The run attribute set with a [`State`] or a [`Wait`] the head's check has
+/// to say ([`unsaid_mark`]), and gone once the check says it. While it is
+/// there, each look of the watch writes the check again from what the run
+/// keeps.
+pub const UNSAID_FIELD: &str = "ui_proof_unsaid";
+/// A look leaves a mark younger than this to the one that set it, seconds.
+pub const SAYING_SECS: i64 = 120;
 /// The check run's name on the pull request.
 pub const CHECK_NAME: &str = "CoderHelm UI proof";
 /// The heading of the block in the pull request's description.
@@ -555,14 +562,16 @@ impl State {
     /// The same once the repository's setting is `required`, `None` when
     /// nothing changes. Turned off, whatever holds the head lets go. Turned
     /// on, a head that has no proof because none was needed holds until it
-    /// has one, which is due at once.
+    /// has one, which is due at once. One said to touch no screen while
+    /// nothing waited for it counts as not read: that may be the preview's
+    /// word alone, or a reading without the app map.
     pub fn resettled(&self, required: bool, now: i64) -> Option<State> {
         let same = self.required == required && !(required && self.off);
         if same || (self.recording && required) {
             return None;
         }
         let label = self.label_missing();
-        let none = self.off || label || !self.limit.is_empty();
+        let none = self.off || label || !self.limit.is_empty() || self.no_screen();
         if required && none {
             return Some(State {
                 required,
@@ -754,6 +763,18 @@ impl Waits {
             .collect::<Vec<_>>()
             .join(" and ")
     }
+}
+
+/// The [`UNSAID_FIELD`] of `head`, set at `at` (epoch milliseconds).
+pub fn unsaid_mark(head: &str, at: i64) -> String {
+    format!("{head} {at}")
+}
+
+/// When `mark` was set (epoch milliseconds), if it is `head`'s: that head's
+/// check doesn't say yet what the run keeps.
+pub fn unsaid_since(mark: &str, head: &str) -> Option<i64> {
+    let (of, at) = mark.split_once(' ')?;
+    (!head.is_empty() && of == head).then(|| at.parse().unwrap_or(0))
 }
 
 /// Names in a row: "test", "test and lint", "test, lint and 3 more".
@@ -1040,9 +1061,12 @@ pub fn fingerprint(changes: &[(&str, &str)]) -> Option<String> {
 
 /// The proof an earlier head already has, for a new head whose screens are
 /// the same: nothing is run again. Not one that failed or couldn't run (the
-/// push may be its fix), nor one without the video that is now wanted.
-pub fn still_good(before: &State, screens: &str, video: bool) -> bool {
-    !screens.is_empty()
+/// push may be its fix), nor one without the video that is now wanted. A
+/// person who `asked` for a proof of the `head` it is kept for gets a new
+/// one.
+pub fn still_good(before: &State, head: &str, asked: bool, screens: &str, video: bool) -> bool {
+    !(asked && before.head == head)
+        && !screens.is_empty()
         && before.screens == screens
         && before.reader >= READER
         && !before.recording

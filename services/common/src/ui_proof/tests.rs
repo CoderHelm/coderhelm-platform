@@ -811,9 +811,16 @@ fn a_push_that_leaves_the_screens_alone_keeps_the_proof() {
         screens: a.clone(),
         ..state(false)
     };
+    let still_good = |b: &State, screens: &str, video: bool| {
+        super::still_good(b, "the next head", false, screens, video)
+    };
     assert!(still_good(&before, &a, false));
     assert!(!still_good(&before, &other, false));
     assert!(!still_good(&before, "", false));
+    // Somebody asked: the proof this head already has isn't the answer, all
+    // of it checked or not. An earlier head's may be.
+    assert!(!super::still_good(&before, &before.head, true, &a, false));
+    assert!(super::still_good(&before, "the next head", true, &a, false));
     // It has no video and one is wanted now.
     assert!(!still_good(&before, &a, true));
     // It failed: the push may be the fix, whatever it touches.
@@ -1085,13 +1092,59 @@ fn a_changed_setting_frees_a_held_head_and_holds_one_without_a_proof() {
         let held = st.resettled(true, 1).unwrap();
         let through = lets_through(&present::check_body(&held, ""));
         assert_eq!(through, passed(&held), "{name}");
+        // Read while nothing waited for it, "no screen" is no proof.
+        assert_eq!(through, name == "passed", "{name}");
         // One that made nothing because none was needed is made next, by a
         // browser or on a simulator.
-        if ["no label", "off", "limit for now", "limit for good"].contains(&name) {
+        let made_nothing = [
+            "no screen",
+            "no label",
+            "off",
+            "limit for now",
+            "limit for good",
+        ];
+        if made_nothing.contains(&name) {
             assert!(due(&held.to_json(), &held.head, true, false, false));
             assert!(!held.settled_on_simulator(&held.head), "{name}");
         }
     }
+}
+
+/// The check written again from what the run keeps is the one the run's state
+/// stands for: never neutral or green where the kept state holds.
+#[test]
+fn a_check_written_again_says_what_the_run_keeps() {
+    for required in [true, false] {
+        for (name, st) in every_result(required) {
+            let head = st.head.clone();
+            let body = present::kept_body(Some(&st), None, &head, "").unwrap();
+            // Required and off is no setting a repository can have.
+            assert!(
+                !required || st.off || !lets_through(&body) || passed(&st),
+                "{name}"
+            );
+            assert!(required || lets_through(&body), "{name}");
+            // Another head's is not this one's.
+            assert_eq!(present::kept_body(Some(&st), None, "def", ""), None);
+            let w = Wait {
+                head: head.clone(),
+                since: 1,
+                waits: waits(&["test"], &[]),
+                over: false,
+                said: required,
+            };
+            let body = present::kept_body(Some(&st), Some(&w), &head, "").unwrap();
+            if st.finished(&head) {
+                assert_eq!(body, present::check_body(&st, ""), "{name}");
+            } else {
+                assert_eq!(body, present::wait_body(&w, ""), "{name}");
+            }
+        }
+    }
+    let mark = unsaid_mark("abc", 5_000);
+    assert_eq!(unsaid_since(&mark, "abc"), Some(5_000));
+    assert_eq!(unsaid_since(&mark, "def"), None);
+    assert_eq!(unsaid_since("", ""), None);
 }
 
 #[test]
@@ -1199,4 +1252,21 @@ fn the_app_map_says_which_screens_a_change_reaches() {
     );
     assert!(!none.any());
     assert_eq!(none.line(), "the change touches no screen");
+    // A page that is deleted is a page the change touches.
+    let file = |p: &str, status: &str| (p.to_string(), status.to_string(), String::new());
+    let gone = screens::reach_of(
+        Some(&graph),
+        "acme/shop",
+        &[file("apps/shop/src/cart/CartPage.tsx", "removed")],
+    );
+    assert!(gone.any() && gone.screens[0].url == "/cart");
+    // A list GitHub cut off may leave a page out.
+    let many = |n: usize| -> Vec<_> {
+        (0..n)
+            .map(|i| file(&format!("services/api/src/{i}.rs"), "modified"))
+            .collect()
+    };
+    let full = screens::reach_of(None, "acme/shop", &many(screens::LISTED_FILES));
+    assert!(full.any() && full.line().contains("more than the 300 files"));
+    assert!(!screens::reach_of(None, "acme/shop", &many(screens::LISTED_FILES - 1)).any());
 }

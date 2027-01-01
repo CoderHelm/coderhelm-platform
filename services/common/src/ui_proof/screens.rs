@@ -27,11 +27,17 @@ pub struct Reach {
     pub screens: Vec<Touched>,
     /// Changed files that read as something a person sees, without a map.
     pub visible: Vec<String>,
+    /// The change has more files than GitHub lists ([`LISTED_FILES`]): what
+    /// the others touch isn't known.
+    pub more: bool,
 }
+
+/// The files GitHub lists of a comparison at most.
+pub const LISTED_FILES: usize = 300;
 
 impl Reach {
     pub fn any(&self) -> bool {
-        !self.screens.is_empty() || !self.visible.is_empty()
+        !self.screens.is_empty() || !self.visible.is_empty() || self.more
     }
 
     /// One line on what the change touches, for the run page.
@@ -60,6 +66,8 @@ impl Reach {
                     .collect::<Vec<_>>()
                     .join(", ")
             )
+        } else if self.more {
+            format!("the change has more than the {LISTED_FILES} files GitHub lists, so it may touch a page")
         } else {
             "the change touches no screen".into()
         }
@@ -110,6 +118,17 @@ pub fn reach(graph: Option<&Value>, repo: &str, changed: &[String]) -> Reach {
         .cloned()
         .collect();
     out
+}
+
+/// [`reach`] of the files a comparison lists, `(path, status, patch)` each.
+/// A deleted file counts too, and a full list is a change that may touch
+/// more than it says.
+pub fn reach_of(graph: Option<&Value>, repo: &str, files: &[(String, String, String)]) -> Reach {
+    let changed: Vec<String> = files.iter().map(|(p, _, _)| p.clone()).collect();
+    Reach {
+        more: files.len() >= LISTED_FILES,
+        ..reach(graph, repo, &changed)
+    }
 }
 
 /// The site paths to prove on: the screens' addresses first, then the

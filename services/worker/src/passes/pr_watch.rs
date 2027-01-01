@@ -458,6 +458,9 @@ pub struct Candidate {
     /// The newest head a UI proof was written down for
     /// (`common::ui_proof::HEAD_FIELD`), "" when none.
     pub ui_head: String,
+    /// The head whose UI proof check doesn't say yet what the run keeps
+    /// (`common::ui_proof::UNSAID_FIELD`).
+    pub ui_unsaid: String,
     /// The run ended failed on red checks and its only pull request is
     /// recorded as merged: nothing failed ([`settle_merged`]).
     pub merged_red: bool,
@@ -544,6 +547,7 @@ pub fn candidate_of(item: &HashMap<String, AttributeValue>) -> Option<Candidate>
         video_asked: item.contains_key(common::ui_proof::ASK_FIELD),
         ui_wait: s(common::ui_proof::WAIT_FIELD),
         ui_head: s(common::ui_proof::HEAD_FIELD),
+        ui_unsaid: s(common::ui_proof::UNSAID_FIELD),
         merged_red: s("status") == common::run_status::FAILED
             && s("error_kind") == RED_CI
             && s("pr_outcome") == "merged"
@@ -1136,8 +1140,7 @@ async fn preview(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> P
                 state, github, &c.team_id, &c.run_id, &c.owner, &c.repo, c.pr,
             )
             .await;
-            let run_url = super::ui_proof::run_url(state, &c.run_id);
-            super::ui_proof::check(github, &c.owner, &c.repo, &ui, &run_url).await;
+            super::ui_proof::say_kept(state, github, &p, &ui.head).await;
             let items = common::ui_proof::present::coder_items(&ui);
             if !items.is_empty() {
                 let queued = super::resume::queue_own_review_round(
