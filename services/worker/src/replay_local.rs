@@ -116,13 +116,14 @@ async fn read_request<S: AsyncRead + Unpin>(s: &mut S) -> Option<(String, String
     Some((method, path, buf[head..head + len].to_vec()))
 }
 
-async fn answer<S: AsyncWrite + Unpin>(s: &mut S, status: u16, kind: &str, body: &str) {
+async fn answer<S: AsyncWrite + Unpin>(s: &mut S, status: u16, kind: &str, body: impl AsRef<[u8]>) {
+    let body = body.as_ref();
     let head = format!(
         "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
         body.len()
     );
     let _ = s.write_all(head.as_bytes()).await;
-    let _ = s.write_all(body.as_bytes()).await;
+    let _ = s.write_all(body).await;
     let _ = s.flush().await;
     let _ = s.shutdown().await;
 }
@@ -343,8 +344,9 @@ pub(crate) async fn github(answers: GitHubAnswer) -> reqwest::Client {
                     let (status, body) = answers(&method, &path, &sent);
                     // A job's log is text, not JSON.
                     let text = match &body {
-                        Value::String(log) if path.ends_with("/logs") => log.clone(),
-                        v => v.to_string(),
+                        Value::String(log) if path.ends_with("/logs") => log.clone().into_bytes(),
+                        Value::String(packed) if path.contains("/tarball/") => unpacked(packed),
+                        v => v.to_string().into_bytes(),
                     };
                     answer(&mut s, status, "application/json", &text).await;
                 }
@@ -358,6 +360,16 @@ pub(crate) async fn github(answers: GitHubAnswer) -> reqwest::Client {
         .user_agent("coderhelm-worker/test")
         .build()
         .unwrap()
+}
+
+/// The bytes of a repository's source, or the text that stands for it.
+fn unpacked(source: &str) -> Vec<u8> {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    match source {
+        "source" => json!(source).to_string().into_bytes(),
+        packed => b64.decode(packed).unwrap(),
+    }
 }
 
 /// For a test of this file that sets something up for its whole process:
@@ -10736,6 +10748,170 @@ fn a_round_that_cannot_be_read_goes_on() {
             assert!(why.contains("couldn't be read from GitHub"), "{why}");
             let notes = row["progress_notes"].to_string();
             assert!(!notes.contains("It saved no work"), "{notes}");
+        }
+    });
+}
+
+impl Replay {
+    /// Its tests run when the comment names their command, and fail while
+    /// `red` says so.
+    fn runs_its_tests(&self, red: &Arc<std::sync::atomic::AtomicBool>) {
+        let red = red.clone();
+        self.aws.store.run_builds(
+            move |_| match red.load(std::sync::atomic::Ordering::SeqCst) {
+                true => (
+                    1,
+                    format!("FAIL {RED_TEST}\n Tests  1 failed | 2 passed (3)"),
+                ),
+                false => (0, " Tests  3 passed (3)".into()),
+            },
+        );
+        self.git.lock().unwrap().gives_source = true;
+    }
+
+    /// How often the cloud's coder of a comment was asked.
+    fn coders(&self) -> usize {
+        let calls = self.calls.lock().unwrap();
+        let coder = |c: &&Call| c.asked.contains("Keep replies SHORT");
+        calls.iter().filter(coder).count()
+    }
+}
+
+const RED_TEST: &str = "summary.test.ts names every line of the cart";
+
+/// A step without a coder that finds its tests red lands nothing: the round's
+/// next coder gets what was found, on the branch with the work. When no step is
+/// left, the work is held.
+#[test]
+fn what_a_step_without_a_coder_finds_goes_to_the_coder() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    deep(|| async {
+        for goes_on in [true, false] {
+            let r = Replay::first_round_landed().await;
+            r.has_a_pull_request().await;
+            let path = "src/cart/summary.ts";
+            let branch = r.row()["branch"].as_str().unwrap().to_string();
+            let wip = common::run_round::wip_branch(&branch);
+            let (start, before) = (at(&r, &branch), r.holds(&branch, path));
+            let mut next = r.a_step_after((path, SHORTER)).await;
+            next.review_body = "Say it shorter. `npm test` has to pass.".into();
+            let red = Arc::new(AtomicBool::new(true));
+            r.runs_its_tests(&red);
+            // The step with its coder can't read what the round wrote.
+            r.git.lock().unwrap().refuses = Some(format!("{path}?ref={start}").leak());
+            let from = r.aws.store.sent().len();
+            crate::passes::feedback::run(&r.state, next).await.unwrap();
+            r.git.lock().unwrap().refuses = None;
+            let next = r.comes_back_since(from).expect("it is read again");
+            assert!(!next.checks_only.is_empty(), "{}", r.whole_story());
+            if !goes_on {
+                let record = r.row();
+                let now = chrono::Utc::now();
+                let kind = common::run_round::Kind::Feedback;
+                let mut ends =
+                    common::run_round::Round::start(kind, 1, &start, "Say it shorter.", false, now);
+                ends.wip_branch = record["round"]["wip_branch"].as_str().unwrap().into();
+                ends.idle = common::run_round::MAX_IDLE_STEPS;
+                crate::passes::round::record(&r.state, TEAM, &r.run, &ends).await;
+            }
+            let (from, asked, jobs) = (r.aws.store.sent().len(), r.coders(), r.sandbox_jobs());
+            crate::passes::feedback::run(&r.state, next).await.unwrap();
+            let (row, story) = (r.row(), r.whole_story());
+            assert!(r.sandbox_jobs() > jobs, "{story}");
+            assert_eq!(r.coders(), asked, "{story}");
+            assert_eq!(r.holds(&branch, path), before, "{story}");
+            assert_eq!(r.holds(&wip, path).as_deref(), Some(SHORTER), "{story}");
+            if !goes_on {
+                assert!(r.comes_back_since(from).is_none(), "{story}");
+                let left = &row["round_incomplete"];
+                assert_eq!(left["held"], json!(true), "{row:#}");
+                assert!(left["reason"].to_string().contains("FAILED"), "{row:#}");
+                continue;
+            }
+            let next = r.comes_back_since(from).expect("its coder goes on");
+            assert!(next.checks_only.is_empty(), "{story}");
+            assert!(next.checks_found.contains(RED_TEST), "{story}");
+            let mended = format!("// Every line of the cart.\n{SHORTER}");
+            r.codes(&mended, "Name every line");
+            red.store(false, Ordering::SeqCst);
+            let from = r.called();
+            crate::passes::feedback::run(&r.state, next).await.unwrap();
+            let story = r.whole_story();
+            assert!(r.was_asked(from, RED_TEST), "{story}");
+            assert_eq!(r.holds(&branch, path), Some(mended), "{story}");
+        }
+    });
+}
+
+/// Somebody changes the same file before a step without a coder lands: the
+/// work was written on an older head, so the coder works again from the new one,
+/// and that lands.
+#[test]
+fn a_step_without_a_coder_that_clashes_is_coded_again() {
+    deep(|| async {
+        let r = Replay::first_round_landed().await;
+        r.has_a_pull_request().await;
+        let path = "src/cart/summary.ts";
+        let branch = r.row()["branch"].as_str().unwrap().to_string();
+        let start = at(&r, &branch);
+        let next = r.a_step_after((path, SHORTER)).await;
+        r.git.lock().unwrap().refuses = Some(format!("{path}?ref={start}").leak());
+        let from = r.aws.store.sent().len();
+        crate::passes::feedback::run(&r.state, next).await.unwrap();
+        let next = r.comes_back_since(from).expect("it is read again");
+        assert!(!next.checks_only.is_empty(), "{}", r.whole_story());
+        let theirs = format!("// By hand.\n{NOTED}");
+        {
+            let mut g = r.git.lock().unwrap();
+            g.refuses = None;
+            g.somebody_writes(&branch, path, &theirs);
+        }
+        let (from, asked) = (r.aws.store.sent().len(), r.coders());
+        crate::passes::feedback::run(&r.state, next).await.unwrap();
+        let story = r.whole_story();
+        assert_eq!(r.coders(), asked, "{story}");
+        assert_eq!(r.holds(&branch, path), Some(theirs.clone()), "{story}");
+        let next = r.comes_back_since(from).expect("it is coded again");
+        assert!(next.checks_only.is_empty(), "{story}");
+        let again = format!("// By hand.\n{SHORTER}");
+        r.codes(&again, "Say it shorter");
+        let from = r.called();
+        crate::passes::feedback::run(&r.state, next).await.unwrap();
+        let story = r.whole_story();
+        assert!(r.coders() > asked, "{story}");
+        // Nothing of the round is on the branch it begins on.
+        assert!(!r.was_asked(from, "Continuing this round"), "{story}");
+        assert_eq!(r.holds(&branch, path), Some(again), "{story}");
+    });
+}
+
+/// What holds from one look to the next is said once on the run.
+#[test]
+fn a_run_says_once_what_still_holds() {
+    use crate::passes::round;
+    deep(|| async {
+        let r = Replay::first_round_landed().await;
+        r.has_a_pull_request().await;
+        let file = ("src/cart/half.ts", "export const half = 1;\n");
+        let asked = r.a_step_after(file).await;
+        let branch = r.row()["branch"].as_str().unwrap().to_string();
+        let wip = common::run_round::wip_branch(&branch);
+        let github = r.github();
+        let pr = r.on_the_pull(&github, &branch);
+        let kind = common::run_round::Kind::Feedback;
+        for _ in 0..3 {
+            assert!(round::planned_work_waits(&pr, &wip).await);
+            let why = "what is there couldn't be read";
+            let left =
+                round::leaves_unfinished(&r.state, TEAM, &r.run, kind, why, Some(&asked)).await;
+            assert_eq!(left, Some(true), "{}", r.whole_story());
+        }
+        let notes = r.row()["progress_notes"].to_string();
+        for line in [
+            "It waits for what an earlier round left",
+            "round didn't finish",
+        ] {
+            assert_eq!(notes.matches(line).count(), 1, "{line}: {notes}");
         }
     });
 }

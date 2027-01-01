@@ -221,7 +221,7 @@ pub async fn run(
     // the held changes against it. A later step of the same round already
     // has it, on the run's record: the round's starting point, its WIP branch
     // and the comments its coder had.
-    let prior = if msg.round_attempt > 0 {
+    let mut prior = if msg.round_attempt > 0 {
         match super::token_room::run_item(state, &msg.team_id, &msg.run_id).await {
             Ok(item) => common::run_round::Round::from_item(&item)
                 .filter(|r| r.kind == common::run_round::Kind::Feedback),
@@ -230,6 +230,28 @@ pub async fn run(
     } else {
         None
     };
+    // Its branch is gone: what an earlier step said of it, or found in it,
+    // holds for nothing any more, and the round begins again at the pull
+    // request's head.
+    if let Some(p) = prior.as_mut() {
+        let (owner, repo) = (&msg.repo_owner, &msg.repo_name);
+        let there = !p.wip_branch.is_empty()
+            && github
+                .ref_exists(owner, repo, &p.wip_branch)
+                .await
+                // Not known: `open_wip` reads it again before anything begins.
+                .unwrap_or(true);
+        if !there {
+            p.wip_branch.clear();
+            p.base_sha.clear();
+            p.last_head.clear();
+        }
+    }
+    let goes_on_its_branch = prior.as_ref().is_some_and(|p| !p.wip_branch.is_empty());
+    if !goes_on_its_branch {
+        msg.checks_only.clear();
+        msg.checks_found.clear();
+    }
     let held_work = if prior.is_none() {
         match outstanding_work(state, &github, &msg).await {
             Ok(w) => w,
@@ -885,7 +907,11 @@ pub async fn run(
     let commit_hint = conventions.commit_hint(&tokens);
 
     // A later step of the same round: the earlier one's commits are there.
-    let continuing = if msg.round_attempt > 0 {
+    let continuing = if !msg.checks_found.is_empty() {
+        "\n## Continuing this round\nAn earlier step of this round wrote its changes; they are \
+         committed on the branch and not on the pull request yet. Read the files first, mend what \
+         is listed here, and don't redo or revert the rest.\n"
+    } else if goes_on_its_branch {
         "\n## Continuing this round\nAn earlier step of this round ran out of time; everything it \
          wrote is already committed on the branch. Read the files first and finish only what is \
          left; don't redo or revert it.\n"
@@ -1332,6 +1358,10 @@ Rules:
         true => prompt,
         false => format!("{prompt}\n\n{}", super::round::CONTINUING),
     };
+    let prompt = match msg.checks_found.is_empty() {
+        true => prompt,
+        false => format!("{prompt}\n\n## What the checks found\n{}", msg.checks_found),
+    };
     let mut messages = vec![(
         "user".to_string(),
         vec![serde_json::json!({"type": "text", "text": prompt})],
@@ -1447,6 +1477,7 @@ Rules:
             } else {
                 CUT_ACCOUNT.to_string()
             };
+            next.checks_found.clear();
             if send_delayed_feedback(state, &next, 5).await {
                 super::add_progress_note(
                     state,
@@ -1536,7 +1567,7 @@ Rules:
         on_its_branch = match load().await {
             Ok(staged) => staged,
             Err(why) => {
-                let round = (&feedback_round, response.as_str());
+                let round = (&feedback_round, Some(response.as_str()));
                 return left_unread(state, &msg, &land_pr, round, &why).await;
             }
         };
@@ -1574,7 +1605,9 @@ Rules:
     if wrote || held_work.is_some() {
         let staged = on_its_branch;
         let loaded = staged.changes();
-        let first = super::review_fix::check(&checks_round, &staged, &mut usage, false).await;
+        // With no step left for its coder, the first check is the last one.
+        let only = checks_only && !feedback_round.may_continue();
+        let first = super::review_fix::check(&checks_round, &staged, &mut usage, only).await;
         super::review_fix::write_back(
             &github,
             &msg.repo_owner,
@@ -1584,14 +1617,35 @@ Rules:
             &staged,
         )
         .await;
-        let (staged, last) = match first.retry_prompt().filter(|_| !checks_only) {
+        let (staged, last) = match first.retry_prompt() {
+            // No coder is in this step: one goes on with it in the next.
+            Some(found) if checks_only => {
+                if back_to_the_coder(state, &msg, &feedback_round, &found).await {
+                    return Ok(());
+                }
+                let loaded = staged.changes();
+                let mut last =
+                    super::review_fix::check(&checks_round, &staged, &mut usage, true).await;
+                let open = last.still_open(&first);
+                last.hold.extend(open);
+                super::review_fix::write_back(
+                    &github,
+                    &msg.repo_owner,
+                    &msg.repo_name,
+                    &feedback_round.wip_branch,
+                    &loaded,
+                    &staged,
+                )
+                .await;
+                (staged, last)
+            }
             Some(fix_up) => {
                 info!(run_id = %msg.run_id, findings = first.findings.len(), "Review fix checks found problems — one fix-up turn");
                 messages.push((
                     "user".to_string(),
-                    vec![serde_json::json!({"type": "text", "text": fix_up})],
+                    vec![serde_json::json!({"type": "text", "text": fix_up.as_str()})],
                 ));
-                match provider::converse(
+                let mended = match provider::converse(
                     state,
                     &provider,
                     common::agent_policy::Agent::Coder,
@@ -1620,11 +1674,29 @@ Rules:
                                 std::time::Instant::now(),
                             ) =>
                     {
-                        response = again
+                        response = again;
+                        true
                     }
-                    Ok(_) => {}
+                    Ok(_) => false,
                     Err(e) => {
-                        warn!(run_id = %msg.run_id, error = %e, "Fix-up turn failed — checking the round as it stands")
+                        warn!(run_id = %msg.run_id, error = %e, "Fix-up turn failed — its next step goes on with it");
+                        false
+                    }
+                };
+                // Cut off or failed: what the coder said before is no proof
+                // that it mended what the check found.
+                if !mended {
+                    let stepped = feedback_round.stepped(
+                        &super::round::branch_head(
+                            &github,
+                            &msg.repo_owner,
+                            &msg.repo_name,
+                            &feedback_round.wip_branch,
+                        )
+                        .await,
+                    );
+                    if back_to_the_coder(state, &msg, &stepped, &fix_up).await {
+                        return Ok(());
                     }
                 }
                 // What the first check took out stays on the record.
@@ -1638,12 +1710,14 @@ Rules:
                 let staged = match load().await {
                     Ok(staged) => staged,
                     Err(why) => {
-                        let round = (&feedback_round, response.as_str());
+                        let account = mended.then_some(response.as_str());
+                        let round = (&feedback_round, account);
                         return left_unread(state, &msg, &land_pr, round, &why).await;
                     }
                 };
                 let loaded = staged.changes();
-                let last = super::review_fix::check(&checks_round, &staged, &mut usage, true).await;
+                let mut last =
+                    super::review_fix::check(&checks_round, &staged, &mut usage, true).await;
                 super::review_fix::write_back(
                     &github,
                     &msg.repo_owner,
@@ -1653,6 +1727,10 @@ Rules:
                     &staged,
                 )
                 .await;
+                if !mended {
+                    let open = last.still_open(&first);
+                    last.hold.extend(open);
+                }
                 (staged, last)
             }
             None => (staged, first),
@@ -1739,6 +1817,13 @@ Rules:
                         super::round::record(state, &msg.team_id, &msg.run_id, &again).await;
                         let mut next = msg.clone();
                         next.round_attempt = feedback_round.attempt;
+                        // What the checks found is mended, or it wouldn't
+                        // have come to the landing.
+                        next.checks_found.clear();
+                        if plan.clean {
+                            // The account is of work that is gone.
+                            next.checks_only.clear();
+                        }
                         if send_delayed_feedback(state, &next, 5).await {
                             super::add_progress_note(state, &msg.team_id, &msg.run_id, &plan.note)
                                 .await;
@@ -5425,12 +5510,14 @@ async fn comes_later(
             super::round::leaves_unfinished(state, team, run_id, kind, &why, Some(msg)).await;
         if kept == Some(true) {
             let line = "What was asked is kept on the run. Press Resume to have it answered.";
-            super::add_progress_note(state, team, run_id, line).await;
+            let said = format!("ask_kept_line_{}", msg.review_id);
+            super::add_progress_note_once(state, team, run_id, &said, line).await;
             return Ok(());
         }
     }
     let line = format!("A comment couldn't be answered yet: {why}. Its message is kept.");
-    super::add_progress_note(state, team, run_id, &line).await;
+    let said = format!("ask_unread_line_{}", msg.review_id);
+    super::add_progress_note_once(state, team, run_id, &said, &line).await;
     Err(super::comes_back::NotKept::new(why).into())
 }
 
@@ -5449,15 +5536,45 @@ pub(crate) const PLAIN_ACCOUNT: &str =
     "This round is over. Anything it changed is in the commits of this \
                              pull request.";
 
+/// The next step's coder mends what the checks found in the round's work, which
+/// stays on its branch. `false`: the round may not continue, or the step
+/// couldn't be sent.
+async fn back_to_the_coder(
+    state: &WorkerState,
+    msg: &FeedbackMessage,
+    round: &common::run_round::Round,
+    found: &str,
+) -> bool {
+    if !round.may_continue() {
+        return false;
+    }
+    let (team, run_id) = (&msg.team_id, &msg.run_id);
+    super::round::record(state, team, run_id, round).await;
+    let mut next = msg.clone();
+    next.round_attempt = round.attempt;
+    next.checks_only.clear();
+    next.checks_found = common::head_tail_str(found, MAX_FOUND).to_string();
+    if !send_delayed_feedback(state, &next, 5).await {
+        return false;
+    }
+    let line = "CoderHelm's checks found problems in the round's changes, so nothing is pushed yet. The next step mends them.";
+    super::add_progress_note(state, team, run_id, line).await;
+    true
+}
+
+/// The most of what the checks found that goes to the next step.
+const MAX_FOUND: usize = 20_000;
+
 /// What the round wrote can't be read, so nothing of it is checked or landed.
 /// It is read again in a step of its own, on the branch that keeps the work,
 /// with the account the coder gave: no model is asked again. A second read that
-/// fails ends the round unfinished.
+/// fails ends the round unfinished, and so does work whose coder left what the
+/// checks found (no `account`).
 async fn left_unread(
     state: &WorkerState,
     msg: &FeedbackMessage,
     pr: &super::round::Pr<'_>,
-    (round, account): (&common::run_round::Round, &str),
+    (round, account): (&common::run_round::Round, Option<&str>),
     why: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (team, run_id) = (&msg.team_id, &msg.run_id);
@@ -5467,7 +5584,7 @@ async fn left_unread(
         round.idle = 0;
     }
     let round = &round.stepped("");
-    if round.may_continue() {
+    if let Some(account) = account.filter(|_| round.may_continue()) {
         super::round::record(state, team, run_id, round).await;
         let mut next = msg.clone();
         next.round_attempt = round.attempt;
@@ -5475,6 +5592,7 @@ async fn left_unread(
             true => PLAIN_ACCOUNT.to_string(),
             false => account.to_string(),
         };
+        next.checks_found.clear();
         if send_delayed_feedback(state, &next, 60).await {
             let line = format!(
                 "The round's changes on branch `{}` couldn't be read from GitHub. CoderHelm reads them again in a minute.",

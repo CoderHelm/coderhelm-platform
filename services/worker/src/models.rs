@@ -395,6 +395,7 @@ mod tests {
             security_ticket: String::new(),
             round_attempt: 1,
             checks_only: String::new(),
+            checks_found: String::new(),
             asked: vec![],
             said: vec![],
         });

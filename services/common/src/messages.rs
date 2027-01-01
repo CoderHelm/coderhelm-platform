@@ -2138,6 +2138,10 @@ pub struct FeedbackMessage {
     /// for any other step.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub checks_only: String,
+    /// What the checks found in this round's work before it was pushed: this
+    /// step's coder mends it. Empty for any other step.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub checks_found: String,
     /// Set when the round adds fixes to (or takes major bumps out of) a
     /// security bundle's pull request: its tokens count as that security
     /// ticket's fix run (`crate::security_fixes`).

@@ -650,12 +650,17 @@ pub(crate) async fn leaves_unfinished(
     let now = chrono::Utc::now().to_rfc3339();
     let round = Round::from_item(&item);
     let before = Incomplete::from_item(&item);
+    let said = before.as_ref().map(Incomplete::status_line);
     let inc = left_by(round.as_ref(), before, kind, error, asked, &now);
     let wrote = write_incomplete(state, team_id, run_id, &inc).await;
     if wrote {
         super::webhooks::emit_run(state, team_id, run_id, "completed").await;
     }
-    super::add_progress_note(state, team_id, run_id, &inc.status_line()).await;
+    // The run says it already when the same message comes again.
+    let line = inc.status_line();
+    if said.as_ref() != Some(&line) {
+        super::add_progress_note(state, team_id, run_id, &line).await;
+    }
     Some(wrote)
 }
 
@@ -966,7 +971,8 @@ pub(crate) async fn planned_work_waits(pr: &Pr<'_>, wip: &str) -> bool {
     let line = format!(
         "The pull request still lists planned work. It waits for what an earlier round left on branch `{wip}`: a comment on the pull request goes on with that first."
     );
-    super::add_progress_note(pr.state, pr.run.0, pr.run.1, &line).await;
+    // Each look finds it waiting; the run says it once.
+    super::add_progress_note_once(pr.state, pr.run.0, pr.run.1, "planned_waits_line", &line).await;
     true
 }
 

@@ -124,6 +124,9 @@ pub(crate) struct Git {
     /// Done once, before the next change to a path that ends so, or the next
     /// read of one given as `GET <end>`.
     pub meanwhile: Option<(String, Box<dyn FnOnce() + Send>)>,
+    /// A sandbox build gets the repository's files, for a test that runs
+    /// builds.
+    pub gives_source: bool,
     /// Somebody's push right before the next change to a path that ends so:
     /// the path's end, the branch and its new commit.
     pub pushed_before: Option<(&'static str, String, String)>,
@@ -180,6 +183,7 @@ impl Git {
             refuses: None,
             refuses_once: None,
             meanwhile: None,
+            gives_source: false,
             pushed_before: None,
             at_commit: None,
             at_queue: None,
@@ -593,6 +597,22 @@ impl Git {
         })
     }
 
+    /// The files of `at` as GitHub packs them, in base64 (`replay_local::
+    /// github` sends the bytes).
+    fn packed(&self, at: &str) -> String {
+        let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut tar = tar::Builder::new(gz);
+        for (path, (_, blob)) in self.files(at).into_iter().flatten() {
+            let bytes = self.blobs.get(blob).map_or(&[][..], |b| b);
+            let mut h = tar::Header::new_gnu();
+            h.set_size(bytes.len() as u64);
+            h.set_mode(0o644);
+            tar.append_data(&mut h, format!("fernway-shop/{path}"), bytes)
+                .unwrap();
+        }
+        b64(&tar.into_inner().unwrap().finish().unwrap())
+    }
+
     /// Every version of a file any commit holds.
     pub fn every_text(&self, path: &str) -> Vec<String> {
         self.commits
@@ -638,7 +658,11 @@ impl Git {
     fn known(&mut self, method: &str, p: &str, query: &str, sent: &Value) -> Option<(u16, Value)> {
         // The source a sandbox build is handed; no build runs here.
         if method == "GET" && p.contains("/tarball/") {
-            return Some((200, json!("source")));
+            let source = match self.gives_source {
+                true => json!(self.packed(p.rsplit('/').next().unwrap_or_default())),
+                false => json!("source"),
+            };
+            return Some((200, source));
         }
         let s = |k: &str| sent[k].as_str().unwrap_or("").to_string();
         if p.ends_with("/access_tokens") {

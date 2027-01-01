@@ -15,7 +15,8 @@ and line it is on) and the fix as numbered hunks. For every hunk, say whether a 
 for it. \"requested\": the hunk does what a comment asks, or is needed for it to work (an \
 import, a test for the requested change, the test runner, its config, its dev dependency and \
 `test` script when a comment asks for a test in a package without one, a call site the \
-requested change forces to change, a fix for a CI failure listed with the comments; when a \
+requested change forces to change, a picture, snapshot or baseline that follows from a \
+requested change, like the screenshot a visual test compares with, a fix for a CI failure listed with the comments; when a \
 comment asks to remove, cut down or make smaller something in its file, the hunks that remove or \
 shorten it there). \"out_of_scope\": nothing in the comments asks \
 for it: a similar line elsewhere the comment did not name, the same change applied to \
@@ -49,6 +50,9 @@ pub fn schema() -> Value {
     })
 }
 
+/// The most of the ticket that the judge reads.
+const MAX_TICKET: usize = 6_000;
+
 /// One request a review thread makes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
@@ -60,7 +64,15 @@ pub struct Request {
 }
 
 /// The judge's prompt.
-pub fn prompt(review_body: &str, requests: &[Request], ci_failures: bool, hunks: &str) -> String {
+/// `ticket`: what the change as a whole is for, when a file needs it to be
+/// judged; it asks for nothing by itself.
+pub fn prompt(
+    review_body: &str,
+    requests: &[Request],
+    ci_failures: bool,
+    ticket: &str,
+    hunks: &str,
+) -> String {
     let mut out = String::new();
     if !review_body.trim().is_empty() {
         out.push_str(&format!(
@@ -87,6 +99,13 @@ pub fn prompt(review_body: &str, requests: &[Request], ci_failures: bool, hunks:
             "CI failures were listed with the comments too: a hunk that fixes a failing check is \
              requested.\n\n",
         );
+    }
+    if !ticket.trim().is_empty() {
+        out.push_str(&format!(
+            "## The ticket this pull request is for\nFor the files that aren't text: what the \
+             requested change is part of. It is no review comment.\n{}\n\n",
+            common::head_tail_str(ticket.trim(), MAX_TICKET)
+        ));
     }
     out.push_str("## The fix, as numbered hunks\n");
     out.push_str(hunks);
@@ -313,12 +332,26 @@ mod tests {
                 context: vec!["[alice]: why INFO here?".into()],
             }],
             false,
+            "",
             "[hunk 1]\n@@ jobs/sync.py -42,1 +42,1 @@\n",
         );
+        assert!(!p.contains("## The ticket"));
         assert!(p.contains("### Comment 1 on `jobs/sync.py` line 42"));
         assert!(p.contains("> [alice]: why INFO here?"));
         assert!(p.contains("[hunk 1]"));
         assert!(!p.contains("CI failures"));
+    }
+
+    /// A picture is judged by its name, so the judge reads what the change is
+    /// for; one that follows from a requested change is part of it.
+    #[test]
+    fn a_picture_that_follows_from_the_change_is_requested() {
+        let ticket = "Show the gift note in the cart summary.";
+        let named = "[hunk 1]\n`e2e/cart.png` is changed.\n";
+        let p = prompt("Make the note bold.", &[], false, ticket, named);
+        assert!(p.contains(ticket));
+        assert!(p.contains("It is no review comment."));
+        assert!(SYSTEM.contains("a picture, snapshot or baseline that follows from a requested"));
     }
 
     #[test]

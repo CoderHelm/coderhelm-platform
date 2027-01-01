@@ -962,6 +962,7 @@ async fn own_pr_failures(
             model_retries: 0,
             round_attempt: 0,
             checks_only: String::new(),
+            checks_found: String::new(),
             security_ticket: String::new(),
             asked: vec![],
             said: vec![],
