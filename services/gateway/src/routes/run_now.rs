@@ -370,9 +370,12 @@ fn waits_on(i: &Item) -> Option<String> {
 }
 
 fn with_reason(what: &str, why: &str) -> String {
-    match why.trim().trim_end_matches('.') {
+    let why = why.trim();
+    match why.trim_end_matches('.') {
         "" => format!("{what}."),
-        why => format!("{what}: {why}."),
+        // It was cut there, or ends as a sentence.
+        _ if why.ends_with(['.', '!', '?']) => format!("{what}: {why}"),
+        _ => format!("{what}: {why}."),
     }
 }
 
@@ -439,7 +442,7 @@ fn sentence(
         // may be when the step doesn't say since when.
         if began.is_some() && noted > began {
             if let Some(words) = note_words(&text(i, "last_note")) {
-                return (common::truncate_str(&words, 200).to_string(), noted);
+                return (common::conversation::cut_words(&words, 200), noted);
             }
         }
         return (step_title(&step), began);
@@ -1267,6 +1270,23 @@ mod tests {
         let there = [("executor", "local"), ("local_state", "interrupted")];
         let n = said_of(&item("failed", &there), &PRIYA);
         assert_eq!((n.now.as_str(), n.needs_you), ("Failed.", false));
+    }
+
+    #[test]
+    fn a_long_reason_ends_at_a_sentence_or_says_it_goes_on() {
+        let now = |why: &str| {
+            let i = item("failed", &[("error_message", why)]);
+            said_of(&i, &PRIYA).now
+        };
+        let one = "The checks of the shop need a database that CoderHelm can't start here. ";
+        // A sentence that fits is the end.
+        let whole = now(&one.repeat(4));
+        assert_eq!(whole, format!("Failed: {}", one.repeat(2).trim()));
+        // Without one, the cut shows.
+        let cut = now(&"word and ".repeat(40));
+        assert!(cut.ends_with("word...") || cut.ends_with("and..."), "{cut}");
+        assert_eq!(now("No machine was free"), "Failed: No machine was free.");
+        assert_eq!(now("No machine was free."), "Failed: No machine was free.");
     }
 
     #[test]

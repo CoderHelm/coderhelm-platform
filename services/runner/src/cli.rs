@@ -78,6 +78,53 @@ Help
   coderhelm uninstall           take CoderHelm off this machine
 ";
 
+/// Commands CoderHelm starts itself: their words aren't a person's.
+const OWN: [&str; 4] = ["daemon", "mcp", "__complete", crate::renew::COMMAND];
+
+/// The help to print when `args` of `cmd` ask for it, as in `coderhelm
+/// update --help` and `coderhelm help update`. After `--`, every word
+/// belongs to a message.
+pub fn help_asked(cmd: &str, args: &[String]) -> Option<String> {
+    let asks = |a: &&String| *a == "--help" || *a == "-h";
+    if cmd == "help" {
+        let of = args.iter().find(|a| !asks(a)).map_or("", String::as_str);
+        return Some(help_of(of).unwrap_or_else(|| HELP.to_string()));
+    }
+    if OWN.contains(&cmd) || !args.iter().take_while(|a| *a != "--").any(|a| asks(&a)) {
+        return None;
+    }
+    Some(help_of(cmd).unwrap_or_else(|| HELP.to_string()))
+}
+
+/// The lines of `HELP` about `cmd`, each with the lines that go on with it.
+fn help_of(cmd: &str) -> Option<String> {
+    let cmd = match cmd {
+        "link" => "add",
+        "unlink" => "remove",
+        "projects" => "project",
+        "give-back" => "giveback",
+        "doctor" | "report" => "diagnose",
+        c => c,
+    };
+    let (mut out, mut on) = (String::new(), false);
+    for l in HELP.lines() {
+        if let Some(rest) = l.strip_prefix("  coderhelm ") {
+            // `pause | resume` is one line for two commands.
+            let named = rest.split("  ").next().unwrap_or("");
+            let mut words = named.split_whitespace();
+            on = words.next() == Some(cmd)
+                || (words.next() == Some("|") && words.next() == Some(cmd));
+        } else if !l.starts_with("     ") {
+            on = false;
+        }
+        if on {
+            out.push_str(l.strip_prefix("  ").unwrap_or(l));
+            out.push('\n');
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// What an unknown command gets: the nearest one, and where the rest are.
 pub fn unknown_command(cmd: &str) -> String {
     let near = crate::completion::COMMANDS

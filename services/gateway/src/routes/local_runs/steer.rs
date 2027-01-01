@@ -204,7 +204,11 @@ pub(crate) fn row_of(i: &Item, person: &str) -> RunRow {
     };
     let first = |s: String| {
         let l = s.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-        common::truncate_str(l.trim(), 200).to_string()
+        match common::conversation::cut_words(l, 200) {
+            // One word longer than that has no place to end.
+            cut if cut.is_empty() => common::truncate_str(l.trim(), 200).to_string(),
+            cut => cut,
+        }
     };
     // What the plan wrote when there was nothing to change.
     let found = |k: &str| {

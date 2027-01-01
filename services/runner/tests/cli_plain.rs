@@ -114,3 +114,35 @@ fn watch_without_a_terminal_prints_lines_and_no_keys() {
     assert_eq!(out.matches("Nothing is running").count(), 1, "{out}");
     let _ = std::fs::remove_dir_all(&h);
 }
+
+#[test]
+fn asking_for_help_never_runs_the_command() {
+    let h = home("help");
+    for (args, says) in [
+        (&["update", "--help"][..], "coderhelm update"),
+        (&["update", "-h"][..], "coderhelm update"),
+        (&["help", "update"][..], "coderhelm update"),
+        (&["uninstall", "--help"][..], "coderhelm uninstall"),
+        (
+            &["cancel", "FERN-1", "--yes", "--help"][..],
+            "coderhelm cancel",
+        ),
+        (&["retry", "--help"][..], "coderhelm retry"),
+        (&["pause", "--help"][..], "coderhelm pause | resume"),
+        (&["resume", "--help"][..], "coderhelm pause | resume"),
+    ] {
+        let r = coderhelm(&h, args);
+        assert_eq!(r.code, Some(0), "{args:?}: {}", r.out);
+        assert!(r.out.starts_with(says), "{args:?}: {}", r.out);
+        assert!(r.out.lines().count() < 6, "{args:?}: {}", r.out);
+    }
+    // One without lines of its own gets every command.
+    let r = coderhelm(&h, &["watch", "--help"]);
+    assert_eq!(r.code, Some(0), "{}", r.out);
+    assert!(r.out.contains("coderhelm uninstall"), "{}", r.out);
+    // After `--` it is a word of the message, and the command runs.
+    let r = coderhelm(&h, &["say", "FERN-1", "--", "--help"]);
+    assert_ne!(r.code, Some(0), "{}", r.out);
+    // Asking changed nothing here.
+    assert!(!h.join(".coderhelm/bin").exists());
+}

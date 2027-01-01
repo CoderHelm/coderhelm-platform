@@ -8,6 +8,11 @@ fn main() {
         eprintln!("CoderHelm runs need WSL2 on Windows. Run: wsl --install, then the same command inside WSL.");
         std::process::exit(1);
     }
+    // Before anything else: a question about a command never runs it.
+    if let Some(words) = cli::help_asked(cmd, rest) {
+        print!("{words}");
+        return;
+    }
     if preflight::is_root()
         && !matches!(cmd, "help" | "--help" | "-h" | "completion" | "__complete")
     {
