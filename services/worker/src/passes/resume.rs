@@ -1491,7 +1491,6 @@ pub(crate) fn ci_failing_reason(checks: &[String], excerpt: &str, tally: Tally) 
     if !rounds.is_empty() {
         r.push_str(&format!(". {rounds}"));
     }
-    r.push_str(". The pull request stays a draft until CI passes");
     r
 }
 
@@ -1778,7 +1777,8 @@ mod ci_triage_tests {
             "{reason}"
         );
         assert!(!reason.contains("without getting it green"));
-        assert!(reason.contains("stays a draft"));
+        // Whether it leaves draft is the ready decision's to say.
+        assert!(!reason.contains("draft"), "{reason}");
     }
 
     #[test]
@@ -3466,7 +3466,7 @@ pub async fn run(
         if stalled {
             warn!(
                 run_id = msg.run_id,
-                "CI fixes stalled on the same failure — the PR stays a draft with what fails"
+                "CI fixes stalled on the same failure — the run ends with what fails"
             );
             return hand_off_red_ci(
                 state,
@@ -3507,7 +3507,7 @@ pub async fn run(
         if over_cycle || !claimed {
             warn!(
                 run_id = msg.run_id,
-                cycle, "Fix budget reached — the PR stays a draft with what fails"
+                cycle, "Fix budget reached — the run ends with what fails"
             );
             return hand_off_red_ci(
                 state,
@@ -4567,7 +4567,7 @@ pub async fn run(
                                 run_id = msg.run_id,
                                 attempts = attempt,
                                 why = %why_here,
-                                "CI fix changed no code and the fix lives here: the loop ends, the PR stays a draft with what fails"
+                                "CI fix changed no code and the fix lives here: the loop ends, the run ends with what fails"
                             );
                             super::round::clear(state, &msg.team_id, &msg.run_id).await;
                             super::webhooks::emit_ci_fix_completed(state, &ci_fix, "no_changes", 0)
@@ -4808,7 +4808,7 @@ pub async fn run(
         {
             warn!(
                 run_id = msg.run_id,
-                "CI fixes are not changing the code — the PR stays a draft with what fails"
+                "CI fixes are not changing the code — the run ends with what fails"
             );
             return hand_off_red_ci(
                 state,
@@ -11793,7 +11793,7 @@ async fn hand_off_red_ci(
     let tally = ci_tally(state, &msg.team_id, &msg.run_id).await;
     let reason = ci_failing_reason(&checks, excerpt, tally);
     super::add_progress_note(state, &msg.team_id, &msg.run_id, &reason).await;
-    // The one ready decision: a failing check holds the draft, named.
+    // The one ready decision: a failing check is its note, named.
     mark_pr_ready(state, &msg.team_id, github, pr.owner, pr.repo, pr.number).await;
     wait_for_review(
         state,
@@ -11816,8 +11816,8 @@ async fn hand_off_red_ci(
 /// ([`take_out_failing_bumps`]), deferred and named on the pull request,
 /// and the run waits for CI on the result. Otherwise the run ends failed, with
 /// the failing checks, the error and what was tried on the pull request
-/// and as the run's cause (`supervisor::end_of_rounds`); the pull request
-/// stays a draft while the checks are red. Never a wait on a person.
+/// and as the run's cause (`supervisor::end_of_rounds`); the ready decision
+/// lists them as CoderHelm's note. Never a wait on a person.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn end_red_ci_rounds(
     state: &WorkerState,
@@ -11843,7 +11843,7 @@ pub(crate) async fn end_red_ci_rounds(
         tried,
         super::GaveUp::NoProgress,
         "Nothing on this branch can come out to make these checks pass, so the run ended \
-         failed with this cause; the pull request stays a draft while they fail.",
+         failed with this cause.",
     )
     .await
 }
@@ -11920,7 +11920,7 @@ async fn end_red_ci_rounds_as(
         }
         Err(e) => warn!(run_id, error = %e, "Could not read the pull request to say what fails"),
     }
-    // The one ready decision: a failing check holds the draft, named.
+    // The one ready decision: a failing check is its note, named.
     mark_pr_ready(state, &msg.team_id, github, pr.owner, pr.repo, number).await;
     if ending != super::supervisor::Ending::Failed {
         error!(

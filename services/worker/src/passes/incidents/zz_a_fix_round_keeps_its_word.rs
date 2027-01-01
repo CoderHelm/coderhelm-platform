@@ -20,7 +20,7 @@ use common::run_round;
 use common::whose_failure::StepRun;
 use serde_json::{json, Value};
 
-use super::zz_b_retry_puts_the_fix_back::{Shop, BRANCH, REPO};
+use super::zz_b_retry_puts_the_fix_back::{writes_code, Shop, Step, BRANCH, REPO};
 use super::zz_e_a_held_fix_is_checked_first::{
     before_the_push, ended_held, looks, not_on_the_pull_request, shop_with, uses_its_attempts,
     CART, FIX, RED,
@@ -40,6 +40,8 @@ fn parks(r: &Shop, attempt: u32, feedback: &str, held: &HeldFix) {
         ..Default::default()
     };
     r.waits(json!({
+        // Every CI fix round starts with this on the record.
+        "ci_last": "failed",
         (FIELD): to_record(held),
         (run_round::FIELD): {
             "kind": "ci_fix", "number": 1, "attempt": attempt, "state": "pending",
@@ -56,15 +58,16 @@ fn wip_head(r: &Shop) -> String {
     at["object"]["sha"].as_str().unwrap().to_string()
 }
 
-/// How many steps put a coding model to work before the first push.
+/// How many steps put a coding model to work, also after the branch moved.
 fn starts(r: &Shop) -> usize {
-    let (asked, _) = before_the_push(r);
-    let new = |a: &&String| {
-        let req: Value = serde_json::from_str(a).unwrap();
+    let steps = r.steps.lock().unwrap();
+    let new = |s: &&Step| {
+        let Step::Model(asked) = s else { return false };
+        let req: Value = serde_json::from_str(asked).unwrap();
         let said = req["messages"].as_array().unwrap();
-        said.iter().all(|m| m["role"] != "assistant")
+        writes_code(&req) && said.iter().all(|m| m["role"] != "assistant")
     };
-    asked.iter().filter(new).count()
+    steps.iter().filter(new).count()
 }
 
 fn row(r: &Shop) -> Value {
@@ -122,10 +125,20 @@ fn rounds_that_keep_changing_nothing_end_with_what_fails() {
         r.go_on(12).await;
         assert!(starts(&r) > 1, "nothing else was tried\n{}", r.story());
         let row = row(&r);
-        for open in ["completed", "awaiting_ci", "running"] {
-            assert_ne!(row["status"], open, "{}", r.story());
+        assert_eq!(row["status"], "failed", "{}", r.story());
+        let why = row["error_message"].as_str().unwrap();
+        assert!(
+            why.contains("CI is failing") && why.contains("e2e"),
+            "{why}"
+        );
+        // Nothing more comes of it, so the pull request is no draft that waits
+        // for more: it is open for review with the red check named on it.
+        let git = r.git.lock().unwrap();
+        let pull = git.pull.as_ref().unwrap();
+        assert!(!pull.draft, "{}", pull.body);
+        for said in ["CI is failing", "`e2e`"] {
+            assert!(pull.body.contains(said), "{said}: {}", pull.body);
         }
-        assert!(r.git.lock().unwrap().pull.as_ref().unwrap().draft);
     });
 }
 
@@ -288,7 +301,6 @@ fn work_without_a_result_is_never_pushed_unchecked() {
             }
             looks(&mut r).await;
             r.go_on(4).await;
-            assert!(!before_the_push(&r).1, "{way}: pushed\n{}", r.story());
             not_on_the_pull_request(&r);
             assert!(!r.aws.store.builds().is_empty(), "{way}: nothing ran");
             let wip = run_round::wip_branch(BRANCH);
@@ -348,7 +360,7 @@ fn a_last_look_that_breaks_ends_as_held() {
 fn a_mended_fix_whose_landing_failed_is_not_held_on_its_old_red() {
     deep(|| async {
         let red = Arc::new(AtomicBool::new(true));
-        let r = shop_with(true, red.clone()).await;
+        let mut r = shop_with(true, red.clone()).await;
         const MENDED: &str =
             "export const summary = (c: Cart) => c.lines.map((l) => l.name.trim());\n";
         *r.coder.lock().unwrap() = Some(Box::new(move |req| {
@@ -384,6 +396,12 @@ fn a_mended_fix_whose_landing_failed_is_not_held_on_its_old_red() {
         assert!(said.contains("couldn't land"), "{said}\n{}", r.story());
         assert!(!said.contains("`npm test` failed on it"), "{said}");
         assert_eq!(row["red_redrives"], json!(1), "{}", r.story());
+        assert_eq!(row["status"], "awaiting_ci", "{}", r.story());
+        // GitHub takes it again: that one try lands what was kept.
+        r.git.lock().unwrap().refuses = None;
+        r.go_on(8).await;
+        let on = r.git.lock().unwrap().read(BRANCH, CART);
+        assert_eq!(on.as_deref(), Some(MENDED), "never landed\n{}", r.story());
     });
 }
 

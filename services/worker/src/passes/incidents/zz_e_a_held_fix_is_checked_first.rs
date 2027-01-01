@@ -285,9 +285,18 @@ fn is_pushed_unasked(r: &Shop) {
     assert_eq!(on.as_deref(), Some(FIX));
 }
 
-/// The fix isn't on the pull request's branch. (That branch may still move:
-/// a run that ends makes its commits one, with the same files.)
+/// The fix isn't on the pull request's branch, and no push ever put it or
+/// anything else there. (That branch may still move: a run that ends makes its
+/// commits one, with the same files.)
 pub(super) fn not_on_the_pull_request(r: &Shop) {
+    let steps = r.steps.lock().unwrap().clone();
+    for s in &steps {
+        let Step::Push { head, message, .. } = s else {
+            continue;
+        };
+        let pushed = r.git.lock().unwrap().read(head, CART);
+        assert_eq!(pushed.as_deref(), Some(OLD), "{message:?} was pushed");
+    }
     let on = r.git.lock().unwrap().read(BRANCH, CART);
     assert_eq!(
         on.as_deref(),
