@@ -10843,6 +10843,65 @@ fn what_a_step_without_a_coder_finds_goes_to_the_coder() {
     });
 }
 
+/// The coder mends what made its tests red, and they can't run again in that
+/// step: a step of its own runs them, asks no coder, and lands the work. When
+/// they can't run there either, the work is held.
+#[test]
+fn mended_work_waits_for_its_red_tests() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    deep(|| async {
+        for runs in [true, false] {
+            let r = Replay::first_round_landed().await;
+            r.has_a_pull_request().await;
+            let path = "src/cart/summary.ts";
+            let branch = r.row()["branch"].as_str().unwrap().to_string();
+            let before = r.holds(&branch, path);
+            let mut next = r.a_step_after((path, SHORTER)).await;
+            next.review_body = "Say it shorter. `npm test` has to pass.".into();
+            let mended = format!("// Every line of the cart.\n{SHORTER}");
+            r.git.lock().unwrap().gives_source = true;
+            // Red once: the coder mends it, and no build gets the source after.
+            let red = Arc::new(AtomicBool::new(true));
+            let (git, coder, writes) = (r.git.clone(), r.coder.clone(), mended.clone());
+            r.aws.store.run_builds(move |_| {
+                if !red.swap(false, Ordering::SeqCst) {
+                    return (0, " Tests  3 passed (3)".into());
+                }
+                git.lock().unwrap().gives_source = false;
+                *coder.lock().unwrap() = vec![(path, writes.clone(), "Name every line".into())];
+                let said = format!("FAIL {RED_TEST}\n Tests  1 failed | 2 passed (3)");
+                (1, said)
+            });
+            let (from, called) = (r.aws.store.sent().len(), r.called());
+            crate::passes::feedback::run(&r.state, next).await.unwrap();
+            let story = r.whole_story();
+            assert!(r.was_asked(called, RED_TEST), "{story}");
+            assert_eq!(r.holds(&branch, path), before, "{story}");
+            let next = r.comes_back_since(from).expect("its tests run again");
+            assert!(!next.checks_only.is_empty(), "{story}");
+            assert!(next.checks_found.is_empty(), "{story}");
+            assert!(!next.checks_open.red.is_empty(), "{story}");
+
+            r.git.lock().unwrap().gives_source = runs;
+            let (from, asked, jobs) = (r.aws.store.sent().len(), r.coders(), r.sandbox_jobs());
+            crate::passes::feedback::run(&r.state, next).await.unwrap();
+            let (row, story) = (r.row(), r.whole_story());
+            assert_eq!(r.coders(), asked, "{story}");
+            assert_eq!(r.sandbox_jobs() > jobs, runs, "{story}");
+            if runs {
+                assert_eq!(r.holds(&branch, path), Some(mended), "{story}");
+                continue;
+            }
+            assert_eq!(r.holds(&branch, path), before, "{story}");
+            assert!(r.comes_back_since(from).is_none(), "{story}");
+            let left = &row["round_incomplete"];
+            assert_eq!(left["held"], json!(true), "{row:#}");
+            let why = left["reason"].to_string();
+            assert!(why.contains("were red and couldn't run again"), "{why}");
+        }
+    });
+}
+
 /// A right file whose brackets a count gets wrong lands, and its coder gets no
 /// turn to mend it.
 #[test]

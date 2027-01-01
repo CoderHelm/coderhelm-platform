@@ -1623,6 +1623,8 @@ Rules:
             &staged,
         )
         .await;
+        // The coder's turn to mend what it found was cut off or failed.
+        let mut cut_off = false;
         let (staged, last) = match first.retry_prompt() {
             // No coder is in this step: one goes on with it in the next.
             Some(found) if checks_only => {
@@ -1690,6 +1692,7 @@ Rules:
                 };
                 // Cut off or failed: what the coder said before is no proof
                 // that it mended what the check found.
+                cut_off = !mended;
                 if !mended {
                     let stepped = feedback_round.stepped(
                         &super::round::branch_head(
@@ -1737,6 +1740,18 @@ Rules:
             }
             None => (staged, first),
         };
+        // Its red tests had no time to run again on what the coder mended: a
+        // step of its own runs them, and lands the work or holds it.
+        if last.waits_for_its_tests() && !checks_only && !cut_off {
+            let mut next = msg.clone();
+            next.checks_open = last.open.clone();
+            let round = after_its_coder(&msg, &feedback_round);
+            if checks_next(state, &next, &round, &response, 5).await {
+                let line = "The tests were red before the last changes and couldn't run again in this step. CoderHelm runs them in the next one, without asking the model again.";
+                super::add_progress_note(state, &msg.team_id, &msg.run_id, line).await;
+                return Ok(());
+            }
+        }
         evidence_lines.extend(last.evidence.iter().cloned());
         held = last.hold.clone();
         if staged.is_empty() && held.is_empty() && wrote {
@@ -5568,6 +5583,43 @@ async fn back_to_the_coder(
 /// The most of what the checks found that goes to the next step.
 const MAX_FOUND: usize = 20_000;
 
+/// The round after a step whose work still has to be checked and landed.
+fn after_its_coder(
+    msg: &FeedbackMessage,
+    round: &common::run_round::Round,
+) -> common::run_round::Round {
+    let mut round = round.clone();
+    if msg.checks_only.trim().is_empty() {
+        // Its coder worked in this step: only the checks count from here on.
+        round.idle = 0;
+    }
+    round.stepped("")
+}
+
+/// The round's next step checks its work and lands it with the `account` its
+/// coder gave: no model is asked again. `false`: the round may not continue, or
+/// the step couldn't be sent.
+async fn checks_next(
+    state: &WorkerState,
+    msg: &FeedbackMessage,
+    round: &common::run_round::Round,
+    account: &str,
+    delay_seconds: i32,
+) -> bool {
+    if !round.may_continue() {
+        return false;
+    }
+    super::round::record(state, &msg.team_id, &msg.run_id, round).await;
+    let mut next = msg.clone();
+    next.round_attempt = round.attempt;
+    next.checks_only = match account.trim().is_empty() {
+        true => PLAIN_ACCOUNT.to_string(),
+        false => account.to_string(),
+    };
+    next.checks_found.clear();
+    send_delayed_feedback(state, &next, delay_seconds).await
+}
+
 /// What the round wrote can't be read, so nothing of it is checked or landed.
 /// It is read again in a step of its own, on the branch that keeps the work,
 /// with the account the coder gave: no model is asked again. A second read that
@@ -5581,22 +5633,9 @@ async fn left_unread(
     why: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (team, run_id) = (&msg.team_id, &msg.run_id);
-    let mut round = round.clone();
-    if msg.checks_only.trim().is_empty() {
-        // Its coder worked in this step: only the reads count from here on.
-        round.idle = 0;
-    }
-    let round = &round.stepped("");
-    if let Some(account) = account.filter(|_| round.may_continue()) {
-        super::round::record(state, team, run_id, round).await;
-        let mut next = msg.clone();
-        next.round_attempt = round.attempt;
-        next.checks_only = match account.trim().is_empty() {
-            true => PLAIN_ACCOUNT.to_string(),
-            false => account.to_string(),
-        };
-        next.checks_found.clear();
-        if send_delayed_feedback(state, &next, 60).await {
+    let round = &after_its_coder(msg, round);
+    if let Some(account) = account {
+        if checks_next(state, msg, round, account, 60).await {
             let line = format!(
                 "The round's changes on branch `{}` couldn't be read from GitHub. CoderHelm reads them again in a minute.",
                 round.wip_branch

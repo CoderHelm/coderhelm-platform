@@ -2104,8 +2104,8 @@ pub struct ChecksOpen {
     /// A file that isn't text changed, no comment asked for it, and it
     /// wasn't judged again since.
     pub beyond: bool,
-    /// Files that no longer parse since the checks took hunks out of them, and
-    /// the problem.
+    /// Files that no longer parse since the checks took hunks out of them,
+    /// each with a mark of its text then.
     pub cut: Vec<(String, String)>,
     /// Files the coder was told look off, each with a mark of its text then.
     pub asked: Vec<(String, String)>,

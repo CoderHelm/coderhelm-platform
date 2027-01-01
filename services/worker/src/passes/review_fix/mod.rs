@@ -344,9 +344,17 @@ pub struct Check {
     pub open: ChecksOpen,
     /// The hunks couldn't be compared with the comments.
     scope_unread: bool,
+    /// Held because the tests were red before and couldn't run again.
+    unproven: bool,
 }
 
 impl Check {
+    /// Whether nothing holds the round but tests that were red before and
+    /// couldn't run again: a step with time for them decides.
+    pub fn waits_for_its_tests(&self) -> bool {
+        self.unproven && self.hold.len() == 1
+    }
+
     /// The message for the agent's one fix-up turn, when there is anything.
     pub fn retry_prompt(&self) -> Option<String> {
         if self.findings.is_empty() {
@@ -424,6 +432,11 @@ struct LooksOff {
     mark: String,
 }
 
+/// Tells a file's text from any other.
+fn mark(path: &str, text: &str) -> String {
+    suite::state_tag(&[(path.to_string(), Some(text.to_string()))])
+}
+
 /// Whether the files the round leaves still parse. A data file is read by its
 /// own parser, and one the checks themselves broke is known: those go back to
 /// the coder, and the last check holds them. For any other code file brackets
@@ -452,16 +465,17 @@ fn parses_step(staged: &Staged, last: bool, before: &ChecksOpen, out: &mut Check
             // Said by the scope check, which took the hunks out just now.
             continue;
         }
-        let ours = (path.clone(), problem.clone());
+        // One the coder wrote since is the coder's.
+        let ours = (path.clone(), mark(path, now));
         let cut = before.cut.contains(&ours);
         if cut {
-            out.open.cut.push(ours);
+            out.open.cut.push(ours.clone());
         }
         if !cut && !super::syntax_check::is_data_file(path) {
             looks_off.push(LooksOff {
                 path: path.clone(),
                 problem,
-                mark: suite::state_tag(&[(path.clone(), Some(now.clone()))]),
+                mark: ours.1,
             });
             continue;
         }
@@ -518,8 +532,11 @@ fn still_open(last: bool, before: &ChecksOpen, out: &mut Check) {
         Some(suite::Outcome::Passed { .. } | suite::Outcome::Failed { .. })
     );
     if decides && !ran && !before.red.is_empty() {
-        out.hold
-            .push(format!("{}. It couldn't run again after that", before.red));
+        out.unproven = true;
+        out.hold.push(format!(
+            "the tests were red and couldn't run again ({})",
+            before.red
+        ));
     }
     if out.scope_unread && before.beyond {
         out.open.beyond = true;
@@ -761,7 +778,8 @@ async fn scope_step(
                      again with only what the comments asked for.",
                     reverted.join("; ")
                 ));
-                out.open.cut.push((path, problem));
+                let left = mark(&path, &now);
+                out.open.cut.push((path, left));
             }
         }
     }
@@ -1763,16 +1781,22 @@ mod tests {
     }
 
     /// A data file that no longer parses goes back to the coder, and the last
-    /// check holds it. So does a code file the checks broke, while it is broken
-    /// the same way.
+    /// check holds it. So does a code file the checks broke, until the coder
+    /// writes it.
     #[test]
     fn a_file_that_no_longer_parses_never_lands() {
         let (was, now) = ("export const a = () => {};\n", "export const a = () => {\n");
-        let problem = broken_by_the_cut("src/a.ts", Some(was), Some(was), now).unwrap();
+        assert!(broken_by_the_cut("src/a.ts", Some(was), Some(was), now).is_some());
         let cut = ChecksOpen {
-            cut: vec![("src/a.ts".into(), problem)],
+            cut: vec![("src/a.ts".into(), mark("src/a.ts", now))],
             ..Default::default()
         };
+        let staged = Staged::new();
+        let theirs = format!("{now}// Written again.\n");
+        staged.write("src/a.ts", Some(was.into()), Some(theirs));
+        let mut out = Check::default();
+        assert_eq!(parses_step(&staged, true, &cut, &mut out).len(), 1);
+        assert!(out.hold.is_empty() && out.open.cut.is_empty(), "{out:?}");
         let data = ("src/a.json", "{}\n", "{\n", ChecksOpen::default());
         for (path, was, now, before) in [data, ("src/a.ts", was, now, cut)] {
             let staged = Staged::new();
@@ -1872,10 +1896,19 @@ mod tests {
             let then = after(not_run(), last, &first.open);
             assert_eq!(then.hold.len(), 1, "{then:?}");
             assert_eq!(then.open.red, first.open.red);
+            assert!(then.waits_for_its_tests());
             assert!(after(not_run(), last, &none).hold.is_empty());
         }
         // Said once when it is red again.
-        assert_eq!(after(red(), true, &first.open).hold.len(), 1);
+        let again = after(red(), true, &first.open);
+        assert_eq!(again.hold.len(), 1);
+        assert!(!again.waits_for_its_tests());
+        // Something else holds it too.
+        let mut two = Check::default();
+        two.hold.push("`src/a.json` no longer parses".into());
+        still_open(true, &first.open, &mut two);
+        assert_eq!(two.hold.len(), 2);
+        assert!(!two.waits_for_its_tests());
     }
 
     #[test]
