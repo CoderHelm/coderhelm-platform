@@ -391,7 +391,9 @@ async fn a_round_that_was_not_queued_leaves_the_run_as_it_was() {
     assert_eq!(w.field(RUN, "status").await, "failed");
     assert_eq!(w.field(RUN, "current_pass").await, "implement");
     assert_eq!(w.field(RUN, "error_message").await, "The build broke.");
-    assert_eq!(w.field(RUN, "status_run_id").await, format!("failed#{RUN}"));
+    let listed = w.field(RUN, "status_run_id").await;
+    let as_it_was = common::run_ending::restored_sri("failed", RUN);
+    assert_eq!(Ok(&listed), as_it_was.as_s());
     w.f.store.works_again();
     let said = say().await.unwrap_or_else(|(s, v)| panic!("{s} {}", v.0));
     assert!(said.said.contains("starts a round"), "{}", said.said);
