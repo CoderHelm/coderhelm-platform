@@ -1856,7 +1856,11 @@ pub(crate) mod tests {
     fn what_the_runs_repository_left_out_is_named_for_the_person() {
         let _h = home::testenv::home("handleftout");
         home::ensure().unwrap();
-        let (wt, base) = mine("run_7");
+        // Still the run's: nothing is taken out of a copy that is a person's.
+        let clone = home::clone_dir("larkspur/shop");
+        let base = repo(&clone);
+        let wt = home::work_dir().join("run_7");
+        git::add_worktree(&clone, &wt, "coderhelm/run_7", &base).unwrap();
         let app = wt.join("app");
         // Made elsewhere: git in a copy only knows the copy.
         let made = home::root().join("elsewhere/app");
