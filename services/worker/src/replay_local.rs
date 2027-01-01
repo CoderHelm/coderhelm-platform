@@ -3726,6 +3726,15 @@ fn comment_on(r: &Replay, id: u64) -> common::messages::FeedbackMessage {
     .unwrap()
 }
 
+/// The last step of a comment's round: its coder is done and `said` what it
+/// did.
+fn last_step(r: &Replay, said: &str) -> common::messages::FeedbackMessage {
+    let mut step = serde_json::to_value(comment_on(r, 2)).unwrap();
+    step["round_attempt"] = json!(1);
+    step["checks_only"] = json!(said);
+    serde_json::from_value(step).unwrap()
+}
+
 /// The comments sent on since the queue held `from` messages.
 fn reviews_sent(r: &Replay, from: usize) -> Vec<u64> {
     r.aws.store.sent()[from..]
@@ -9335,7 +9344,15 @@ impl Replay {
         );
         let provider = provider.await.unwrap();
         let plan = crate::passes::run_plan_files(&self.state, &msg).await;
-        let plan = plan.expect("the run's plan");
+        let mut plan = plan.expect("the run's plan");
+        // Production needs nothing beyond this pull request, and the plan
+        // says so.
+        let whole = crate::passes::fix_location::EndToEndStep {
+            step: "The cart summary shows the gift note".into(),
+            by: "this_pr".into(),
+            ..Default::default()
+        };
+        plan.fix.as_mut().expect("its decision").end_to_end = vec![whole];
         let ledger = run_guard::LedgerCell::new("fernway/shop", Default::default());
         ledger.update(|l| l.proof.rounds = proof::MAX_FIX_ROUNDS);
         let files = crate::passes::FileCache::default();
@@ -9546,7 +9563,7 @@ fn a_late_look_leaves_a_comments_round_its_place() {
             let judged = r.judged();
             if changes {
                 // Its last step lands what it wrote.
-                let mut last = comment_on(&r, 2);
+                let mut last = last_step(&r, "Said it shorter.");
                 last.comments = vec![ReviewComment {
                     path: path.into(),
                     body: "Say it shorter".into(),
@@ -9555,8 +9572,6 @@ fn a_late_look_leaves_a_comments_round_its_place() {
                     author_type: "User".into(),
                     ..Default::default()
                 }];
-                last.round_attempt = 1;
-                last.checks_only = "Said it shorter.".into();
                 crate::passes::feedback::run(&r.state, last).await.unwrap();
                 let landed = r.holds(&branch, path);
                 assert_eq!(landed, Some(shorter), "{}", r.whole_story());
@@ -9568,9 +9583,7 @@ fn a_late_look_leaves_a_comments_round_its_place() {
                     g.refs.insert(format!("heads/{}", half.wip_branch), now);
                 }
                 let sent = r.aws.store.sent().len();
-                let mut last = comment_on(&r, 2);
-                last.round_attempt = 1;
-                last.checks_only = "It is as short as it can be.".into();
+                let last = last_step(&r, "It is as short as it can be.");
                 crate::passes::feedback::run(&r.state, last).await.unwrap();
                 let row = r.row();
                 assert!(row["round"].is_null(), "{row:#}");
@@ -10481,13 +10494,11 @@ fn a_comment_written_after_the_coder_stays_open() {
             author_type: "User".into(),
             ..Default::default()
         };
-        let mut last = comment_on(&r, 2);
+        let mut last = last_step(&r, "Said it shorter.");
         last.comments = vec![
             comment(31, "Say it shorter"),
             comment(32, "Round the total"),
         ];
-        last.round_attempt = 1;
-        last.checks_only = "Said it shorter.".into();
         crate::passes::feedback::run(&r.state, last).await.unwrap();
         let story = r.whole_story();
         let answered = |id: &str| {
@@ -13605,7 +13616,7 @@ fn a_round_that_waits_for_long_says_what_for() {
             let routed = r.a_comment_is_routed(9).await;
             r.aws.store.works_again();
             assert!(matches!(routed, Routed::Busy), "{}", r.whole_story());
-            let said = r.row().to_string();
+            let said = r.row()["progress_notes"].to_string();
             let said = said.matches("can't read yet whether a machine").count();
             assert_eq!(said, says, "{}", r.whole_story());
         }

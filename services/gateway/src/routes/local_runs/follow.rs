@@ -18,12 +18,12 @@ use common::local_runs::route::ONLINE_SECS;
 use common::local_runs::store::{action, Device, RunRecord, Work};
 use runner_api::machines::{
     Executor, FollowAction, FollowRequest, FollowUps, FollowView, PendingFollowUp, PersonSettings,
-    RouteReason, RunLocal,
+    RouteReason,
 };
 use runner_api::policy::{Fallback, FollowThrough, LocalRunsPolicy};
 use runner_api::ErrorCode;
 
-use super::{fail, now, ok, rfc, tables, unavailable, Shared};
+use super::{fail, now, rfc, tables, unavailable, Shared};
 use crate::models::Claims;
 use crate::AppState;
 
@@ -266,7 +266,7 @@ pub async fn for_run(
 /// and their own machine.
 #[utoipa::path(post, path = "/api/runs/{run_id}/local/follow-up", tag = "Local runs",
     params(("run_id" = String, Path)), request_body = FollowRequest,
-    responses((status = 200, body = RunLocal), (status = 403, body = runner_api::ErrorBody), (status = 409, body = runner_api::ErrorBody)))]
+    responses((status = 200, body = super::dash::RunLocalAnswer), (status = 403, body = runner_api::ErrorBody), (status = 409, body = runner_api::ErrorBody)))]
 pub async fn run_follow_up(
     State(state): State<Shared>,
     Extension(claims): Extension<Claims>,
@@ -428,10 +428,9 @@ pub async fn run_follow_up(
         &format!("follow-up {:?}", body.action),
     )
     .await;
-    match super::dash::run_view(&state, &claims, &team, &run_id).await {
-        Ok(v) => ok(v),
-        Err(r) => r,
-    }
+    // A run that only ever coded in the cloud takes the choice as well: the
+    // answer is the one its page reads.
+    super::dash::run_answer_response(&state, &claims, &run_id).await
 }
 
 #[cfg(test)]

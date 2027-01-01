@@ -520,8 +520,15 @@ pub fn stays(worktree: &Path) -> Result<Vec<Stays>, GitError> {
     };
     let mut out = Vec::new();
     let mut say = |at: &str, why| {
-        let at = at.to_string();
-        out.push(Stays { at, why });
+        // Once the files of a repository the run made are in the index, git
+        // finds one there both ways: it is said once.
+        let it = Stays {
+            at: at.to_string(),
+            why,
+        };
+        if !out.contains(&it) {
+            out.push(it);
+        }
     };
     for f in git::unreadable(worktree)? {
         say(&f, FILE);

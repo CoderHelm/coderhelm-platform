@@ -4615,7 +4615,7 @@ async fn goes_on_to_planned_work(state: &WorkerState, msg: &FeedbackMessage) -> 
 /// work it owes. False when it isn't so: it ended, or a machine or its person
 /// has it.
 pub(crate) async fn finish_without_change(state: &WorkerState, msg: &FeedbackMessage) -> bool {
-    use common::local_runs::store::{no_machine_values, NOT_TAKEN, NO_MACHINE, TAKEN};
+    use common::local_runs::store;
     if goes_on_to_planned_work(state, msg).await {
         return true;
     }
@@ -4633,11 +4633,17 @@ pub(crate) async fn finish_without_change(state: &WorkerState, msg: &FeedbackMes
             aws_sdk_dynamodb::types::AttributeValue::S(msg.run_id.clone()),
         )
         .update_expression("SET #s = :s, status_run_id = :sri, updated_at = :t")
-        .condition_expression(format!("#s = :running AND {NOT_TAKEN} AND {NO_MACHINE}"))
-        .set_expression_attribute_values(Some(
-            no_machine_values().map(|(k, v)| (k.to_string(), v)).into(),
+        .condition_expression(format!(
+            "#s = :running AND {} AND {}",
+            store::NOT_TAKEN,
+            store::NO_MACHINE
         ))
-        .expression_attribute_values(":taken", super::attr_s(TAKEN))
+        .set_expression_attribute_values(Some(
+            store::no_machine_values()
+                .map(|(k, v)| (k.to_string(), v))
+                .into(),
+        ))
+        .expression_attribute_values(":taken", super::attr_s(store::TAKEN))
         .expression_attribute_names("#s", "status")
         .run_status(
             ":s",

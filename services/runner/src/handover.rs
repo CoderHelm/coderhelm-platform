@@ -1858,7 +1858,10 @@ pub(crate) mod tests {
         home::ensure().unwrap();
         let (wt, base) = mine("run_7");
         let app = wt.join("app");
-        crate::copies::tests::repo(&app);
+        // Made elsewhere: git in a copy only knows the copy.
+        let made = home::root().join("elsewhere/app");
+        crate::copies::tests::repo(&made);
+        std::fs::rename(&made, &app).unwrap();
         std::fs::create_dir_all(app.join(".git/info")).unwrap();
         std::fs::write(app.join(".git/info/exclude"), "*.private\n").unwrap();
         for f in [".env", "a.private"] {

@@ -2067,6 +2067,8 @@ async fn the_next_round_on_my_machine_is_offered_and_taken() {
     t.set_run(TEAM, "RUN1", &team_work).await.unwrap();
     let (s, v) = choose().await;
     assert_eq!(s, StatusCode::OK, "{v}");
+    // No machine had the run: the answer is its page's, with where it codes.
+    assert_eq!(v["local"], false, "{v}");
     assert_eq!(chosen().await, "local_once");
     let none = [("local_follow_choice", text(""))];
     t.set_run(TEAM, "RUN1", &none).await.unwrap();

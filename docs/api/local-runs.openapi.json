@@ -2829,7 +2829,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/RunLocal"
+                  "$ref": "#/components/schemas/RunLocalAnswer"
                 }
               }
             }
