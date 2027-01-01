@@ -333,6 +333,10 @@ The causes were in the loop, not only in prompt wording:
    the diff brings back is never shown as out of scope; it is listed as not
    verified until it is taken out or moved in. `pr_body::defects` fails a body
    that asks an open product question.
+   What a person asked to have in the description stays at every rebuild, in
+   its own block (`common::asked_words`): up to eight short lines, marked as
+   added on request, until somebody asks to have a line changed or taken out.
+   The reply to them says what the description shows (`description::landed`).
    (`incidents::sm_description_of_the_head`)
 
 11. **A bug is reproduced before it is planned.**

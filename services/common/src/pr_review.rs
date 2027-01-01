@@ -232,8 +232,12 @@ pub fn review(body: &str) -> Reviewed {
     let mut out: Vec<String> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     let mut in_code = false;
+    // What a person asked for stays in its block, whatever else says it too:
+    // the other place is written again.
+    let mut asked = false;
     for l in body.lines() {
         let t = l.trim();
+        asked = t == crate::asked_words::START || (asked && t != crate::asked_words::END);
         if t.starts_with("```") || t.starts_with("~~~") {
             in_code = !in_code;
             out.push(l.to_string());
@@ -290,7 +294,7 @@ pub fn review(body: &str) -> Reviewed {
             }
             let n = norm(&line);
             if n.split_whitespace().count() >= 4 {
-                if seen.contains(&n) {
+                if !asked && seen.contains(&n) {
                     findings.push(Finding {
                         kind: Kind::Duplicate,
                         said: one_line(&line),
@@ -328,6 +332,19 @@ pub fn template_missing(body: &str, template: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Said elsewhere too, what a person asked for stays in its block.
+    #[test]
+    fn what_a_person_asked_for_is_never_the_second_copy() {
+        let mut asked = crate::asked_words::Asked::default();
+        asked.add("Ana starts it on Monday.");
+        let block = asked.block();
+        let said = "- Ana starts it on Monday.";
+        let r = review(&format!("## Changes\n\n{said}\n\n{block}\n\n{said}"));
+        assert!(r.body.contains(&block), "{}", r.body);
+        // After the block a second copy goes like any other.
+        assert_eq!(r.body.matches(said).count(), 2, "{}", r.body);
+    }
 
     #[test]
     fn a_running_check_is_never_a_result() {

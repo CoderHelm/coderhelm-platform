@@ -34,7 +34,8 @@ const FOLD_OPEN: &str = "<details><!-- fold -->";
 const FOLD_CLOSE: &str = "</details><!-- fold -->";
 
 /// The blocks of CoderHelm's that stay in sight: each exists only when
-/// something is wrong, or (`stack`) when another pull request goes first. A
+/// something is wrong, when a person asked for it (`asked`,
+/// [`crate::asked_words`]), or (`stack`) when another pull request goes first. A
 /// stack block can also hold the pull request as a draft
 /// (`worker::passes::stack::hold`), so it is never left out.
 const VISIBLE_BLOCKS: &[&str] = &[
@@ -44,6 +45,7 @@ const VISIBLE_BLOCKS: &[&str] = &[
     "objections",
     "open-findings",
     "unfinished",
+    "asked",
 ];
 
 /// CoderHelm's blocks that stay in the description, collapsed, under
@@ -693,6 +695,22 @@ mod tests {
                 assert_eq!(out.lines().nth(i + 1), Some(""), "{out}");
             }
         }
+    }
+
+    #[test]
+    fn what_a_person_asked_for_stays_in_sight() {
+        use crate::asked_words::{Asked, LABEL};
+        let mut asked = Asked::default();
+        asked.add("Ana starts it on Monday.");
+        let body = body().replace(
+            "\n\n## Risk\n",
+            &format!("\n\n{}\n\n## Risk\n", asked.block()),
+        );
+        let out = layout(&body);
+        let said = format!("{LABEL}\n- Ana starts it on Monday.");
+        assert!(visible(&out).contains(&said), "{out}");
+        assert!(out.find("coderhelm:lead") < out.find(LABEL), "{out}");
+        assert_eq!(layout(&out), out);
     }
 
     #[test]
