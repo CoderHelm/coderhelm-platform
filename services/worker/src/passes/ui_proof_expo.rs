@@ -188,8 +188,16 @@ fn early_mark(head: &str) -> String {
 
 /// What a claim writes, the value it compares the one kept with (`:c`), and
 /// how. A lease that ran out is a proof that was cut off, so its head is
-/// free whatever is kept.
-fn claim_rule(msg: &ExpoProofMessage, head: &str, minute: i64) -> (String, String, String) {
+/// free whatever is kept. So is a head tried before whose run still keeps no
+/// settled proof of it (`open`): the change couldn't be read then, or the
+/// proof is required since. Not while it waits for its update, which has its
+/// own tries.
+fn claim_rule(
+    msg: &ExpoProofMessage,
+    head: &str,
+    minute: i64,
+    open: Option<&str>,
+) -> (String, String, String) {
     let (value, compared, free) = if msg.missed > 0 {
         // Only while the head still waits for its update: a proof asked for
         // since may have found it.
@@ -205,8 +213,31 @@ fn claim_rule(msg: &ExpoProofMessage, head: &str, minute: i64) -> (String, Strin
             "(attribute_not_exists(#f) OR NOT begins_with(#f, :c) OR #f = :early)",
         )
     };
+    let free = match open {
+        Some(open) if msg.missed == 0 && !msg.asked => {
+            format!("({free} OR (#f <> :missing AND {open}))")
+        }
+        _ => free.to_string(),
+    };
     let cond = format!("(attribute_not_exists(#l) AND {free}) OR #l < :now");
     (value, compared, cond)
+}
+
+/// What a claim compares to take a head again that its run keeps no settled
+/// proof of: the run's proof is still the one read, so a proof made since
+/// isn't made twice. `None` for a settled head, and for a person's pull
+/// request, which has no run that keeps one.
+fn still_open(c: &Candidate, head: &str) -> Option<&'static str> {
+    if c.run_id.is_empty()
+        || State::from_json(&c.ui_proof).is_some_and(|s| s.settled_on_simulator(head))
+    {
+        return None;
+    }
+    Some(if c.ui_proof.is_empty() {
+        "attribute_not_exists(#u)"
+    } else {
+        "#u = :u"
+    })
 }
 
 /// An update of the record that keeps the pull request's claim: the run's,
@@ -236,14 +267,21 @@ fn claim_record(
 /// messages never have two simulators running.
 async fn claim(state: &WorkerState, c: &Candidate, head: &str, msg: &ExpoProofMessage) -> Claim {
     let now = chrono::Utc::now().timestamp();
-    let (value, compared, cond) = claim_rule(msg, head, now / 60);
-    let update = claim_record(state, c);
-    // Given only where the rule reads it: a value nothing reads is refused.
-    let update = if cond.contains(":early") {
-        update.expression_attribute_values(":early", attr_s(&early_mark(head)))
-    } else {
-        update
-    };
+    let (value, compared, cond) = claim_rule(msg, head, now / 60, still_open(c, head));
+    let mut update = claim_record(state, c);
+    // Given only where the rule reads them: one nothing reads is refused.
+    if cond.contains("#u") {
+        update = update.expression_attribute_names("#u", ui::FIELD);
+    }
+    for (name, v) in [
+        (":early", early_mark(head)),
+        (":missing", missing_mark(head)),
+        (":u", c.ui_proof.clone()),
+    ] {
+        if cond.contains(name) {
+            update = update.expression_attribute_values(name, attr_s(&v));
+        }
+    }
     write_claim(c, update, (value, compared, cond), now).await
 }
 
@@ -1043,18 +1081,65 @@ mod tests {
         assert_eq!((again.asked, again.waited), (false, 1));
         // Every claim waits for the one running, unless it was cut off.
         for m in [&label, &again, &missing_again(&label).unwrap()] {
-            let (_, _, cond) = claim_rule(m, "abc", 5);
+            let (_, _, cond) = claim_rule(m, "abc", 5, None);
             assert!(cond.starts_with("(attribute_not_exists(#l) AND "), "{cond}");
             assert!(cond.ends_with(") OR #l < :now"), "{cond}");
         }
-        let (value, compared, cond) = claim_rule(&label, "abc", 5);
+        let (value, compared, cond) = claim_rule(&label, "abc", 5, None);
         assert_eq!((value.as_str(), compared.as_str()), ("abc@5", "abc@5"));
         assert!(cond.contains("#f <> :c"));
-        let (_, compared, cond) = claim_rule(&again, "abc", 6);
+        let (_, compared, cond) = claim_rule(&again, "abc", 6, None);
         assert!(compared == "abc" && cond.contains("NOT begins_with(#f, :c)"));
         // One early try stands in no one's way once the checks are done.
         assert!(cond.contains("#f = :early") && early_mark("abc").starts_with("abc"));
         const { assert!(expo::LEASE_SECS as u64 > DEADLINE_SECS + 60) };
+    }
+
+    /// "Required" turned on after the change was read as touching no screen,
+    /// or a map that couldn't be read: the watch's next message makes the
+    /// proof, though the head was claimed before.
+    #[test]
+    fn a_head_tried_before_is_claimed_again_while_its_run_keeps_no_proof_of_it() {
+        let mut c = Candidate {
+            run_id: "r1".into(),
+            ..Default::default()
+        };
+        assert_eq!(still_open(&c, "abc"), Some("attribute_not_exists(#u)"));
+        let mut st = State {
+            head: "abc".into(),
+            reader: ui::READER,
+            app: true,
+            why: "no screen changed".into(),
+            ..Default::default()
+        };
+        c.ui_proof = st.to_json();
+        assert_eq!(still_open(&c, "abc"), None);
+        assert_eq!(still_open(&c, "def"), Some("#u = :u"));
+        // As the setting turned on leaves it.
+        st.required = false;
+        let now_required = st.resettled(true, 5).expect("read again");
+        assert!(
+            !now_required.settled_on_simulator("abc"),
+            "{now_required:?}"
+        );
+        c.ui_proof = now_required.to_json();
+        let open = still_open(&c, "abc");
+        assert_eq!(open, Some("#u = :u"));
+        let watch = ExpoProofMessage::default();
+        let (_, _, cond) = claim_rule(&watch, "abc", 5, open);
+        assert!(cond.contains("OR (#f <> :missing AND #u = :u)"), "{cond}");
+        // One at a time still, and the other messages keep their own rule.
+        assert!(cond.starts_with("(attribute_not_exists(#l) AND ("));
+        let asked = ExpoProofMessage {
+            asked: true,
+            ..Default::default()
+        };
+        for m in [&asked, &missing_again(&watch).unwrap()] {
+            assert_eq!(claim_rule(m, "abc", 5, open), claim_rule(m, "abc", 5, None));
+        }
+        // No run keeps a person's.
+        c.run_id.clear();
+        assert_eq!(still_open(&c, "abc"), None);
     }
 
     #[test]
@@ -1066,7 +1151,7 @@ mod tests {
         assert_eq!(missing_again(&m), None);
         // Only while it still waits: not over a proof made since, and the
         // watch never starts one beside it.
-        let (value, compared, cond) = claim_rule(&m, "abc", 5);
+        let (value, compared, cond) = claim_rule(&m, "abc", 5, None);
         assert_eq!((value.as_str(), compared.as_str()), ("abc", "abc@missing"));
         assert!(cond.contains("#f = :c"));
         assert!(missing_mark("abc").starts_with("abc"));
