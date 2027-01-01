@@ -204,7 +204,7 @@ fn branch(pr: &serde_json::Value, end: &str) -> String {
 }
 
 /// The pull requests read for one: itself and every other whose work came into
-/// it. Each is two requests to GitHub or a few more, and a gate looks up to 60
+/// it. Each is two requests to GitHub or a few more, and a gate looks about 40
 /// times an hour, of the 5,000 requests GitHub allows in one.
 const MOST_FOLLOWED: usize = 30;
 
@@ -391,7 +391,7 @@ pub(crate) async fn check(
     // The repository's CI decides the rest: `await_merge` comes here only
     // with no check red or running, and `ci_passed` says one of them passed.
     let there = match rec {
-        Some(r) => super::machine_checks::load_in(state, team, &r.run_id, &full).await,
+        Some(r) => super::machine_checks::read_in(state, team, &r.run_id, &full).await?,
         None => None,
     };
     let outside = |failed: bool| -> Vec<String> {

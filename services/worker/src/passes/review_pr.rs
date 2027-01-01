@@ -7627,6 +7627,18 @@ pub(crate) async fn lookup_run_by_pr(
     name: &str,
     pr_number: u64,
 ) -> Option<String> {
+    let run = run_by_pr(state, team_id, owner, name, pr_number).await;
+    run.ok().flatten()
+}
+
+/// [`lookup_run_by_pr`], with a read that failed as an error.
+pub(crate) async fn run_by_pr(
+    state: &WorkerState,
+    team_id: &str,
+    owner: &str,
+    name: &str,
+    pr_number: u64,
+) -> Result<Option<String>, String> {
     let team_repo = format!("{team_id}#{owner}/{name}");
     // Limit applies before the filter: page through until a match or the end.
     let query = state
@@ -7640,10 +7652,7 @@ pub(crate) async fn lookup_run_by_pr(
         .expression_attribute_values(":pn", attr_n(pr_number))
         .scan_index_forward(false)
         .limit(50);
-    common::paged::query_first_match(query, common::paged::run_id_of)
-        .await
-        .ok()
-        .flatten()
+    common::paged::query_first_match(query, common::paged::run_id_of).await
 }
 
 /// A person asked for this job: a question, a reply, a re-review ask or

@@ -1907,6 +1907,8 @@ Rules:
             fix_pushed,
         )
         .await
+        .ok()
+        .flatten()
     };
     // What the failing-test rules refuse in the pushed change is said on
     // the PR (the ready check keeps it a draft), unless the requester asked

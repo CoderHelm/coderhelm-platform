@@ -602,6 +602,28 @@ impl Ctx<'_> {
         )
     }
 
+    /// Has the worker take a stopped pull request out of the merge queue, when
+    /// the gate put it there.
+    async fn look_after_stop(&self, run_id: &str, pr: &PrRef) {
+        let (db, config) = (&self.state.dynamo, &self.state.config);
+        let (table, team) = (&config.settings_table_name, self.team_id);
+        let look =
+            merge_gate::look_after_stop(db, table, team, &pr.owner, &pr.repo, pr.number).await;
+        let look = match look {
+            Ok(Some(look)) => crate::models::WorkerMessage::AwaitMerge(look),
+            Ok(None) => return,
+            Err(e) => {
+                warn!(run_id, pr = pr.number, error = %e, "close: could not read whether the pull request is queued to merge");
+                return;
+            }
+        };
+        let sent =
+            super::github_webhook::send_to_queue(self.state, &config.ticket_queue_url, &look).await;
+        if let Err(status) = sent {
+            warn!(run_id, pr = pr.number, %status, "close: the look at the merge queue wasn't sent");
+        }
+    }
+
     async fn after_close(&self, run_id: &str, steps: &CloseSteps) -> CloseResult {
         info!(run_id, from = %steps.from, close_pr = self.close_pr, "Run closed by a person");
         common::decision_log::on_run_acted(
@@ -645,6 +667,7 @@ impl Ctx<'_> {
             {
                 warn!(run_id, pr = pr.number, error = %e, "close: could not stop auto-merge");
             }
+            self.look_after_stop(run_id, pr).await;
         }
         if !steps.close_prs.is_empty() {
             let installation_id = if steps.installation_id > 0 {

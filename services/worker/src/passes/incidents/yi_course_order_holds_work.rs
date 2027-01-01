@@ -463,10 +463,7 @@ fn a_wait_that_could_not_be_written_is_no_wait_and_the_run_starts() {
 #[test]
 fn a_pull_requests_run_is_looked_for_page_by_page() {
     // A filter applies after a page's limit: the run is read until it is found.
-    let f = ORDER_GATE
-        .split("async fn run_ticket_of_pr(")
-        .nth(1)
-        .unwrap();
+    let f = ORDER_GATE.split("async fn ticket_opened(").nth(1).unwrap();
     let f = f.split("pub async fn merge_hold(").next().unwrap();
     assert!(f.contains("set_exclusive_start_key("));
     assert!(f.contains("last_evaluated_key()"));

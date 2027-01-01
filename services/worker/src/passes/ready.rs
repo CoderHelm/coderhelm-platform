@@ -1554,6 +1554,8 @@ async fn gather(ctx: &Ctx<'_>) -> Result<Facts, Refused> {
             true,
         )
         .await
+        .ok()
+        .flatten()
         .map(|r| r.blocking)
         .unwrap_or_default();
         f.test_fix = match super::test_fix::ready_gate(

@@ -223,7 +223,8 @@ async fn ci_summary(
     sha: &str,
 ) -> Result<CheckSummary, BoxError> {
     let runs = github.list_check_runs_for_ref(owner, repo, sha).await?;
-    let runs = runs["check_runs"].as_array().cloned().unwrap_or_default();
+    let runs = runs["check_runs"].as_array().cloned();
+    let runs = runs.ok_or("GitHub's list of checks couldn't be read")?;
     let mut summary = classify_check_runs(&runs);
     // Without the statuses permission the check runs alone decide.
     if let Some(status) = github.commit_statuses(owner, repo, sha).await? {
@@ -843,10 +844,13 @@ fn code_list(names: &[String]) -> String {
     out
 }
 
-/// Pure: the status comment body: one bold line with the overall state, the
-/// checklist, any note, then the commit and branch in small print. No
+/// Pure: the status comment body: one bold line with the overall state,
+/// any note, the checklist, then the commit and branch in small print. No
 /// timestamps, so an unchanged state renders byte-identically and the comment
 /// is not rewritten.
+///
+/// A comment holds a few lines and is cut after them (`common::comment_style`):
+/// the note and what is still open come first.
 pub(crate) fn render_status(
     head: &str,
     base: &str,
@@ -862,11 +866,12 @@ pub(crate) fn render_status(
         ""
     };
     let mut body = format!("{STATUS_MARKER}\n**Auto-merge**{state}\n\n");
-    for (mark, line) in lines {
-        body.push_str(&format!("- {} {line}\n", mark.icon()));
-    }
     if let Some(note) = note {
-        body.push_str(&format!("\n{note}\n"));
+        body.push_str(&format!("{note}\n\n"));
+    }
+    let (done, open): (Vec<_>, Vec<_>) = lines.iter().partition(|(m, _)| *m == Mark::Done);
+    for (mark, line) in open.into_iter().chain(done) {
+        body.push_str(&format!("- {} {line}\n", mark.icon()));
     }
     body.push_str(&format!(
         "{FOOTER_START}Commit {} into {base}. Merges on its own once every item is done.",
@@ -904,6 +909,10 @@ pub(crate) fn render_stopped(
         common::merge_gate::ICON_BLOCKED,
     ];
     let mut body = format!("{STATUS_MARKER}\n**Auto-merge** · stopped\n\n");
+    body.push_str(&format!(
+        "Auto-merge stopped by {who} · re-arm: comment `{}` or [open in CoderHelm]({rearm_url})\n\n",
+        common::merge_gate::RESUME_COMMAND
+    ));
     if same_commit {
         for line in last_body.lines() {
             let t = line.trim();
@@ -917,19 +926,15 @@ pub(crate) fn render_stopped(
         body.push('\n');
     }
     body.push_str(&format!(
-        "Auto-merge stopped by {who} · re-arm: comment `{}` or [open in CoderHelm]({rearm_url})\n",
-        common::merge_gate::RESUME_COMMAND
-    ));
-    body.push_str(&format!(
         "{FOOTER_START}Commit {} into {base}. Won't merge until someone re-arms it.",
         short(head)
     ));
     body
 }
 
-/// Pure: the last status body with `note` added above the small print (used
+/// Pure: the last status body with `note` added under its first line (used
 /// when the gate pauses, so the checklist of what it was waiting on stays
-/// visible).
+/// visible, and never pushes the note out of a comment that is cut).
 fn with_note(
     last_body: &str,
     head: &str,
@@ -943,7 +948,8 @@ fn with_note(
     match footer_at {
         Some(i) if last_body.starts_with(STATUS_MARKER) => {
             let (main, footer) = last_body.split_at(i);
-            format!("{}\n\n{note}\n{footer}", main.trim_end())
+            let (title, list) = main.trim_end().split_once("\n\n").unwrap_or((main, ""));
+            format!("{}\n\n{note}\n\n{list}\n{footer}", title.trim_end())
         }
         _ => render_status(head, base, &[], Some(note), stop_url),
     }
@@ -992,6 +998,9 @@ struct GateRecord {
     /// The head CoderHelm was about to add there: known also when the answer
     /// couldn't be written down.
     queue_asked: String,
+    /// Whether this look at the gate found nothing against the merge, so what
+    /// is in the merge queue stays there. Not stored.
+    stays_queued: bool,
     /// When CoderHelm last merged the base into the branch (epoch seconds).
     base_merge_at: Option<i64>,
     /// The last judgment of a moved base (`base_change::judge_base`): the
@@ -1045,6 +1054,7 @@ async fn load_record(state: &WorkerState, msg: &AwaitMergeMessage) -> Result<Gat
         last_touched: common::merge_gate::last_touched(item),
         queue_head: text(item, "queue_head"),
         queue_asked: text(item, "queue_asked"),
+        stays_queued: false,
         base_merge_at: num(item, "base_merge_at"),
         base_judged: text(item, "base_judged"),
         base_judged_reach: text(item, "base_judged_reach"),
@@ -1394,7 +1404,20 @@ pub async fn run(state: &WorkerState, mut msg: AwaitMergeMessage) -> Result<(), 
         record.armed_at = now;
     }
 
-    match evaluate(state, &github, &msg, &mut record, now).await {
+    let mut found = evaluate(state, &github, &msg, &mut record, now).await;
+    // GitHub merges what is queued whatever the gate says now. Something that
+    // couldn't be read once is looked at a second time first.
+    if !record.stays_queued && (found.is_ok() || msg.error_retries > 0) {
+        match leaves_queue(state, &github, &msg, &mut record).await {
+            Ok(true) => say_left_queue(state, &github, &msg, &mut record).await,
+            Ok(false) => {}
+            Err(e) => {
+                warn!(pr = msg.pr_number, error = %e, "await-merge: could not take it out of the merge queue — will retry");
+                found = found.and(Err(e));
+            }
+        }
+    }
+    match found {
         Ok(Next::Stop) => {}
         Ok(Next::Recheck) => {
             msg.error_retries = 0;
@@ -1464,7 +1487,8 @@ pub(crate) fn wake_on_current_head(pr: &serde_json::Value, head: &str) -> bool {
 }
 
 /// Say on the PR that a person stopped the gate, and keep its state
-/// `stopped` (only while the stop stands and the PR isn't merged).
+/// `stopped` (only while the stop stands and the PR isn't merged). What is in
+/// the merge queue leaves it; when that fails, it is tried again.
 async fn show_stopped(
     state: &WorkerState,
     github: &GitHubClient,
@@ -1499,9 +1523,14 @@ async fn show_stopped(
         }
         warn!(pr = msg.pr_number, error = %e, "await-merge: could not record the stop");
     }
+    let left = leaves_queue(state, github, msg, record).await;
     let who = common::merge_gate::public_name(&stop.by, stop.is_login);
+    let last = match left {
+        Ok(true) => left_queue(&record.status_body, &msg.base_branch),
+        _ => record.status_body.clone(),
+    };
     let body = render_stopped(
-        &record.status_body,
+        &last,
         &msg.head_sha,
         &msg.base_branch,
         &who,
@@ -1511,14 +1540,21 @@ async fn show_stopped(
     let mut unbound = msg.clone();
     unbound.chain_id.clear();
     publish_status(state, github, &unbound, record, &body).await;
+    if let Err(e) = left {
+        warn!(pr = msg.pr_number, error = %e, "await-merge: stopped, but still in the merge queue — retrying");
+        retry_after_error(state, msg, None, &e.to_string()).await;
+    }
 }
 
 /// Right before merging: is this tick's chain still the current one, and
 /// not stopped? A stop moves the record to a new chain, so this catches one
 /// that landed while the gate was reading CI.
 async fn still_armed(state: &WorkerState, msg: &AwaitMergeMessage) -> Result<bool, BoxError> {
-    let r = load_record(state, msg).await?;
-    Ok(tick(&msg.chain_id, &r.chain_id, r.stopped.is_some()) == Tick::Continue)
+    Ok(is_armed(msg, &load_record(state, msg).await?))
+}
+
+fn is_armed(msg: &AwaitMergeMessage, now: &GateRecord) -> bool {
+    tick(&msg.chain_id, &now.chain_id, now.stopped.is_some()) == Tick::Continue
 }
 
 /// Requeue after an error on the shared requeue schedule. Errors never end
@@ -1631,10 +1667,11 @@ async fn evaluate(
 
     if pr["state"].as_str() != Some("open") {
         info!(pr = msg.pr_number, "PR not open — stop await-merge");
+        record.stays_queued = true;
         // Another tick of this gate merged it (two wakes at once), or the
         // merge queue CoderHelm added this head to: the record says merged,
         // never "by hand".
-        let queued = !record.queue_head.is_empty() && record.queue_head == msg.head_sha;
+        let queued = queued_here(record, &msg.head_sha);
         let by_coderhelm = pr["merged"].as_bool() == Some(true)
             && (queued
                 || pr["merged_by"]["login"]
@@ -1686,6 +1723,8 @@ async fn evaluate(
             current = cur_head,
             "head moved — stop await-merge (the review of the new commit re-arms)"
         );
+        // GitHub took the earlier commit out itself.
+        record.stays_queued = true;
         set_state(state, msg, STATE_HEAD_MOVED, cur_head).await;
         if watched && !record.status_body.is_empty() {
             let note = format!(
@@ -1942,6 +1981,7 @@ async fn evaluate(
             decision.lines.extend(lines.map(|l| (Mark::Waiting, l)));
         }
     }
+    let mut people = false;
     // A follow-up working on (or waiting for) the person's machine: the
     // status says so, and nothing merges before its round lands.
     if let Some(line) = super::local_run::fix_route::merge_status_line(
@@ -1951,26 +1991,30 @@ async fn evaluate(
         repo,
         msg.pr_number,
     )
-    .await
+    .await?
     {
         if decision.action == Action::Merge {
             decision.action = Action::WaitForPeople;
         }
+        people = true;
         decision.lines.push((Mark::Waiting, line));
+    }
+    people |= decision.action == Action::WaitForPeople;
+    // Its checks run again or failed after it was queued. That alone is the
+    // queue's to judge; a missing approval is not.
+    if !people && decision.action != Action::Merge && queued_here(record, &msg.head_sha) {
+        // `true`: it stays queued also while none of its checks has passed.
+        let (said, why) = a_machines_work(state, github, msg, true).await?;
+        if let Some(line) = said.waits {
+            people = true;
+            let lines = why.into_iter().chain([line]);
+            decision.lines.extend(lines.map(|l| (Mark::Waiting, l)));
+        }
     }
     // GitHub would merge what is queued all the same.
-    if decision.action == Action::WaitForPeople
-        && leaves_queue(state, github, msg, record, &pr).await?
-    {
-        let base = &msg.base_branch;
-        let line = format!("Taken out of `{base}`'s merge queue until nothing here is open");
-        decision.lines.push((Mark::Waiting, line));
-    }
-    // A comment holds a few lines and is cut after them
-    // (`common::comment_style`): what is still open comes first.
-    if decision.action == Action::WaitForPeople {
-        decision.lines.sort_by_key(|(m, _)| *m == Mark::Done);
-    }
+    let left = people && leaves_queue(state, github, msg, record).await?;
+    // `merge` has more to ask first.
+    record.stays_queued = !people && decision.action != Action::Merge;
     // What the gate waits on, for the run page: the first item not done.
     let detail = decision
         .lines
@@ -1979,6 +2023,10 @@ async fn evaluate(
         .or(decision.lines.last())
         .map(|(_, l)| l.clone())
         .unwrap_or_default();
+    if left {
+        let line = left_queue_line(&msg.base_branch);
+        decision.lines.insert(0, (Mark::Waiting, line));
+    }
     let status = render_status(
         &msg.head_sha,
         &msg.base_branch,
@@ -2032,11 +2080,15 @@ async fn evaluate(
             Ok(Next::Stop)
         }
         Action::Merge => {
-            if !still_armed(state, msg).await? {
+            let is = load_record(state, msg).await?;
+            if !is_armed(msg, &is) {
                 info!(
                     pr = msg.pr_number,
                     "await-merge: stopped or re-armed while reading CI — not merging"
                 );
+                // Stopped, it leaves the queue here. A newer arming decides
+                // on the queue itself.
+                record.stays_queued = is.stopped.is_none();
                 return Ok(Next::Stop);
             }
             merge(
@@ -2080,33 +2132,71 @@ async fn a_machines_work(
     Ok((said, why))
 }
 
-/// Takes the pull request out of the merge queue CoderHelm put it in: it waits
-/// for a person again. Whether it was in there. It is added again once nothing
-/// is open.
+/// Whether CoderHelm put this head in the merge queue, or may have.
+fn queued_here(record: &GateRecord, head: &str) -> bool {
+    !head.is_empty() && (record.queue_head == head || record.queue_asked == head)
+}
+
+fn left_queue_line(base: &str) -> String {
+    format!("Taken out of `{base}`'s merge queue until nothing here is open")
+}
+
+/// Pure: the last status body, no longer in the merge queue.
+fn left_queue(last_body: &str, base: &str) -> String {
+    let icon = common::merge_gate::ICON_WAITING;
+    let there = format!("In `{base}`'s merge queue");
+    let out = format!(
+        "- {icon} Taken out of `{base}`'s merge queue: CoderHelm doesn't merge this pull request now"
+    );
+    let lines = last_body.lines().map(|l| match l.contains(&there) {
+        true => out.as_str(),
+        false => l,
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// The status comment says it is in the merge queue: not any more.
+async fn say_left_queue(
+    state: &WorkerState,
+    github: &GitHubClient,
+    msg: &AwaitMergeMessage,
+    record: &mut GateRecord,
+) {
+    let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
+    let asked =
+        super::review_fix::pr_constraints(state, &msg.team_id, owner, repo, msg.pr_number).await;
+    if record.status_body.is_empty() || !asked.is_ok_and(|a| a.may_comment()) {
+        return;
+    }
+    let body = left_queue(&record.status_body, &msg.base_branch);
+    publish_status(state, github, msg, record, &body).await;
+}
+
+/// Takes the pull request out of the merge queue CoderHelm put it in: the gate
+/// doesn't merge it as it is. Whether it was in there. It is added again once
+/// nothing is open.
 async fn leaves_queue(
     state: &WorkerState,
     github: &GitHubClient,
     msg: &AwaitMergeMessage,
     record: &mut GateRecord,
-    pr: &serde_json::Value,
 ) -> Result<bool, BoxError> {
-    let head = &msg.head_sha;
-    if head.is_empty() || (record.queue_head != *head && record.queue_asked != *head) {
+    if !queued_here(record, &msg.head_sha) {
         return Ok(false);
     }
     let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
-    let read = github.merge_queue_state(owner, repo, msg.pr_number).await?;
-    let read = common::merge_standing::queue_read(&read);
+    let pr = github.merge_queue_state(owner, repo, msg.pr_number).await?;
+    let read = common::merge_standing::queue_read(&pr);
     if read.merged {
         return Ok(false);
     }
     if read.entry.is_some() {
-        let id = pr["node_id"].as_str().filter(|s| !s.is_empty());
+        let id = pr["id"].as_str().filter(|s| !s.is_empty());
         let id = id.ok_or("the pull request has no node id")?;
         github.dequeue_pull_request(id).await?;
         info!(
             pr = msg.pr_number,
-            "await-merge: taken out of the merge queue, it waits for a person"
+            "await-merge: taken out of the merge queue, the gate doesn't merge it now"
         );
     }
     forget_queue(state, msg, record).await?;
@@ -2149,7 +2239,7 @@ async fn merge(
     // ticket and the review thread, see `review_fix::constraints`): the gate
     // never merges it, whatever the team's on-approve setting.
     let asked =
-        super::review_fix::pr_constraints(state, &msg.team_id, owner, repo, msg.pr_number).await;
+        super::review_fix::pr_constraints(state, &msg.team_id, owner, repo, msg.pr_number).await?;
     if !asked.may_merge() {
         let reason = format!(
             "The requester asked not to merge this pull request (\"{}\")",
@@ -2184,7 +2274,7 @@ async fn merge(
             "",
             true,
         )
-        .await
+        .await?
         .filter(|r| !r.blocking.is_empty())
         {
             let reason = format!(
@@ -2208,7 +2298,7 @@ async fn merge(
     // Navigator: a deploy rule on this pull request's ticket holds the merge
     // (and the queue entry) until the ticket it goes after is deployed. The
     // gate reads again on the slow timer and on every deploy event's check.
-    if let Some(held) = super::order_gate::merge_hold(state, msg, github).await {
+    if let Some(held) = super::order_gate::merge_hold(state, msg, github).await? {
         info!(pr = msg.pr_number, held = %held, "await-merge: held to deploy order");
         lines.push((Mark::Waiting, held.clone()));
         set_state(
@@ -2228,6 +2318,7 @@ async fn merge(
         publish_status(state, github, msg, record, &body).await;
         return Ok(Next::Recheck);
     }
+    record.stays_queued = true;
     // A base branch with a merge queue: the queue tests the pull request
     // merged with the base and every entry ahead of it, and merges it once
     // those checks pass. CoderHelm adds it to the queue and reads the
@@ -2488,6 +2579,7 @@ async fn waits_for_person(
         pr = msg.pr_number,
         "await-merge: no person approved this change, not merging"
     );
+    record.stays_queued = false;
     let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
     let at = (msg.base_branch.as_str(), msg.head_sha.as_str());
     let mut why = vec![super::review_actions::NO_PERSON.to_string()];
@@ -2541,6 +2633,11 @@ async fn through_queue(
                 record_queue(state, msg, "queue_head").await?;
                 record.queue_head = msg.head_sha.clone();
                 info!(pr = msg.pr_number, "await-merge: added to the merge queue");
+                // Stopped while it was being added.
+                if !still_armed(state, msg).await? {
+                    record.stays_queued = false;
+                    return Ok(Next::Stop);
+                }
                 step = QueueStep::InQueue {
                     state: "QUEUED".into(),
                     position: None,
@@ -4132,6 +4229,30 @@ async fn sweep_one(
     send(state, &msg, 0, 0).await
 }
 
+/// After a stop: the look that takes the pull request out of the merge queue,
+/// when the gate put it there (`common::merge_gate::look_after_stop`).
+pub(crate) async fn look_after_stop(
+    state: &WorkerState,
+    team_id: &str,
+    (owner, repo, pr): (&str, &str, u64),
+) {
+    let (db, table) = (&state.dynamo, &state.config.settings_table_name);
+    match common::merge_gate::look_after_stop(db, table, team_id, owner, repo, pr).await {
+        Ok(None) => {}
+        Ok(Some(look)) => {
+            if !send(state, &look, 0, 0).await {
+                warn!(
+                    team_id,
+                    pr, "await-merge: stopped, and the look at the merge queue wasn't sent"
+                );
+            }
+        }
+        Err(e) => {
+            warn!(team_id, pr, error = %e, "await-merge: stopped, and its record couldn't be read for the merge queue")
+        }
+    }
+}
+
 /// Enqueue an AwaitMerge tick with `attempts` and an SQS delay.
 async fn send(state: &WorkerState, msg: &AwaitMergeMessage, attempts: u32, delay: i32) -> bool {
     if state.config.ticket_queue_url.is_empty() {
@@ -4703,11 +4824,32 @@ mod ci_tests {
         assert_eq!(
             read,
             vec![
-                ("done", "CoderHelm approved".to_string()),
                 ("blocked", "CI failing: build".to_string()),
                 ("waiting", "Waiting for a person's approval".to_string()),
+                ("done", "CoderHelm approved".to_string()),
             ]
         );
+    }
+
+    /// However much is done, the comment as it is posted says what is open,
+    /// who stopped the gate and why it paused.
+    #[test]
+    fn a_cut_comment_says_what_matters() {
+        let done = ["CoderHelm approved", "Approved by @a-reviewer", "CI green"];
+        let mut lines: Vec<_> = done.map(|l| (Mark::Done, l.to_string())).into();
+        lines.push((Mark::Waiting, "In `main`'s merge queue".to_string()));
+        let posted = |body: &str| common::comment_style::render(body, true);
+        let last = render_status("abc1234", "main", &lines, None, None);
+        assert!(posted(&last).contains("merge queue"), "{last}");
+        let noted = render_status("abc1234", "main", &lines, Some("Not merging."), None);
+        assert!(posted(&noted).contains("Not merging."), "{noted}");
+        let paused = with_note(&last, "abc1234", "main", "Paused.", None);
+        assert!(posted(&paused).contains("Paused."), "{paused}");
+        assert!(posted(&paused).contains("merge queue"), "{paused}");
+        let stopped = render_stopped(&last, "abc1234", "main", "@a-reviewer", "https://x/r");
+        let said = posted(&stopped);
+        assert!(said.contains("stopped by @a-reviewer"), "{said}");
+        assert!(said.contains("merge queue"), "{said}");
     }
 
     #[test]

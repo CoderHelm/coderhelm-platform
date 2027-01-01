@@ -126,6 +126,10 @@ pub(crate) struct Git {
     pub pushed_before: Option<(&'static str, String, String)>,
     /// Runs once, when the next commit is written.
     pub at_commit: Option<Box<dyn FnOnce() + Send>>,
+    /// The pull request's head has 101 checks, and the last one failed.
+    pub failed_late: bool,
+    /// Runs once, when the pull request is added to the merge queue.
+    pub at_queue: Option<Box<dyn FnOnce() + Send>>,
     /// What the public npm registry publishes: `zod/3.0.0` and its hash.
     pub published: BTreeMap<&'static str, &'static str>,
 }
@@ -174,6 +178,8 @@ impl Git {
             meanwhile: None,
             pushed_before: None,
             at_commit: None,
+            at_queue: None,
+            failed_late: false,
             published: BTreeMap::new(),
         };
         g.base = format!("1111111{:09x}{:024x}", g.nth, 0);
@@ -643,6 +649,9 @@ impl Git {
             }
             if q.contains("enqueuePullRequest") {
                 self.queue = Some(true);
+                if let Some(happens) = self.at_queue.take() {
+                    happens();
+                }
                 return Some((
                     200,
                     json!({"data": {"enqueuePullRequest": {"mergeQueueEntry": {"state": "QUEUED"}}}}),
@@ -658,7 +667,8 @@ impl Git {
                 return Some((
                     200,
                     json!({"data": {"repository": {"pullRequest": {
-                        "merged": false, "headRefOid": self.head(), "mergeQueueEntry": entry,
+                        "id": "PR_1", "merged": false, "headRefOid": self.head(),
+                        "mergeQueueEntry": entry,
                         "timelineItems": {"nodes": []}
                     }}}}),
                 ));
@@ -1095,6 +1105,21 @@ impl Git {
                                "html_url": "", "app": {"slug": "github-actions", "id": 15368}, "output": {}}),
                     ],
                 };
+                // One that failed after a hundred that passed.
+                if let (true, Some(run)) = (self.failed_late, runs.first()) {
+                    let named = |n: usize, conclusion: &str| {
+                        let mut run = run.clone();
+                        run["name"] = json!(format!("part {n}"));
+                        run["conclusion"] = json!(conclusion);
+                        run
+                    };
+                    let second = query.contains("&page=2");
+                    let runs: Vec<Value> = match second {
+                        true => vec![named(100, "failure")],
+                        false => (0..100).map(|n| named(n, "success")).collect(),
+                    };
+                    return Some((200, json!({"total_count": 101, "check_runs": runs})));
+                }
                 Some((200, json!({"total_count": runs.len(), "check_runs": runs})))
             }
             ("GET", ["commits", .., "status"]) => Some((

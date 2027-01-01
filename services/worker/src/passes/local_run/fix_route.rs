@@ -1958,31 +1958,33 @@ pub(crate) async fn record_pr_line(
 }
 
 /// The merge-status comment's item while a follow-up of the run behind
-/// pull request `number` is on, or waits for, the person's machine.
+/// pull request `number` is on, or waits for, the person's machine. What
+/// can't be read is an error, never "no follow-up".
 pub(crate) async fn merge_status_line(
     state: &WorkerState,
     team: &str,
     owner: &str,
     repo: &str,
     number: u64,
-) -> Option<String> {
-    let run_id =
-        crate::passes::review_pr::lookup_run_by_pr(state, team, owner, repo, number).await?;
+) -> Result<Option<String>, String> {
+    let unread = |e: String| {
+        tracing::warn!(team, number, error = %e, "The follow-up of a pull request couldn't be read");
+        "couldn't read whether a follow-up works on this pull request".to_string()
+    };
+    let run = crate::passes::review_pr::run_by_pr(state, team, owner, repo, number).await;
+    let Some(run_id) = run.map_err(unread)? else {
+        return Ok(None);
+    };
     let t = tables(state);
-    let rec = t.run_local(team, &run_id).await.ok().flatten()?;
-    if rec.person.is_empty() {
-        return None;
-    }
-    let w = t.work(team, &rec.person, &run_id).await.ok().flatten()?;
-    if !w.follow_up {
-        return None;
-    }
-    let working = matches!(w.state.as_str(), "claimed" | "offered");
-    Some(follow::merge_status_line(
-        w.kind(),
-        &first_name(&rec.person_name),
-        working,
-    ))
+    let rec = t.run_local(team, &run_id).await.map_err(unread)?;
+    let Some(rec) = rec.filter(|r| !r.person.is_empty()) else {
+        return Ok(None);
+    };
+    let w = t.work(team, &rec.person, &run_id).await.map_err(unread)?;
+    Ok(w.filter(|w| w.follow_up).map(|w| {
+        let working = matches!(w.state.as_str(), "claimed" | "offered");
+        follow::merge_status_line(w.kind(), &first_name(&rec.person_name), working)
+    }))
 }
 
 /// A follow-up of a run that started on the person's machine goes to the
