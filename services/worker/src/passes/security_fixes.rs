@@ -3362,7 +3362,17 @@ async fn refresh_pr(
     let base = cx.gh.get_default_branch(o, n).await.unwrap_or_default();
     let head = head_facts(&cx.gh, unit, &base, &unit.branch).await;
     let body = sec::pr_body_at_head(unit, &pairs, &change, &check, &links, &head);
-    if let Err(e) = crate::passes::description::save(&cx.gh, o, n, pr, &body).await {
+    // What a person asked to have in it stays: one that can't be read is
+    // left as it is.
+    let saved = match cx.gh.get_pull_request(o, n, pr).await {
+        Ok(p) => {
+            let old = p["body"].as_str().unwrap_or("");
+            let body = super::completeness::with_asked_of(&body, old);
+            crate::passes::description::save(&cx.gh, o, n, pr, &body).await
+        }
+        Err(e) => Err(e),
+    };
+    if let Err(e) = saved {
         warn!(repo = %unit.repo, pr, error = %e, "security: could not write the bundle's description");
     }
     // In the repository's own form, like the title the pull request opened

@@ -3,6 +3,8 @@
 /// What an AWS SDK error was, as a log field (its code, never "service error").
 /// How risky a pull request is, and what the team lets it be approved for.
 pub mod approval_risk;
+/// What a person asked to have in a pull request's description.
+pub mod asked_words;
 /// One row of the team's audit log.
 pub mod audit_row;
 pub mod aws_error;

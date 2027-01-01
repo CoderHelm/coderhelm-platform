@@ -367,6 +367,9 @@ fn regions(body: &str) -> Vec<Line<'_>> {
                 region = Region::Skip;
             } else if name == "unverified" {
                 region = Region::Open;
+            } else if name == "asked" && t.starts_with("- ") {
+                // A person's words are held to the facts like any other.
+                region = Region::Prose;
             } else {
                 region = Region::Skip;
             }
@@ -404,7 +407,7 @@ fn regions(body: &str) -> Vec<Line<'_>> {
             text: raw,
             region,
             changes: changes && block.is_none(),
-            open_heading,
+            open_heading: open_heading && block.as_ref().is_none_or(|(n, _)| n != "asked"),
         });
     }
     out

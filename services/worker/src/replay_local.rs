@@ -193,7 +193,9 @@ async fn model(key: &str) -> (Arc<Mutex<Vec<Call>>>, Arc<Mutex<String>>, Coder) 
             && req["messages"].to_string().contains(MONDAY)
         {
             return streamed(&format!(
-                "## Changes\n- The cart summary is shorter. {MONDAY}\n\n---CHANGES---\n- Said who starts it"
+                "## Changes\n- The cart summary is shorter.\n\n{}\n- {MONDAY}\n{}\n\n---CHANGES---\n- Said who starts it",
+                common::asked_words::START,
+                common::asked_words::END,
             ));
         }
         streamed(&match step {
@@ -10927,7 +10929,9 @@ fn mended_work_waits_for_its_red_tests() {
             let wanted = format!("change in the description\\n- Say this: {MONDAY}");
             assert!(r.was_asked(called, &wanted), "{story}");
             let reply = r.git.lock().unwrap().on_the_pull.clone();
-            assert!(reply.contains("Updated the description"), "{reply} {story}");
+            let added = format!("Updated the description:\n- Added: {MONDAY}");
+            assert!(reply.contains(&added), "{reply} {story}");
+            assert!(r.description().contains(MONDAY), "{}", r.description());
             if runs {
                 assert_eq!(r.holds(&branch, path), Some(mended), "{story}");
                 continue;

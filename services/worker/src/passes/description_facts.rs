@@ -760,6 +760,9 @@ pub fn shape_for(
     //    decided at plan time and the head: no open question, no history,
     //    no claim the diff refutes, a length scaled to the change.
     let (checked, mut corrections) = pr_claims::enforce(&flat, &facts);
+    // What a person asked for is no part of the written text: no template,
+    // length or reader pass takes it up.
+    let (asked, checked) = common::asked_words::take(&checked);
     let (checked, scope_corrections) = hold_scope(&checked, &mut facts);
     corrections.extend(scope_corrections);
     // What is open is what the checked text still lists: an item the facts
@@ -882,6 +885,10 @@ pub fn shape_for(
     };
     let mut out = format!("{LEAD_START}\n{}\n\n{LEAD_END}\n\n", r.visible);
     out.push_str(checked.trim());
+    let asked = asked.unwrap_or_default().block();
+    if !asked.is_empty() {
+        out.push_str(&format!("\n\n{asked}"));
+    }
     for (start, inner, end) in [
         (
             common::pr_body::NOTES_TOP_START,
@@ -1068,6 +1075,43 @@ mod tests {
         let again = shape(&s.body, "FWY-57: Export poller gives up", f, None);
         assert_eq!(again.body, s.body);
         assert!(again.corrections.is_empty());
+    }
+
+    /// What a person asked for stays at every rebuild, in a template too, and
+    /// a check in it that didn't pass is no claim of CoderHelm's.
+    #[test]
+    fn what_a_person_asked_for_stays_at_every_rebuild() {
+        use super::super::completeness::{assemble, take_owned, with_section, Section};
+        let files = files();
+        let floor = super::super::pr_risk::floor(&files, &HashMap::new());
+        let checks = vec![Check {
+            name: "unit tests".into(),
+            url: "https://ci.example.com/1".into(),
+            state: State::Failed,
+        }];
+        let f = facts(&inputs(&files, &floor, &checks));
+        let mut asked = common::asked_words::Asked::default();
+        asked.add("Ana starts it on Monday.");
+        asked.add("CI is passing on this branch.");
+        let body = with_section(BODY, Section::Asked, asked.block());
+        let title = "FWY-57: Export poller gives up";
+        let said = format!("{}\n- Ana starts it on Monday.", common::asked_words::LABEL);
+        let template = "## What changed\n\n## How was it tested\n";
+        for template in [None, Some(template)] {
+            let s = shape_for(&body, title, f.clone(), None, template);
+            let seen = common::pr_layout::visible(&s.body);
+            assert!(seen.contains(&said), "{}", s.body);
+            assert!(!s.body.contains("CI is passing"), "{}", s.body);
+            // The next push: the writer never sees it, and it is put back.
+            let flat = common::pr_layout::strip_generated(&s.body);
+            let (owned, rest) = take_owned(&flat);
+            assert!(!rest.contains("Ana starts"), "{rest}");
+            let next = assemble("## Summary\n\nRetries it four times.", &owned);
+            let next = shape_for(&next, title, f.clone(), None, template).body;
+            let seen = common::pr_layout::visible(&next);
+            assert!(seen.contains(&said), "{next}");
+            assert_eq!(next.matches("Ana starts").count(), 1, "{next}");
+        }
     }
 
     #[test]

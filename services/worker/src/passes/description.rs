@@ -101,7 +101,7 @@ pub async fn save(
             "person gate defect: a pull request description handed people work CoderHelm can do; taken out"
         );
     }
-    let body = sunk.text;
+    let body = common::asked_words::held(&sunk.text);
     // What a reader sees first stays first, whoever wrote: the lead, then
     // everything else collapsed (a body never built from facts is left).
     let body = common::pr_layout::layout(&body);
@@ -233,17 +233,18 @@ pub struct Moved<'a> {
 
 /// The head of an open pull request moved, or a person asked for a change to
 /// its description: the description is rebuilt from the branch. Returns
-/// what the rewrite changed (see `pr::refresh_description`).
+/// what came of the person's request, read from the description as it is then
+/// (`None` when nobody asked).
 pub async fn head_moved(
     m: &Moved<'_>,
     provider: &ModelProvider,
     usage: &mut TokenUsage,
-) -> Option<Vec<String>> {
+) -> Option<Landed> {
     // The facts of the head, read before the rewrite: what the model writes
     // is held against them before it is saved.
     let before = gather(m.state, m.github, m.team_id, m.owner, m.repo, m.number).await;
     let facts = before.as_ref().ok().map(|g| g.facts(None));
-    let changed = super::pr::refresh_description(
+    let rewritten = super::pr::refresh_description(
         m.state,
         m.github,
         (m.team_id, m.installation_id),
@@ -274,7 +275,43 @@ pub async fn head_moved(
         Some(Reader { provider, usage }),
     )
     .await;
-    changed
+    if m.requests.is_empty() {
+        return None;
+    }
+    let Some(rewritten) = rewritten else {
+        return Some(Landed::NotSaved);
+    };
+    let pr = m.github.get_pull_request(m.owner, m.repo, m.number).await;
+    let now = pr.as_ref().ok().and_then(|p| p["body"].as_str());
+    Some(now.map_or(Landed::Unread, |now| Landed::Read(landed(&rewritten, now))))
+}
+
+/// What came of a person's request to change a description.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Landed {
+    /// Nothing was saved.
+    NotSaved,
+    /// The description couldn't be read afterwards.
+    Unread,
+    /// What the description shows of it.
+    Read(common::asked_words::Done),
+}
+
+/// What of a rewrite is in the description `now`: in the parts that stay as
+/// they are written, or else in any other.
+fn landed(r: &super::pr::Rewritten, now: &str) -> common::asked_words::Done {
+    use common::asked_words::{done, Done};
+    let parts = |text: &str| {
+        let (owned, rest) = super::completeness::take_owned(text);
+        (format!("{}\n{}", owned.asked, owned.open_items), rest)
+    };
+    let (old, new) = (parts(&r.old), parts(&r.new));
+    let mut kept = done(&r.page, &old.0, &new.0, now);
+    if kept == Done::default() {
+        kept = done(&r.page, &old.1, &new.1, now);
+    }
+    kept.no_room = r.no_room.clone();
+    kept
 }
 
 /// A dependency pull request's table, headline, "What to check" and Proof,
@@ -1299,11 +1336,12 @@ pub async fn catch_up_run(
 
 /// What a description wholly CoderHelm's keeps when the catch-up builds it
 /// again: only the lines that close an issue (`Closes #12`), which GitHub
-/// acts on at merge. Everything else an earlier writer wrote (its lead,
+/// acts on at merge, and what a person asked for. Everything else an earlier writer wrote (its lead,
 /// its reviewer block, its frozen check rows) is dropped, and the body is
 /// rendered from the facts of the head.
 pub fn fresh_base(body: &str) -> String {
-    body.lines()
+    let closing = body
+        .lines()
         .map(str::trim)
         .filter(|l| {
             let l = l.to_lowercase();
@@ -1312,7 +1350,9 @@ pub fn fresh_base(body: &str) -> String {
                 .any(|k| l.starts_with(k))
         })
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n");
+    let asked = common::asked_words::take(body).0.unwrap_or_default();
+    format!("{closing}\n\n{}", asked.block()).trim().to_string()
 }
 
 /// [`rebuild`] for a run's pull request, its ticket read from the run:
@@ -1773,6 +1813,37 @@ mod tests {
                 "{path} builds the dependency sections past description::reconcile"
             );
         }
+    }
+
+    /// What a person asked for is told from the description itself, and an
+    /// upgrade keeps it.
+    #[test]
+    fn what_a_person_asked_for_is_read_from_the_description() {
+        let mut asked = common::asked_words::Asked::default();
+        asked.add("Ana starts it on Monday.");
+        let block = asked.block();
+        let text = "## Changes\n\n- The cart is shorter.";
+        let r = super::super::pr::Rewritten {
+            page: "The lead.".into(),
+            old: text.into(),
+            new: format!("{text} And faster.\n\n{block}"),
+            no_room: vec!["Step 9".into()],
+        };
+        let done = landed(&r, &format!("The lead.\n\n{block}"));
+        assert_eq!(done.added, ["Ana starts it on Monday."]);
+        assert_eq!(done.no_room, ["Step 9"]);
+        // Written in a part the rebuild writes again: it isn't said.
+        let r = super::super::pr::Rewritten {
+            new: format!("{text} Ana starts it on Monday."),
+            no_room: vec![],
+            ..r
+        };
+        assert_eq!(landed(&r, "The lead."), Default::default());
+
+        let old = format!("The lead.\n\n{block}\n\nCloses #12");
+        assert_eq!(fresh_base(&old), format!("Closes #12\n\n{block}"));
+        let fresh = super::super::security_fixes::fresh_body("## Summary\n\nNew.", &old);
+        assert_eq!(common::asked_words::take(&fresh).0, Some(asked), "{fresh}");
     }
 
     #[test]

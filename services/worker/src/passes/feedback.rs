@@ -2034,7 +2034,7 @@ Rules:
     let description_note = if !kept
         && (fix_pushed || !asked.is_empty() || handed_off || executor.description.wants_rebuild())
     {
-        let changed = super::description::head_moved(
+        let landed = super::description::head_moved(
             &super::description::Moved {
                 state,
                 github: &github,
@@ -2057,7 +2057,7 @@ Rules:
             &mut usage,
         )
         .await;
-        description_reply(&asked, changed.as_deref())
+        description_reply(asked.len(), landed.as_ref())
     } else {
         String::new()
     };
@@ -3416,27 +3416,58 @@ impl DescriptionRequests {
     }
 }
 
-/// Pure: what the reply says about the description. Nothing when nobody
-/// asked for a change to it (a rewrite after code changes goes unannounced,
-/// as before); what changed when it was saved; that it couldn't be changed
-/// when a request didn't go through.
-fn description_reply(asked: &[String], changed: Option<&[String]>) -> String {
-    if asked.is_empty() {
-        return String::new();
-    }
-    match changed {
-        Some(list) if !list.is_empty() => format!(
-            "\n\nUpdated the description:\n{}",
-            list.iter()
-                .map(|c| format!("- {c}\n"))
-                .collect::<String>()
-                .trim_end()
+/// Pure: what the reply says about the description, for `asked` requests.
+/// Nothing when nobody asked for a change to it (a rewrite after code changes
+/// goes unannounced); else what the description shows of them, and never that
+/// it was updated when it doesn't.
+fn description_reply(asked: usize, landed: Option<&super::description::Landed>) -> String {
+    use super::description::Landed;
+    let done = match landed {
+        None => return String::new(),
+        Some(Landed::NotSaved) => {
+            return "\n\nI couldn't update the description this time, so it is unchanged; ask again \
+                    and I'll retry."
+                .to_string()
+        }
+        Some(Landed::Unread) => {
+            return "\n\nI couldn't read the description again, so I can't confirm that it says \
+                    what you asked for."
+                .to_string()
+        }
+        Some(Landed::Read(done)) => done,
+    };
+    let changed = done.added.len() + done.taken_out.len();
+    let list = |said: &str, items: &[String]| -> String {
+        items.iter().map(|i| format!("\n- {said}: {i}")).collect()
+    };
+    let mut out = match changed {
+        0 => "\n\nThe description didn't change for what you asked.".to_string(),
+        _ => format!(
+            "\n\nUpdated the description:{}{}",
+            list("Added", &done.added),
+            list("Taken out", &done.taken_out)
         ),
-        Some(_) => "\n\nUpdated the description as asked.".to_string(),
-        None => "\n\nI couldn't update the description this time, so it is unchanged; ask again \
-                 and I'll retry."
-            .to_string(),
+    };
+    if !done.missing.is_empty() {
+        out.push_str(&format!(
+            "\n\nNot in it, because the change or its checks don't show it:{}",
+            list("Left out", &done.missing)
+        ));
     }
+    if !done.no_room.is_empty() {
+        out.push_str(&format!(
+            "\n\nThere is no room for more lines. Ask me to take one out first:{}",
+            list("No room", &done.no_room)
+        ));
+    }
+    if changed + done.missing.len() + done.no_room.len() < asked {
+        out.push_str(
+            "\n\nWhat isn't listed here is there already, or is about Problem, Changes, Risk or \
+             Verification, which are written from the change itself. A sentence you ask me to add \
+             stays in the description.",
+        );
+    }
+    out
 }
 
 struct FeedbackToolExecutor<'a> {
@@ -5944,6 +5975,7 @@ pub(crate) fn lockfile_write_refusal(path: &str) -> Option<String> {
 #[cfg(test)]
 mod description_request_tests {
     use super::{description_reply, update_description_tool, DescriptionRequests};
+    use crate::passes::description::Landed;
 
     #[test]
     fn a_person_with_write_access_gets_the_description_changed_without_code() {
@@ -5960,21 +5992,53 @@ mod description_request_tests {
                 "fix the secret name to `/app/prod/db-password`".to_string(),
             ]
         );
-        // What changed goes on the reply, one line each.
-        let changed = vec![
-            "Removed the warning banner; its items are Open items at the bottom".to_string(),
-            "Added Not in this PR: allowlist (network team), grant (data team)".to_string(),
-        ];
-        let reply = description_reply(&d.taken(), Some(&changed));
+    }
+
+    /// The reply says what the description shows, and nothing else.
+    #[test]
+    fn the_reply_says_what_the_description_shows() {
+        let some = |s: &str| vec![s.to_string()];
+        let read = |added: &[String], out: &[String], missing: &[String]| {
+            Landed::Read(common::asked_words::Done {
+                added: added.to_vec(),
+                taken_out: out.to_vec(),
+                missing: missing.to_vec(),
+                no_room: vec![],
+            })
+        };
+        let (monday, friday) = (some("It starts on Monday."), some("It starts on Friday."));
         assert_eq!(
-            reply,
-            "\n\nUpdated the description:\n- Removed the warning banner; its items are Open items at the bottom\n- Added Not in this PR: allowlist (network team), grant (data team)"
+            description_reply(1, Some(&read(&friday, &monday, &[]))),
+            "\n\nUpdated the description:\n- Added: It starts on Friday.\n- Taken out: It starts on Monday."
         );
-        assert_eq!(
-            description_reply(&d.taken(), Some(&[])),
-            "\n\nUpdated the description as asked."
+        // One of two is there.
+        let half = description_reply(2, Some(&read(&friday, &[], &[])));
+        assert!(half.contains("- Added: It starts on Friday."), "{half}");
+        assert!(half.contains("What isn't listed here"), "{half}");
+        for landed in [
+            read(&[], &[], &[]),
+            read(&[], &[], &monday),
+            Landed::NotSaved,
+            Landed::Unread,
+        ] {
+            let reply = description_reply(1, Some(&landed));
+            assert!(!reply.contains("Updated"), "{reply}");
+            assert!(reply.contains("description"), "{reply}");
+        }
+        let out = description_reply(1, Some(&read(&[], &[], &monday)));
+        assert!(out.contains("- Left out: It starts on Monday."), "{out}");
+        // What has no room is named, and not said to be there.
+        let full = Landed::Read(common::asked_words::Done {
+            no_room: monday.clone(),
+            ..Default::default()
+        });
+        let out = description_reply(1, Some(&full));
+        assert!(out.contains("- No room: It starts on Monday."), "{out}");
+        assert!(
+            !out.contains("there already") && !out.contains("Updated"),
+            "{out}"
         );
-        assert!(description_reply(&d.taken(), None).contains("couldn't update the description"));
+        assert!(description_reply(1, Some(&Landed::Unread)).contains("can't confirm"));
     }
 
     /// What one step of a round recorded, the next one has.
@@ -6004,7 +6068,7 @@ mod description_request_tests {
         assert!(d.taken().is_empty());
         // No request went through: the reply says nothing about the
         // description, and a rewrite after code changes stays unannounced.
-        assert_eq!(description_reply(&d.taken(), Some(&["x".to_string()])), "");
+        assert_eq!(description_reply(d.taken().len(), None), "");
         let tool = update_description_tool();
         assert_eq!(tool.name, "update_pr_description");
         assert!(tool.description.contains("write access"));
