@@ -2001,6 +2001,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                     &parser.doing,
                     parser.tokens_so_far(),
                     parser.reread_so_far(),
+                    (parser.context_used, parser.context_limit),
                 );
                 if journal.session_id.is_empty() && !parser.session_id.is_empty() {
                     journal.session_id = parser.session_id.clone();
@@ -2368,6 +2369,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
     }
     let _ = child.wait();
     shared.alive.store(false, Ordering::SeqCst);
+    crate::runs::after_session(&c.run_id, "finishing");
     // The round's services go with it, volumes and all: at its end, on a
     // lost lease, a stop, the kill switch or a wipe.
     if let Some(svc) = &services {
@@ -2487,6 +2489,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                         &format!("Your team's reviewers read the plan: {}", names.join(", ")),
                     );
                     shared.alive.store(true, Ordering::SeqCst);
+                    crate::runs::after_session(&c.run_id, "reviewing");
                     let stop = || shared.stops();
                     let rc = review::ReviewCtx {
                         claude: &program,
@@ -2510,6 +2513,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
                         }
                     });
                     shared.alive.store(false, Ordering::SeqCst);
+                    crate::runs::after_session(&c.run_id, "finishing");
                 }
                 if shared.handed_over() {
                     return hand_over(&mut ob);
@@ -2582,6 +2586,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
         && merge.is_none()
     {
         shared.alive.store(true, Ordering::SeqCst);
+        crate::runs::after_session(&c.run_id, "reviewing");
         let token = shared
             .token
             .lock()
@@ -2639,6 +2644,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             }
         }
         shared.alive.store(false, Ordering::SeqCst);
+        crate::runs::after_session(&c.run_id, "finishing");
         log::event(
             "local_review",
             &[
@@ -2677,7 +2683,9 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             }
         }
         shared.alive.store(true, Ordering::SeqCst);
-        crate::runs::update(&c.run_id, |e| e.state = "checking".into());
+        if asked.iter().any(|(one, _)| one.recheck.is_some()) {
+            crate::runs::after_session(&c.run_id, "checking");
+        }
         for (one, dir) in &asked {
             let Some(ask) = &one.recheck else { continue };
             let _ = git::commit_all(dir, &format!("{}: finish the round", b.ticket_key));
@@ -2750,6 +2758,7 @@ fn work(ctx: &Ctx, c: &Claimed, shared: &Arc<Shared>) -> End {
             }
         }
         shared.alive.store(false, Ordering::SeqCst);
+        crate::runs::after_session(&c.run_id, "finishing");
     }
     if shared.handed_over() {
         return hand_over(&mut ob);

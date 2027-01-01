@@ -2724,6 +2724,7 @@ fn build_app(state: Arc<AppState>) -> Router {
             post(routes::local_runs::handed::handed),
         )
         .route("/team-runs", get(routes::local_runs::steer::team_runs))
+        .route("/runs/:run_id/now", get(routes::local_runs::steer::now))
         .route("/runs/:run_id/say", post(routes::local_runs::steer::say))
         .route(
             "/runs/:run_id/cancel",

@@ -984,6 +984,36 @@
         ],
         "type": "string"
       },
+      "ContextUse": {
+        "description": "Tokens the agent that works now holds in its context.",
+        "properties": {
+          "limit": {
+            "description": "The most it can hold. Left out when it isn't known.",
+            "examples": [
+              1000000
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "used": {
+            "description": "In use now.",
+            "examples": [
+              84200
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "used"
+        ],
+        "type": "object"
+      },
       "Conversation": {
         "description": "A run's conversation and progress.",
         "properties": {
@@ -9480,6 +9510,17 @@
               }
             ]
           },
+          "now": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunNow",
+                "description": "What the run does now: whether it works, since when, with which model,\nand what you may do with it. What isn't known is left out. Null where\na run is read without asking for it."
+              }
+            ]
+          },
           "outside_change_report": {
             "description": "The report written when (part of) the fix is a change outside the code.",
             "examples": [
@@ -10803,6 +10844,128 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "RunNow": {
+        "description": "What a run does now. A field that isn't known is left out.",
+        "properties": {
+          "can": {
+            "description": "What the person who asks may do with it now: `say`, `answer`,\n`retry`, `cancel`. What isn't here would be refused.",
+            "examples": [
+              [
+                "say",
+                "cancel"
+              ]
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "context": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ContextUse",
+                "description": "The context of the agent that works on it now."
+              }
+            ]
+          },
+          "effort": {
+            "description": "How hard that model thinks: `low`, `medium`, `high`...",
+            "examples": [
+              "high"
+            ],
+            "type": "string"
+          },
+          "last_sign_of_life": {
+            "description": "When it was last heard of (RFC 3339).",
+            "examples": [
+              "2026-12-18T15:04:21Z"
+            ],
+            "type": "string"
+          },
+          "model": {
+            "description": "The model that works on it now, by its name.",
+            "examples": [
+              "Opus 5.6"
+            ],
+            "type": "string"
+          },
+          "needs_you": {
+            "description": "Whether it waits for the person who asks.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
+          },
+          "now": {
+            "description": "What it does, waits for or came to, in one sentence.",
+            "examples": [
+              "Editing src/address/postcode.ts"
+            ],
+            "type": "string"
+          },
+          "now_since": {
+            "description": "Since when `now` is so (RFC 3339).",
+            "examples": [
+              "2026-12-18T15:04:09Z"
+            ],
+            "type": "string"
+          },
+          "phase_since": {
+            "description": "When the step it is in started (RFC 3339).",
+            "examples": [
+              "2026-12-18T14:52:40Z"
+            ],
+            "type": "string"
+          },
+          "started_at": {
+            "description": "When the run started (RFC 3339).",
+            "examples": [
+              "2026-12-18T14:41:02Z"
+            ],
+            "type": "string"
+          },
+          "tasks_done": {
+            "description": "How many tasks of its plan are done.",
+            "examples": [
+              3
+            ],
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "tasks_total": {
+            "description": "How many tasks its plan has.",
+            "examples": [
+              7
+            ],
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "working": {
+            "description": "Whether something works on it at this moment. False while it waits\nfor a person, its checks, a machine or its turn.",
+            "examples": [
+              true
+            ],
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "working",
+          "needs_you",
+          "can"
+        ],
         "type": "object"
       },
       "RunOnChange": {

@@ -40,6 +40,17 @@ pub struct Remote {
     /// The person typed since the server was last told. A screen left open
     /// goes on reading; that isn't the person being there.
     pub typed: Arc<AtomicBool>,
+    /// A program asks ([`for_a_program`]).
+    pub program: bool,
+}
+
+static PROGRAM: AtomicBool = AtomicBool::new(false);
+
+/// What this command reads from here on is for a program that follows runs:
+/// each run comes with what it does now, and asking never counts as the
+/// person being there.
+pub(crate) fn for_a_program() {
+    PROGRAM.store(true, Ordering::Relaxed);
 }
 
 pub(crate) fn words(e: ApiError) -> String {
@@ -79,8 +90,12 @@ fn told(typed: &AtomicBool) -> &'static str {
 
 impl Talk for Remote {
     fn runs(&self) -> Result<Vec<RunRow>, String> {
+        let path = match self.program {
+            true => "/api/runner/team-runs?now=1",
+            false => "/api/runner/team-runs",
+        };
         self.api
-            .get::<RunRows>(&self.dev, "/api/runner/team-runs")
+            .get::<RunRows>(&self.dev, path)
             .map(|r| r.runs)
             .map_err(words)
     }
@@ -103,6 +118,25 @@ impl Talk for Remote {
 }
 
 impl Remote {
+    fn with_now(&self) -> &'static str {
+        if self.program {
+            "&now=1"
+        } else {
+            ""
+        }
+    }
+
+    /// One run in full. `None` when the server has no such answer, as an
+    /// older one.
+    pub fn view(&self, run: &str) -> Result<Option<runner_api::run_now::RunView>, String> {
+        let path = format!("/api/runner/runs/{}/now", clean(run));
+        match self.api.get(&self.dev, &path) {
+            Ok(v) => Ok(Some(v)),
+            Err(ApiError::Refused { status: 404, .. } | ApiError::Bad(404)) => Ok(None),
+            Err(e) => Err(words(e)),
+        }
+    }
+
     /// The person's own newest runs and these, as the server has them now.
     /// An older server answers the team's newest runs, none marked `mine`.
     pub fn runs_of(&self, ids: &[String]) -> Result<Vec<RunRow>, String> {
@@ -115,9 +149,10 @@ impl Remote {
             .get::<RunRows>(
                 &self.dev,
                 &format!(
-                    "/api/runner/team-runs?mine=1&ids={}{}",
+                    "/api/runner/team-runs?mine=1&ids={}{}{}",
                     ids.join(","),
-                    told(&self.typed)
+                    told(&self.typed),
+                    self.with_now()
                 ),
             )
             .map(|r| r.runs)
@@ -130,7 +165,11 @@ impl Remote {
         self.api
             .get::<RunRows>(
                 &self.dev,
-                &format!("/api/runner/team-runs?q={}", q(word.trim())),
+                &format!(
+                    "/api/runner/team-runs?q={}{}",
+                    q(word.trim()),
+                    self.with_now()
+                ),
             )
             .map(|r| r.runs)
             .map_err(words)
@@ -250,7 +289,8 @@ pub fn remote_of(cfg: &home::Config) -> Option<Remote> {
     Some(Remote {
         api: Arc::new(Api::new(cfg).ok()?),
         dev: cfg.device_id.clone(),
-        typed: Arc::new(AtomicBool::new(true)),
+        typed: Arc::new(AtomicBool::new(!PROGRAM.load(Ordering::Relaxed))),
+        program: PROGRAM.load(Ordering::Relaxed),
     })
 }
 
@@ -267,7 +307,8 @@ fn remote() -> Result<Remote, i32> {
         Ok(a) => Ok(Remote {
             api: Arc::new(a),
             dev: cfg.device_id.clone(),
-            typed: Arc::new(AtomicBool::new(true)),
+            typed: Arc::new(AtomicBool::new(!PROGRAM.load(Ordering::Relaxed))),
+            program: PROGRAM.load(Ordering::Relaxed),
         }),
         Err(e) => {
             eprintln!("{e}");
@@ -419,15 +460,25 @@ impl Follow {
 /// What `coderhelm runs --json` prints. Without the team's runs, `team` is
 /// null and `team_error` says why, so a script never takes that for "none".
 /// The command then ends with 1. A machine that isn't set up says so on stderr.
+/// `all` has both lists as one, each run once, with what it does now. When
+/// the person's own runs weren't read (`own`), `team_error` says that too.
 fn runs_json<L: serde::Serialize>(
     local: &L,
     team: Option<Result<Vec<RunRow>, String>>,
+    own: Option<String>,
+    all: Vec<serde_json::Value>,
 ) -> serde_json::Value {
-    let mut v = serde_json::json!({ "runs": local, "team": null });
+    let mut v = serde_json::json!({ "version": 1, "runs": local, "team": null, "all": all });
     match team {
-        Some(Ok(rows)) => v["team"] = serde_json::to_value(rows).unwrap_or_default(),
+        Some(Ok(mut rows)) => {
+            rows.iter_mut().for_each(|r| r.live = None);
+            v["team"] = serde_json::to_value(rows).unwrap_or_default()
+        }
         Some(Err(why)) => v["team_error"] = why.into(),
         None => {}
+    }
+    if let (Some(why), None) = (own, v.get("team_error")) {
+        v["team_error"] = why.into();
     }
     v
 }
@@ -438,11 +489,27 @@ pub fn cmd_runs(args: &[String]) -> i32 {
         return crate::runs::cmd_runs(args);
     }
     let json = args.iter().any(|a| a == "--json");
-    let local = crate::runs::current_rows();
-    let team = remote().ok().map(|r| r.runs());
     if json {
-        let answered = matches!(team, Some(Ok(_)));
-        println!("{}", runs_json(&local, team));
+        for_a_program();
+    }
+    let local = crate::runs::current_rows();
+    let remote = remote().ok();
+    let team = remote.as_ref().map(|r| r.runs());
+    if json {
+        let mut answered = matches!(team, Some(Ok(_)));
+        // The team's newest may leave out the person's own and this
+        // machine's: those are asked for by name.
+        let here: Vec<String> = crate::runs::list().into_iter().map(|e| e.run_id).collect();
+        let own = remote.filter(|_| answered).map(|r| r.runs_of(&here));
+        let (own, unread) = match own {
+            Some(Ok(rows)) => (rows, None),
+            Some(Err(why)) => (Vec::new(), Some(why)),
+            None => (Vec::new(), None),
+        };
+        answered &= unread.is_none();
+        let newest = team.iter().flatten().flatten().cloned().collect();
+        let all = crate::now::all(own, newest);
+        println!("{}", runs_json(&local, team, unread, all));
         return i32::from(!answered);
     }
     let trouble = match &team {
@@ -667,7 +734,41 @@ pub fn changed_files(run: &str) -> Result<String, String> {
     changes(run, false, false)
 }
 
+/// How long a program that asks again gets the same [`changed_files`], in
+/// seconds: git looks through the whole copy for them.
+const SAME_FILES: i64 = 10;
+
+/// [`changed_files`] for a program that follows the run.
+pub fn changed_files_lately(run: &str) -> Option<String> {
+    let kept = home::runs_state_dir().join(run).join("changed.json");
+    let now = chrono::Utc::now().timestamp();
+    let files = lately(&kept, now).or_else(|| {
+        let files = differs(run, false, false).ok()?;
+        if let Ok(b) = serde_json::to_vec(&(now, &files)) {
+            let _ = home::write_private(&kept, &b);
+        }
+        Some(files)
+    })?;
+    (!files.trim().is_empty()).then_some(files)
+}
+
+fn lately(kept: &std::path::Path, now: i64) -> Option<String> {
+    let b = std::fs::read(kept).ok()?;
+    let (at, files): (i64, String) = serde_json::from_slice(&b).ok()?;
+    (0..SAME_FILES).contains(&(now - at)).then_some(files)
+}
+
 fn changes(run: &str, colour: bool, patch: bool) -> Result<String, String> {
+    let text = differs(run, colour, patch)?;
+    if text.trim().is_empty() {
+        return Err("It hasn't changed any file yet.".into());
+    }
+    Ok(text)
+}
+
+/// What git says of the copy against where it started, empty when nothing
+/// changed.
+fn differs(run: &str, colour: bool, patch: bool) -> Result<String, String> {
     let none = || "This machine has no copy of that run to read.".to_string();
     let j: crate::run::Journal = std::fs::read(crate::run::journal_path(run))
         .ok()
@@ -701,11 +802,7 @@ fn changes(run: &str, colour: bool, patch: bool) -> Result<String, String> {
         args.push(format!(":(exclude,literal){f}"));
     }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let text = crate::git::out(&copy, &args).map_err(unread)?;
-    if text.trim().is_empty() {
-        return Err("It hasn't changed any file yet.".into());
-    }
-    Ok(text)
+    crate::git::out(&copy, &args).map_err(unread)
 }
 
 /// The team's runs `key` may name: its newest ones, and older ones by their
@@ -873,6 +970,11 @@ pub fn cmd_interrupt(args: &[String]) -> i32 {
     if row.since == 0 || row.state != "running" {
         let why = if row.state == "interrupted" {
             format!("{} is interrupted already.", row.ticket)
+        } else if row.since > 0 {
+            format!(
+                "Claude isn't coding on {} right now ({}), so there is nothing to interrupt.",
+                row.ticket, row.said.words
+            )
         } else {
             format!(
                 "{} isn't working on this machine, so there is nothing to interrupt.",
@@ -1515,6 +1617,18 @@ mod tests {
     }
 
     #[test]
+    fn a_program_gets_the_same_files_for_some_seconds() {
+        let p = std::env::temp_dir().join(format!("chr-files-{:08x}", rand::random::<u32>()));
+        std::fs::write(&p, r#"[1000,"4\t2\tsrc/cart.ts"]"#).unwrap();
+        assert_eq!(lately(&p, 1009).as_deref(), Some("4\t2\tsrc/cart.ts"));
+        for now in [1010, 999] {
+            assert!(lately(&p, now).is_none(), "{now}");
+        }
+        let _ = std::fs::remove_file(&p);
+        assert!(lately(&p, 1001).is_none());
+    }
+
+    #[test]
     fn without_a_terminal_attach_is_a_plain_stream() {
         let fake = Fake::default();
         fake.said
@@ -1631,11 +1745,27 @@ mod tests {
     #[test]
     fn a_script_sees_why_the_teams_runs_are_missing() {
         let none: Vec<String> = vec![];
-        let v = runs_json(&none, Some(Err("Try again in a minute.".into())));
+        let v = runs_json(
+            &none,
+            Some(Err("Try again in a minute.".into())),
+            None,
+            vec![],
+        );
         assert!(v["team"].is_null());
         assert_eq!(v["team_error"], "Try again in a minute.");
-        let v = runs_json(&none, Some(Ok(vec![])));
-        assert!(v["team"].is_array() && v.get("team_error").is_none());
+        // The team's list stays as it was: what runs do now is in `all`.
+        let row = RunRow {
+            live: Some(Box::default()),
+            ..Default::default()
+        };
+        let v = runs_json(
+            &none,
+            Some(Ok(vec![row])),
+            None,
+            vec![serde_json::json!({})],
+        );
+        assert!(v.get("team_error").is_none() && v["team"][0].get("live").is_none());
+        assert_eq!(v["all"].as_array().unwrap().len(), 1);
     }
 
     #[test]

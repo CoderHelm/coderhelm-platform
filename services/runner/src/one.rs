@@ -6,7 +6,7 @@
 use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::time::{Duration, Instant};
 
-use runner_api::steer::{AnswerPost, GivenAnswer, RunQuestion};
+use runner_api::steer::{AnswerPost, GivenAnswer, RunQuestion, RunRow};
 
 use crate::form;
 use crate::home;
@@ -20,6 +20,11 @@ const OUT_OF_TIME: i32 = 124;
 /// The run now: this machine's word on it and the server's, when it answers.
 fn again(id: &str, remote: Option<&Remote>, server: &str) -> Option<Row> {
     let asked = remote.and_then(|r| r.runs_of(&[id.to_string()]).ok());
+    row_from(id, asked, server)
+}
+
+/// The run's row, with what the server answered just now (`asked`).
+fn row_from(id: &str, asked: Option<Vec<RunRow>>, server: &str) -> Option<Row> {
     let known = match &asked {
         Some(rows) => runs::learn(rows, false),
         None => runs::known(),
@@ -152,17 +157,41 @@ fn file_lines(numstat: &str) -> String {
 /// `coderhelm show <run> [--json]`.
 pub fn cmd_show(args: &[String]) -> i32 {
     let (key, as_json) = split(args);
+    if as_json {
+        crate::steer_cli::for_a_program();
+    }
     let row = match anywhere(key, "coderhelm show FERN-12") {
         Ok(r) => r,
         Err(c) => return c,
     };
     let cfg = home::Config::load();
-    let row = again(&row.run_id, remote_of(&cfg).as_ref(), &cfg.server()).unwrap_or(row);
-    let files = crate::steer_cli::changed_files(&row.run_id)
-        .ok()
-        .map(|f| file_lines(&f));
+    let remote = remote_of(&cfg).ok_or_else(|| {
+        cfg.not_connected("This machine isn't set up for CoderHelm. Run: coderhelm setup")
+    });
+    let id = std::slice::from_ref(&row.run_id);
+    let asked = remote.as_ref().map_err(String::clone);
+    let asked = asked.and_then(|r| r.runs_of(id));
+    let said = asked.as_ref().ok();
+    let said = said.and_then(|a| a.iter().find(|x| x.run_id == row.run_id));
+    let said = said.cloned();
+    let mut trouble = asked.as_ref().err().cloned();
+    let row = row_from(&row.run_id, asked.ok(), &cfg.server()).unwrap_or(row);
+    let files = match as_json {
+        true => crate::steer_cli::changed_files_lately(&row.run_id),
+        false => crate::steer_cli::changed_files(&row.run_id).ok(),
+    };
+    let files = files.map(|f| file_lines(&f));
     if as_json {
         let mut v = json(&row);
+        // Once it didn't answer, it isn't waited for a second time.
+        let view = match remote.ok().filter(|_| trouble.is_none()) {
+            Some(r) => r.view(&row.run_id).unwrap_or_else(|why| {
+                trouble = Some(why);
+                None
+            }),
+            None => None,
+        };
+        crate::now::add_to(&mut v, &row, said.as_ref(), view);
         v["changes"] = files
             .as_deref()
             .map(|f| f.lines().map(str::to_string).collect::<Vec<_>>())
@@ -173,7 +202,11 @@ pub fn cmd_show(args: &[String]) -> i32 {
             println!("{l}");
         }
     }
-    0
+    if let Some(why) = &trouble {
+        eprintln!("{why}");
+    }
+    // This machine knows its own run without CoderHelm.
+    i32::from(as_json && trouble.is_some() && !crate::now::is_here(&row))
 }
 
 const HOW_TO_ANSWER: &str = "coderhelm answer <run> \"your answer\", or with --json and \

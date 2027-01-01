@@ -63,6 +63,10 @@ fn lists() -> Vec<(&'static str, Vec<&'static str>)> {
             "local_runs::steer::ROW_FIELDS",
             super::local_runs::steer::ROW_FIELDS.to_vec(),
         ),
+        (
+            "local_runs::steer::ROW_FIELDS with run_now::FIELDS",
+            super::local_runs::steer::fields(true),
+        ),
     ]
 }
 

@@ -349,6 +349,14 @@ impl Brief {
     }
 }
 
+/// Whether a task number stands for more than one of a round's tasks: in a
+/// round over several repositories each one's tasks can start at 1 again.
+/// What such a round reports of a number says nothing of which task it is.
+pub fn numbers_repeat<'a>(ids: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    !ids.into_iter().all(|id| seen.insert(id))
+}
+
 /// The folder of `repo`'s copy under a round's folder, when the round
 /// spans several repositories: its name, or `owner-name` when two of the
 /// round's repositories share a name.

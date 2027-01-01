@@ -84,6 +84,11 @@ pub struct Parser {
     answers: HashMap<String, u64>,
     /// Of those, the tokens read again from the cache.
     rereads: HashMap<String, u64>,
+    /// What the session itself (not a helper of it) held at its last answer,
+    /// in tokens. 0 before the first.
+    pub context_used: u64,
+    /// The most it can hold, as Claude Code says when it ends. 0 before.
+    pub context_limit: u64,
 }
 
 /// What one tool call does, in a few words.
@@ -586,6 +591,10 @@ impl Parser {
                 let again = v["message"]["usage"]["cache_read_input_tokens"]
                     .as_u64()
                     .unwrap_or(0);
+                if n > 0 && v["parent_tool_use_id"].is_null() {
+                    let said = &v["message"]["usage"];
+                    self.context_used = n - said["output_tokens"].as_u64().unwrap_or(0);
+                }
                 if !id.is_empty() && n > 0 {
                     let kept = self.rereads.entry(id.to_string()).or_default();
                     *kept = again.max(*kept);
@@ -740,6 +749,9 @@ impl Parser {
                     let input = d["tool_input"].clone();
                     out.extend(self.blocked(&tool, &id, Some(&input)));
                 }
+                if let Some(n) = v["modelUsage"][&self.model]["contextWindow"].as_u64() {
+                    self.context_limit = n;
+                }
                 let usage = &v["usage"];
                 self.input_tokens = usage["input_tokens"].as_u64().unwrap_or(0)
                     + usage["cache_creation_input_tokens"].as_u64().unwrap_or(0)
@@ -846,6 +858,34 @@ impl Parser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the session holds is its own newest answer's, never a helper's,
+    /// and how much it can hold comes with its end.
+    #[test]
+    fn the_context_is_the_sessions_own() {
+        let mut p = Parser::default();
+        let mut feed = |v: Value| {
+            p.feed(&v.to_string(), 1);
+            (p.context_used, p.context_limit)
+        };
+        let says = |id: &str, helper: Value, cached: u64| {
+            serde_json::json!({"type": "assistant", "parent_tool_use_id": helper,
+                "message": {"id": id, "content": [], "usage": {"input_tokens": 10,
+                    "cache_creation_input_tokens": 200, "cache_read_input_tokens": cached,
+                    "output_tokens": 55}}})
+        };
+        let init = serde_json::json!({"type": "system", "subtype": "init",
+            "model": "claude-opus-5-6"});
+        assert_eq!(feed(init), (0, 0));
+        assert_eq!(feed(says("m1", Value::Null, 4_000)), (4_210, 0));
+        assert_eq!(feed(says("m2", "tool_1".into(), 90)), (4_210, 0));
+        // Shortened: it holds less than before.
+        assert_eq!(feed(says("m3", Value::Null, 700)), (910, 0));
+        let end = serde_json::json!({"type": "result", "subtype": "success", "modelUsage": {
+            "claude-opus-5-6": {"contextWindow": 1_000_000},
+            "claude-haiku-4-5": {"contextWindow": 200_000}}});
+        assert_eq!(feed(end), (910, 1_000_000));
+    }
 
     #[test]
     fn counts_for_each_framework() {

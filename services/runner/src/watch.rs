@@ -1628,6 +1628,9 @@ fn beside(r: Remote, rx: Receiver<Want>, tell: Tell) {
                     | "asking"
                     | "setting up"
                     | "interrupted"
+                    | "finishing"
+                    | "reviewing"
+                    | "checking"
                     | "awaiting_start"
             )
         }) || elsewhere;

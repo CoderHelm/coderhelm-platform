@@ -457,12 +457,28 @@ pub(crate) async fn other_run_of(
     team_id: &str,
     item: &Item,
 ) -> Result<Option<(String, String)>, String> {
-    let runs = runs_of(state, team_id, item).await?;
-    let id = |r: &Item| field(r, "run_id").to_string();
-    if let Some((run, who)) = with_person(&runs) {
-        return Ok(Some((id(run), theirs(&who))));
+    Ok(beside(&runs_of(state, team_id, item).await?, item))
+}
+
+/// [`other_run_of`] among runs that were `read` already, of any ticket.
+pub(crate) fn other_run_among(read: &[Item], item: &Item) -> Option<(String, String)> {
+    let ticket = field(item, "ticket_id");
+    if ticket.is_empty() {
+        return None;
     }
-    Ok(at_work(&runs, field(item, "run_id"), chrono::Utc::now()).map(|(r, why)| (id(r), why)))
+    let same = |r: &&Item| field(r, "ticket_id") == ticket;
+    let issue = field(item, "ticket_source") == "github";
+    let runs = read.iter().filter(same).cloned().collect();
+    beside(&own_runs(runs, issue.then(|| field(item, "repo"))), item)
+}
+
+/// The run among a ticket's `runs` to go to instead of `item`, and why.
+fn beside(runs: &[Item], item: &Item) -> Option<(String, String)> {
+    let id = |r: &Item| field(r, "run_id").to_string();
+    if let Some((run, who)) = with_person(runs) {
+        return Some((id(run), theirs(&who)));
+    }
+    at_work(runs, field(item, "run_id"), chrono::Utc::now()).map(|(r, why)| (id(r), why))
 }
 
 /// The run among `runs`, other than `mine`, that works or waits, and why
