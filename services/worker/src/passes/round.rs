@@ -976,7 +976,7 @@ pub(crate) async fn round_files(
         return Ok(files);
     }
     let changes = round_changes(pr, wip, base_sha).await?;
-    for c in changes.map(|(c, _)| c).unwrap_or_default() {
+    for c in changes.map(|c| c.files).unwrap_or_default() {
         if !files.contains(&c.path) {
             files.push(c.path);
         }
@@ -1394,31 +1394,47 @@ async fn blobs(
     Ok(files)
 }
 
-/// What a round changed on its WIP branch since `base_sha`, with each
-/// file's counts and patch when the compare gave them (the commit message
-/// is checked against them, `common::push_gate::true_message`). `Ok(None)`
+/// What a round changed on its WIP branch.
+pub(crate) struct Changes {
+    pub files: Vec<Changed>,
+    /// Each file's counts and patch, when the compare gave them: the commit
+    /// message is checked against them (`common::push_gate::true_message`).
+    pub counts: Vec<common::push_gate::FileChange>,
+    /// The messages of its commits, when GitHub gave them.
+    pub messages: Vec<String>,
+}
+
+/// What a round changed on its WIP branch since `base_sha`. `Ok(None)`
 /// when the WIP branch isn't there (the round saved nothing). A compare
 /// GitHub refuses, or cuts short, is read another way: the two trees, file by
 /// file.
-async fn round_changes(
+pub(crate) async fn round_changes(
     pr: &Pr<'_>,
     wip: &str,
     base_sha: &str,
-) -> Result<Option<(Vec<Changed>, Vec<common::push_gate::FileChange>)>, String> {
+) -> Result<Option<Changes>, String> {
     let (github, owner, repo) = (pr.github, pr.owner, pr.repo);
+    let mut messages = Vec::new();
+    let said = |c: &serde_json::Value| -> Vec<String> {
+        let commits = c["commits"].as_array().into_iter().flatten();
+        let said = commits.filter_map(|m| m["commit"]["message"].as_str());
+        said.map(String::from).collect()
+    };
     let first = match github.get_diff(owner, repo, base_sha, wip).await {
         // As many files as GitHub lists at most: there may be more.
         Ok(c)
             if c["files"].as_array().map_or(0, Vec::len)
                 >= crate::clients::github::COMPARE_FILES_PAGE =>
         {
+            messages = said(&c);
             "the compare lists only some of the files".into()
         }
         Ok(c) => {
-            return Ok(Some((
-                changed_from_compare(&c),
-                common::push_gate::changes_of(&c),
-            )))
+            return Ok(Some(Changes {
+                files: changed_from_compare(&c),
+                counts: common::push_gate::changes_of(&c),
+                messages: said(&c),
+            }))
         }
         Err(e) => e,
     };
@@ -1430,7 +1446,11 @@ async fn round_changes(
     }
     warn!(wip, error = %first, "Compare refused; reading the round's changes from the trees");
     match between_trees(github, owner, repo, base_sha, wip).await {
-        Ok(changes) => Ok(Some((changes, Vec::new()))),
+        Ok(files) => Ok(Some(Changes {
+            files,
+            counts: Vec::new(),
+            messages,
+        })),
         Err(e) => Err(format!(
             "its changes couldn't be read ({first}; reading the trees: {e})"
         )),
@@ -1480,7 +1500,12 @@ pub(crate) async fn land_agreeing(
                 .await;
         let own = super::green_fix::own_round(message);
         if !fixes.is_empty() || own {
-            if let Ok(Some((_, counts))) = round_changes(pr, wip, base_sha).await {
+            let changes = match round_changes(pr, wip, base_sha).await {
+                Ok(changes) => changes,
+                Err(why) => return Landed::Refused(why),
+            };
+            if let Some(changes) = changes {
+                let counts = changes.counts;
                 let ours: Vec<(String, String)> =
                     counts.into_iter().map(|c| (c.path, c.patch)).collect();
                 // A fix the checks passed with stays whatever the account
@@ -1541,7 +1566,7 @@ async fn writable_head(pr: &Pr<'_>, ours: &[Changed], base_sha: &str) -> Result<
     let changes = if status == "ahead" {
         round_changes(pr, &head, base_sha)
             .await
-            .map(|c| c.map(|(changes, _)| changes))
+            .map(|c| c.map(|c| c.files))
     } else {
         between_trees(github, owner, repo, base_sha, &head)
             .await
@@ -1579,7 +1604,7 @@ pub(crate) async fn land(pr: &Pr<'_>, wip: &str, base_sha: &str, message: &str) 
         return Landed::Refused("the round has no WIP branch to land".into());
     }
     let (ours, counts) = match round_changes(pr, wip, base_sha).await {
-        Ok(Some(c)) => c,
+        Ok(Some(c)) => (c.files, c.counts),
         Ok(None) => return Landed::Nothing,
         Err(why) => return Landed::Refused(why),
     };

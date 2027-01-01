@@ -10536,32 +10536,168 @@ fn work_an_earlier_round_left_gets_its_own_branch() {
     });
 }
 
-/// A round whose branch can't be read isn't done: the run says that it is
-/// unfinished, and on which branch its work is.
+impl Replay {
+    /// The comment the queue holds since `from`, when one was sent on.
+    fn comes_back_since(&self, from: usize) -> Option<common::messages::FeedbackMessage> {
+        let sent = self.aws.store.sent();
+        let mut comments = sent[from..]
+            .iter()
+            .filter_map(|b| match serde_json::from_str(b) {
+                Ok(WorkerMessage::Feedback(m)) => Some(m),
+                _ => None,
+            });
+        comments.next_back()
+    }
+}
+
+/// A round whose files can't be read goes on in a fresh step once they can. In
+/// the end the run says that it is unfinished, and on which branch its work is.
 #[test]
-fn a_round_that_cannot_be_read_is_unfinished() {
+fn a_round_that_cannot_be_read_goes_on() {
     deep(|| async {
-        let r = Replay::first_round_landed().await;
-        r.has_a_pull_request().await;
-        let path = "src/cart/summary.ts";
-        let next = r.a_step_after((path, SHORTER)).await;
-        let branch = r.row()["branch"].as_str().unwrap().to_string();
-        let wip = common::run_round::wip_branch(&branch);
-        let compared: &'static str = format!("...{wip}").leak();
-        r.git.lock().unwrap().refuses = Some(compared);
-        crate::passes::feedback::run(&r.state, next).await.unwrap();
-        r.git.lock().unwrap().refuses = None;
-        let (row, story) = (r.row(), r.whole_story());
-        assert_ne!(r.holds(&branch, path).as_deref(), Some(SHORTER), "{story}");
-        assert_eq!(r.holds(&wip, path).as_deref(), Some(SHORTER), "{story}");
-        let left = &row["round_incomplete"];
-        assert_eq!(left["wip_branch"], json!(wip), "{row:#}");
-        let why = left["reason"].to_string();
-        assert!(why.contains("couldn't be read from GitHub"), "{why}");
-        let notes = row["progress_notes"].to_string();
-        let kept = format!("What it saved is kept on branch `{wip}`");
-        assert!(notes.contains(&kept), "{notes}");
-        assert!(!notes.contains("It saved no work"), "{notes}");
+        // What can't be read is the file's text before the round.
+        for (mends, change) in [(true, "edits"), (true, "removes"), (false, "edits")] {
+            let r = Replay::first_round_landed().await;
+            r.has_a_pull_request().await;
+            let path = "src/cart/summary.ts";
+            let branch = r.row()["branch"].as_str().unwrap().to_string();
+            let before = r.holds(&branch, path);
+            assert!(before.is_some());
+            let start = at(&r, &branch);
+            let mut next = r.a_step_after((path, SHORTER)).await;
+            let wip = common::run_round::wip_branch(&branch);
+            if change == "removes" {
+                let mut g = r.git.lock().unwrap();
+                g.coderhelm_removes(&wip, path, "SHOP-42: Without it");
+            }
+            let after = r.holds(&wip, path);
+            let unread: &'static str = format!("{path}?ref={start}").leak();
+            r.git.lock().unwrap().refuses = Some(unread);
+            let mut steps = 0;
+            loop {
+                let from = r.aws.store.sent().len();
+                crate::passes::feedback::run(&r.state, next).await.unwrap();
+                let story = r.whole_story();
+                assert_eq!(r.holds(&branch, path), before, "{change} {story}");
+                assert_eq!(r.holds(&wip, path), after, "{change} {story}");
+                let Some(again) = r.comes_back_since(from) else {
+                    break;
+                };
+                steps += 1;
+                assert_eq!(again.round_attempt, 1 + steps, "{change} {story}");
+                assert!(steps < 20, "{change} {story}");
+                next = again;
+                if mends {
+                    r.git.lock().unwrap().refuses = None;
+                    crate::passes::feedback::run(&r.state, next).await.unwrap();
+                    break;
+                }
+            }
+            r.git.lock().unwrap().refuses = None;
+            let (row, story) = (r.row(), r.whole_story());
+            assert!(steps > 0, "{change} {story}");
+            if mends {
+                assert_eq!(r.holds(&branch, path), after, "{change} {story}");
+                continue;
+            }
+            let left = &row["round_incomplete"];
+            assert_eq!(left["wip_branch"], json!(wip), "{row:#}");
+            let why = left["reason"].to_string();
+            assert!(why.contains("couldn't be read from GitHub"), "{why}");
+            let notes = row["progress_notes"].to_string();
+            assert!(!notes.contains("It saved no work"), "{notes}");
+        }
+    });
+}
+
+/// The checks read every file that lands: also when GitHub refuses the compare,
+/// or lists only some of the files.
+#[test]
+fn every_file_that_lands_is_checked() {
+    deep(|| async {
+        for many in [false, true] {
+            let r = Replay::first_round_landed().await;
+            r.has_a_pull_request().await;
+            // Its level changes, and no test says so.
+            let path = "zz/total.ts";
+            let (quiet, loud) = (
+                "console.info(\"The total was rounded up\");\n",
+                "console.error(\"The total was rounded up\");\n",
+            );
+            let branch = r.row()["branch"].as_str().unwrap().to_string();
+            let wip = common::run_round::wip_branch(&branch);
+            r.git
+                .lock()
+                .unwrap()
+                .coderhelm_writes(&branch, (path, quiet), "SHOP-42: Total");
+            let start = at(&r, &branch);
+            let next = r.a_step_after((path, loud)).await;
+            {
+                let mut g = r.git.lock().unwrap();
+                if many {
+                    for n in 0..crate::clients::github::COMPARE_FILES_PAGE {
+                        let file = format!("src/notes/{n:03}.ts");
+                        let text = format!("export const note{n} = {n};\n");
+                        g.coderhelm_writes(&wip, (&file, &text), "SHOP-42: A note");
+                    }
+                } else {
+                    let compared: &'static str = format!("{start}...{wip}").leak();
+                    g.refuses = Some(compared);
+                }
+            }
+            crate::passes::feedback::run(&r.state, next).await.unwrap();
+            r.git.lock().unwrap().refuses = None;
+            let (row, story) = (r.row(), r.whole_story());
+            assert_eq!(r.holds(&branch, path).as_deref(), Some(quiet), "{story}");
+            assert_eq!(r.holds(&wip, path).as_deref(), Some(loud), "{story}");
+            let left = &row["round_incomplete"];
+            assert_eq!(left["held"], json!(true), "{row:#}");
+            let why = left["reason"].to_string();
+            assert!(why.contains("no test asserting"), "{why}");
+        }
+    });
+}
+
+/// A later step whose run can't be read comes again, and the round's branch
+/// stays as it is. When it can't be sent on, the queue keeps it.
+#[test]
+fn a_step_that_cannot_read_its_round_comes_again() {
+    use crate::passes::{comes_back, feedback};
+    deep(|| async {
+        for queue in [true, false] {
+            let mut r = Replay::first_round_landed().await;
+            r.has_a_pull_request().await;
+            let path = "src/cart/summary.ts";
+            let next = r.a_step_after((path, SHORTER)).await;
+            let branch = r.row()["branch"].as_str().unwrap().to_string();
+            let wip = common::run_round::wip_branch(&branch);
+            let (was, head) = (r.holds(&branch, path), at(&r, &wip));
+            let from = r.aws.store.sent().len();
+            let url = r.state.config.feedback_queue_url.clone();
+            if !queue {
+                r.state.config.feedback_queue_url = String::new();
+            }
+            // The step begins, and then its run can't be read.
+            let store = r.aws.store.clone();
+            let unread = move || store.fail_reads("runs", TEAM);
+            r.git.lock().unwrap().meanwhile = Some(("GET pulls/1".into(), Box::new(unread)));
+            let (done, again) = comes_back::watched(feedback::run(&r.state, next.clone())).await;
+            r.aws.store.reads_work_again();
+            r.state.config.feedback_queue_url = url;
+            let story = r.whole_story();
+            assert!(r.git.lock().unwrap().meanwhile.is_none(), "{story}");
+            assert_eq!(done.is_ok(), queue, "{story}");
+            assert_eq!(again, !queue, "{story}");
+            assert_eq!(at(&r, &wip), head, "{story}");
+            assert_eq!(r.holds(&branch, path), was, "{story}");
+            let sent = r.comes_back_since(from);
+            assert_eq!(sent.is_some(), queue, "{story}");
+            let next = sent.unwrap_or(next);
+            assert_eq!(next.round_attempt, 1, "{story}");
+            feedback::run(&r.state, next).await.unwrap();
+            let story = r.whole_story();
+            assert_eq!(r.holds(&branch, path).as_deref(), Some(SHORTER), "{story}");
+        }
     });
 }
 
@@ -10681,7 +10817,9 @@ fn a_message_isnt_quoted_by_what_is_written_later() {
         // The run keeps why as it was said; the pull request doesn't say it.
         let place = "the price list";
         let round = comment_on(&r, 2);
-        let on_it = feedback::keep_code_with_outside(&r.state, &gh, &round, place, SAID).await;
+        let on_it = feedback::keep_code_with_outside(&r.state, &gh, &round, place, SAID)
+            .await
+            .unwrap();
         let story = r.whole_story();
         assert!(on_it, "{story}");
         let kept = r.row()["fix_decision"].to_string();
