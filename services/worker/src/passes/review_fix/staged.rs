@@ -39,6 +39,9 @@ pub struct Staged {
     /// that aren't text. The checks can't judge them; the landing reads them.
     /// What happened to each that isn't text; empty for the others.
     beyond_text: Mutex<BTreeMap<String, &'static str>>,
+    /// The files the round moved, by their new path, with the text each had
+    /// where it was.
+    moved: Mutex<BTreeMap<String, String>>,
 }
 
 impl Staged {
@@ -71,6 +74,18 @@ impl Staged {
         if let Ok(mut b) = self.beyond_text.lock() {
             b.insert(path.to_string(), what);
         }
+    }
+
+    /// `path` is where a file with the text `was` went.
+    pub fn note_moved(&self, path: &str, was: &str) {
+        if let Ok(mut m) = self.moved.lock() {
+            m.insert(path.to_string(), was.to_string());
+        }
+    }
+
+    /// The text of a moved file where it was.
+    pub fn moved_from(&self, path: &str) -> Option<String> {
+        self.moved.lock().ok()?.get(path).cloned()
     }
 
     /// The files the round changed that aren't text, and what happened to each.

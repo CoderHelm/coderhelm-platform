@@ -2094,6 +2094,29 @@ impl TicketSource {
     }
 }
 
+/// What a check of a round's work found that only a later check can close,
+/// from one step to the next.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct ChecksOpen {
+    /// The line of a test suite that failed and hasn't run since.
+    pub red: String,
+    /// A file that isn't text changed, no comment asked for it, and it
+    /// wasn't judged again since.
+    pub beyond: bool,
+    /// Files that no longer parse since the checks took hunks out of them, and
+    /// the problem.
+    pub cut: Vec<(String, String)>,
+    /// Files the coder was told look off, each with a mark of its text then.
+    pub asked: Vec<(String, String)>,
+}
+
+impl ChecksOpen {
+    pub fn is_empty(&self) -> bool {
+        *self == ChecksOpen::default()
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct FeedbackMessage {
     pub team_id: String,
@@ -2142,6 +2165,9 @@ pub struct FeedbackMessage {
     /// step's coder mends it. Empty for any other step.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub checks_found: String,
+    /// What the checks of an earlier step left open in this round's work.
+    #[serde(default, skip_serializing_if = "ChecksOpen::is_empty")]
+    pub checks_open: ChecksOpen,
     /// Set when the round adds fixes to (or takes major bumps out of) a
     /// security bundle's pull request: its tokens count as that security
     /// ticket's fix run (`crate::security_fixes`).

@@ -55,6 +55,8 @@ use crate::clients::github::GitHubClient;
 use crate::models::TokenUsage;
 use crate::WorkerState;
 
+use common::messages::ChecksOpen;
+
 pub use staged::Staged;
 
 /// The WIP checkpoint the checks' reverts are written with.
@@ -97,7 +99,10 @@ pub async fn load_wip(
     for c in &changes.files {
         if let Some(prev) = &c.previous {
             match held_at(pr, prev, base_sha).await? {
-                Held::Text(old) => staged.write(prev, Some(old), None),
+                Held::Text(old) => {
+                    staged.note_moved(&c.path, &old);
+                    staged.write(prev, Some(old), None)
+                }
                 Held::Nothing => {}
                 Held::NotText => staged.note_beyond_text(prev, "removed"),
             }
@@ -331,41 +336,17 @@ pub struct Check {
     pub findings: Vec<String>,
     /// Evidence lines for the PR.
     pub evidence: Vec<String>,
-    /// Why the round must not be pushed (only from the last check).
+    /// Why the round must not be pushed (only from the last check, or from a
+    /// first one that has nothing for the agent).
     pub hold: Vec<String>,
     pub suite: Option<suite::Outcome>,
+    /// What only a later check can close.
+    pub open: ChecksOpen,
     /// The hunks couldn't be compared with the comments.
     scope_unread: bool,
-    /// A file changed that no comment asked for, and it couldn't be put back.
-    beyond_the_ask: bool,
 }
 
 impl Check {
-    /// What `first` found in the same work, and this check, the last one,
-    /// couldn't look at again: nothing shows that it was mended.
-    pub fn still_open(&self, first: &Check) -> Vec<String> {
-        let ran = |s: &Option<suite::Outcome>| {
-            matches!(
-                s,
-                Some(suite::Outcome::Passed { .. } | suite::Outcome::Failed { .. })
-            )
-        };
-        let mut open = Vec::new();
-        if let Some(red @ suite::Outcome::Failed { .. }) = &first.suite {
-            if !ran(&self.suite) {
-                open.push(format!("{}. It couldn't run again after that", red.line()));
-            }
-        }
-        if self.scope_unread && first.beyond_the_ask {
-            open.push(
-                "its changes went beyond the review comments, and couldn't be compared with them \
-                 again"
-                    .to_string(),
-            );
-        }
-        open
-    }
-
     /// The message for the agent's one fix-up turn, when there is anything.
     pub fn retry_prompt(&self) -> Option<String> {
         if self.findings.is_empty() {
@@ -388,12 +369,14 @@ impl Check {
 
 /// Checks the staged round. `last` is the check after the fix-up turn: it
 /// takes out what is still out of scope and decides whether the push is
-/// held.
+/// held. `before`: what the check before it left open, in this step or an
+/// earlier one of the round.
 pub async fn check(
     round: &Round<'_>,
     staged: &Staged,
     usage: &mut TokenUsage,
     last: bool,
+    before: &ChecksOpen,
 ) -> Check {
     let mut out = Check::default();
     if staged.is_empty() {
@@ -410,7 +393,7 @@ pub async fn check(
         return out;
     }
 
-    parses_step(staged, last, &mut out);
+    let looks_off = parses_step(staged, last, before, &mut out);
 
     // 2. Logs.
     logs_step(round, staged, usage, last, &mut out).await;
@@ -428,27 +411,124 @@ pub async fn check(
     if let Some(s) = &out.suite {
         out.evidence.push(s.line());
     }
+    looks_off_step(looks_off, last, before, &mut out);
+    still_open(last, before, &mut out);
     out
 }
 
-/// Every file the round leaves still parses: also one that an earlier check, or
-/// an earlier step of the round, left broken.
-fn parses_step(staged: &Staged, last: bool, out: &mut Check) {
-    for (path, c) in staged.changes() {
+/// A file whose brackets don't add up as far as a count can tell.
+struct LooksOff {
+    path: String,
+    problem: String,
+    /// Of its text, to know a file the coder left as it is.
+    mark: String,
+}
+
+/// Whether the files the round leaves still parse. A data file is read by its
+/// own parser, and one the checks themselves broke is known: those go back to
+/// the coder, and the last check holds them. For any other code file brackets
+/// are only counted, which a right file can fail too: it is returned.
+fn parses_step(staged: &Staged, last: bool, before: &ChecksOpen, out: &mut Check) -> Vec<LooksOff> {
+    let mut looks_off = Vec::new();
+    let changes = staged.changes();
+    for (path, c) in &changes {
         let Some(now) = &c.current else {
             continue;
         };
-        let Err(problem) = super::syntax_check::validate_change(&path, c.original.as_deref(), now)
-        else {
+        // A moved file is compared with its text where it was.
+        let moved = || {
+            let same = |(_, o): &&(String, staged::Change)| {
+                o.current.is_none() && o.original.as_ref() == Some(now)
+            };
+            staged
+                .moved_from(path)
+                .or_else(|| changes.iter().find(same).map(|_| now.clone()))
+        };
+        let was = c.original.clone().or_else(moved);
+        let Err(problem) = super::syntax_check::validate_change(path, was.as_deref(), now) else {
             continue;
         };
+        if out.open.cut.iter().any(|(p, _)| p == path) {
+            // Said by the scope check, which took the hunks out just now.
+            continue;
+        }
+        let ours = (path.clone(), problem.clone());
+        let cut = before.cut.contains(&ours);
+        if cut {
+            out.open.cut.push(ours);
+        }
+        if !cut && !super::syntax_check::is_data_file(path) {
+            looks_off.push(LooksOff {
+                path: path.clone(),
+                problem,
+                mark: suite::state_tag(&[(path.clone(), Some(now.clone()))]),
+            });
+            continue;
+        }
         let line = format!("`{path}` no longer parses ({problem})");
-        if last {
-            out.hold.push(line);
-        } else if !out.findings.iter().any(|f| f.contains(&line)) {
-            out.findings.push(format!(
+        match last {
+            true => out.hold.push(line),
+            false => out.findings.push(format!(
                 "{line}. Make it correct again with only what the comments asked for."
+            )),
+        }
+    }
+    looks_off
+}
+
+/// A code file whose brackets look off is said to the coder when something else
+/// goes back to it anyway, and once for the same text. It holds nothing: the
+/// tests and CI decide.
+fn looks_off_step(files: Vec<LooksOff>, last: bool, before: &ChecksOpen, out: &mut Check) {
+    let back = !last && !out.findings.is_empty();
+    out.open.asked.clone_from(&before.asked);
+    for LooksOff {
+        path,
+        problem,
+        mark,
+    } in files
+    {
+        let asked = (path, mark);
+        let path = &asked.0;
+        if back && !before.asked.contains(&asked) {
+            out.findings.push(format!(
+                "`{path}`: the bracket count looks off ({problem}). If the file is right, leave it."
             ));
+            out.open.asked.push(asked);
+        } else {
+            out.evidence.push(format!(
+                "Syntax: the bracket count of `{path}` looks off ({problem}); the tests and CI decide"
+            ));
+        }
+    }
+}
+
+/// What the check before this one found and this one couldn't look at again
+/// stays open: nothing shows that it was mended. It holds the round when
+/// nothing goes back to the agent.
+fn still_open(last: bool, before: &ChecksOpen, out: &mut Check) {
+    let decides = last || out.findings.is_empty();
+    out.open.red = match &out.suite {
+        Some(red @ suite::Outcome::Failed { .. }) => red.line(),
+        Some(suite::Outcome::Passed { .. }) => String::new(),
+        _ => before.red.clone(),
+    };
+    let ran = matches!(
+        out.suite,
+        Some(suite::Outcome::Passed { .. } | suite::Outcome::Failed { .. })
+    );
+    if decides && !ran && !before.red.is_empty() {
+        out.hold
+            .push(format!("{}. It couldn't run again after that", before.red));
+    }
+    if out.scope_unread && before.beyond {
+        out.open.beyond = true;
+        if decides {
+            out.hold.push(
+                "its changes went beyond the review comments, and couldn't be compared with them \
+                 again"
+                    .to_string(),
+            );
         }
     }
 }
@@ -624,7 +704,7 @@ async fn scope_step(
     // No text to take out of one: the coder mends it, or a person decides.
     for id in &files {
         let (path, what) = &not_text[id - hunks.len() - 1];
-        out.beyond_the_ask = true;
+        out.open.beyond = true;
         let line =
             format!("`{path}`, which isn't text, is {what}, and no review comment asked for that");
         match last {
@@ -663,8 +743,12 @@ async fn scope_step(
             .iter()
             .find(|(p, _)| *p == path)
             .and_then(|(_, c)| c.original.clone());
-        if let Err(problem) = super::syntax_check::validate_change(&path, original.as_deref(), &now)
-        {
+        // With the hunks it may have looked off already.
+        let was = before
+            .iter()
+            .find(|(p, _)| *p == path)
+            .and_then(|(_, c)| c.current.clone());
+        if let Some(problem) = broken_by_the_cut(&path, original.as_deref(), was.as_deref(), &now) {
             if last {
                 staged.restore(&path);
                 out.evidence.push(format!(
@@ -677,8 +761,25 @@ async fn scope_step(
                      again with only what the comments asked for.",
                     reverted.join("; ")
                 ));
+                out.open.cut.push((path, problem));
             }
         }
+    }
+}
+
+/// What is wrong with a file since hunks were taken out of it: nothing that it
+/// had before the round, or with the hunks still in it.
+fn broken_by_the_cut(
+    path: &str,
+    original: Option<&str>,
+    with_them: Option<&str>,
+    now: &str,
+) -> Option<String> {
+    use super::syntax_check::validate_change;
+    let problem = validate_change(path, original, now).err()?;
+    match with_them {
+        Some(was) => validate_change(path, Some(was), now).err(),
+        None => Some(problem),
     }
 }
 
@@ -1661,46 +1762,120 @@ mod tests {
         }
     }
 
-    /// A file that an earlier step left broken goes back to the coder, and is
-    /// held when this check is the last one.
+    /// A data file that no longer parses goes back to the coder, and the last
+    /// check holds it. So does a code file the checks broke, while it is broken
+    /// the same way.
     #[test]
-    fn a_file_that_no_longer_parses_is_found_by_every_check() {
-        let staged = Staged::new();
+    fn a_file_that_no_longer_parses_never_lands() {
         let (was, now) = ("export const a = () => {};\n", "export const a = () => {\n");
-        staged.write("src/a.ts", Some(was.into()), Some(now.into()));
-        for last in [false, true] {
-            let mut out = Check::default();
-            parses_step(&staged, last, &mut out);
-            assert_eq!(out.hold.len(), usize::from(last), "{out:?}");
-            assert_eq!(out.findings.len(), usize::from(!last), "{out:?}");
+        let problem = broken_by_the_cut("src/a.ts", Some(was), Some(was), now).unwrap();
+        let cut = ChecksOpen {
+            cut: vec![("src/a.ts".into(), problem)],
+            ..Default::default()
+        };
+        let data = ("src/a.json", "{}\n", "{\n", ChecksOpen::default());
+        for (path, was, now, before) in [data, ("src/a.ts", was, now, cut)] {
+            let staged = Staged::new();
+            staged.write(path, Some(was.into()), Some(now.into()));
+            for last in [false, true] {
+                let mut out = Check::default();
+                assert!(parses_step(&staged, last, &before, &mut out).is_empty());
+                assert_eq!(out.hold.len(), usize::from(last), "{out:?}");
+                assert_eq!(out.findings.len(), usize::from(!last), "{out:?}");
+                assert_eq!(out.open.cut, before.cut);
+            }
         }
     }
 
-    /// What was red and couldn't run again is still open; what ran again isn't.
+    const SAYS_ITS_READY: &str =
+        "export const Note = ({ ok }: Props) => (\n  <div>{ok && <p>It's ready</p>}</div>\n);\n";
+
+    /// A right file can fail a count of brackets: it holds nothing, and its
+    /// coder hears of it once, with what goes back anyway.
+    #[test]
+    fn a_bracket_count_holds_no_code() {
+        let was = "export const Note = () => <div />;\n";
+        let staged = Staged::new();
+        staged.write(
+            "src/Note.tsx",
+            Some(was.into()),
+            Some(SAYS_ITS_READY.into()),
+        );
+        let look = |last: bool, other: bool, before: &ChecksOpen| {
+            let mut out = Check::default();
+            let off = parses_step(&staged, last, before, &mut out);
+            assert_eq!(off.len(), 1);
+            if other {
+                out.findings.push("The tests are red.".into());
+            }
+            looks_off_step(off, last, before, &mut out);
+            still_open(last, before, &mut out);
+            assert!(out.hold.is_empty(), "{out:?}");
+            out
+        };
+        let none = ChecksOpen::default();
+        for last in [false, true] {
+            let alone = look(last, false, &none);
+            assert!(alone.findings.is_empty(), "{alone:?}");
+            assert!(alone.evidence[0].contains("looks off"), "{alone:?}");
+        }
+        let said = look(false, true, &none);
+        assert!(said.findings[1].contains("If the file is right, leave it."));
+        let again = look(false, true, &said.open);
+        assert_eq!(again.findings.len(), 1, "{again:?}");
+        // Taking other hunks out of it didn't break it.
+        let less = SAYS_ITS_READY.replace("<div>", "<div >");
+        let with = Some(SAYS_ITS_READY);
+        assert!(broken_by_the_cut("src/Note.tsx", Some(was), with, &less).is_none());
+    }
+
+    /// A moved file is compared with its text where it was.
+    #[test]
+    fn a_moved_file_that_was_broken_isnt_new() {
+        for renamed in [true, false] {
+            let staged = Staged::new();
+            let broken = "{ \"a\": \n";
+            staged.write("old/broken.json", Some(broken.into()), None);
+            staged.write("new/broken.json", None, Some(broken.into()));
+            if renamed {
+                staged.note_moved("new/broken.json", broken);
+            }
+            let mut out = Check::default();
+            let off = parses_step(&staged, true, &ChecksOpen::default(), &mut out);
+            assert!(off.is_empty() && out.hold.is_empty(), "{out:?}");
+        }
+    }
+
+    /// What was red and couldn't run again is still open, also in a later step
+    /// of the round; what ran again isn't.
     #[test]
     fn a_red_suite_that_could_not_run_again_is_still_open() {
-        let red = || {
-            Some(suite::Outcome::Failed {
-                command: "npm test".into(),
-                source: "ci.yml".into(),
-                counts: None,
-                exit: Some(1),
-                tail: String::new(),
-                broke: vec![],
-            })
+        let red = || suite::Outcome::Failed {
+            command: "npm test".into(),
+            source: "ci.yml".into(),
+            counts: None,
+            exit: Some(1),
+            tail: String::new(),
+            broke: vec![],
         };
-        let first = Check {
-            suite: red(),
-            ..Default::default()
+        let after = |suite: suite::Outcome, last: bool, before: &ChecksOpen| {
+            let mut out = Check::default();
+            suite_step(suite, last, &mut out);
+            still_open(last, before, &mut out);
+            out
         };
-        let mut last = Check {
-            suite: Some(suite::Outcome::NotRun("no time".into())),
-            ..Default::default()
-        };
-        assert_eq!(last.still_open(&first).len(), 1);
-        last.suite = red();
-        assert!(last.still_open(&first).is_empty());
-        assert!(last.still_open(&Check::default()).is_empty());
+        let not_run = || suite::Outcome::NotRun("no time".into());
+        let none = ChecksOpen::default();
+        let first = after(red(), false, &none);
+        assert!(first.hold.is_empty() && !first.open.red.is_empty());
+        for last in [false, true] {
+            let then = after(not_run(), last, &first.open);
+            assert_eq!(then.hold.len(), 1, "{then:?}");
+            assert_eq!(then.open.red, first.open.red);
+            assert!(after(not_run(), last, &none).hold.is_empty());
+        }
+        // Said once when it is red again.
+        assert_eq!(after(red(), true, &first.open).hold.len(), 1);
     }
 
     #[test]

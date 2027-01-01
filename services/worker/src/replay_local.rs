@@ -10843,6 +10843,38 @@ fn what_a_step_without_a_coder_finds_goes_to_the_coder() {
     });
 }
 
+/// A right file whose brackets a count gets wrong lands, and its coder gets no
+/// turn to mend it.
+#[test]
+fn a_right_file_that_looks_off_lands() {
+    deep(|| async {
+        let r = Replay::first_round_landed().await;
+        r.has_a_pull_request().await;
+        let cloud = [("local_follow_choice", text("cloud"))];
+        r.tables().set_run(TEAM, &r.run, &cloud).await.unwrap();
+        let path = "src/cart/Note.tsx";
+        let branch = r.row()["branch"].as_str().unwrap().to_string();
+        let was = "export const Note = () => <div />;\n";
+        r.git
+            .lock()
+            .unwrap()
+            .coderhelm_writes(&branch, (path, was), "SHOP-42: Note");
+        let ready = "export const Note = ({ ok }: Props) => (\n  <div>{ok && <p>It's ready</p>}</div>\n);\n";
+        let off = crate::passes::syntax_check::validate_change(path, Some(was), ready);
+        assert!(off.is_err());
+        *r.coder.lock().unwrap() = vec![(path, ready.into(), "Say when it is ready".into())];
+        let from = r.called();
+        let asks = comment_on(&r, 2);
+        crate::passes::feedback::run(&r.state, asks).await.unwrap();
+        let story = r.whole_story();
+        assert_eq!(r.holds(&branch, path).as_deref(), Some(ready), "{story}");
+        assert!(
+            !r.was_asked(from, "Checks before the push found"),
+            "{story}"
+        );
+    });
+}
+
 /// Somebody changes the same file before a step without a coder lands: the
 /// work was written on an older head, so the coder works again from the new one,
 /// and that lands.

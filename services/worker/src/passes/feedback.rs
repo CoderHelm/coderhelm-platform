@@ -251,6 +251,7 @@ pub async fn run(
     if !goes_on_its_branch {
         msg.checks_only.clear();
         msg.checks_found.clear();
+        msg.checks_open = Default::default();
     }
     let held_work = if prior.is_none() {
         match outstanding_work(state, &github, &msg).await {
@@ -1607,7 +1608,12 @@ Rules:
         let loaded = staged.changes();
         // With no step left for its coder, the first check is the last one.
         let only = checks_only && !feedback_round.may_continue();
-        let first = super::review_fix::check(&checks_round, &staged, &mut usage, only).await;
+        let first =
+            super::review_fix::check(&checks_round, &staged, &mut usage, only, &msg.checks_open)
+                .await;
+        // What it leaves open goes with the round to its next step.
+        let mut carried = msg.clone();
+        carried.checks_open = first.open.clone();
         super::review_fix::write_back(
             &github,
             &msg.repo_owner,
@@ -1620,14 +1626,13 @@ Rules:
         let (staged, last) = match first.retry_prompt() {
             // No coder is in this step: one goes on with it in the next.
             Some(found) if checks_only => {
-                if back_to_the_coder(state, &msg, &feedback_round, &found).await {
+                if back_to_the_coder(state, &carried, &feedback_round, &found).await {
                     return Ok(());
                 }
                 let loaded = staged.changes();
-                let mut last =
-                    super::review_fix::check(&checks_round, &staged, &mut usage, true).await;
-                let open = last.still_open(&first);
-                last.hold.extend(open);
+                let last =
+                    super::review_fix::check(&checks_round, &staged, &mut usage, true, &first.open)
+                        .await;
                 super::review_fix::write_back(
                     &github,
                     &msg.repo_owner,
@@ -1695,7 +1700,7 @@ Rules:
                         )
                         .await,
                     );
-                    if back_to_the_coder(state, &msg, &stepped, &fix_up).await {
+                    if back_to_the_coder(state, &carried, &stepped, &fix_up).await {
                         return Ok(());
                     }
                 }
@@ -1712,12 +1717,13 @@ Rules:
                     Err(why) => {
                         let account = mended.then_some(response.as_str());
                         let round = (&feedback_round, account);
-                        return left_unread(state, &msg, &land_pr, round, &why).await;
+                        return left_unread(state, &carried, &land_pr, round, &why).await;
                     }
                 };
                 let loaded = staged.changes();
-                let mut last =
-                    super::review_fix::check(&checks_round, &staged, &mut usage, true).await;
+                let last =
+                    super::review_fix::check(&checks_round, &staged, &mut usage, true, &first.open)
+                        .await;
                 super::review_fix::write_back(
                     &github,
                     &msg.repo_owner,
@@ -1727,10 +1733,6 @@ Rules:
                     &staged,
                 )
                 .await;
-                if !mended {
-                    let open = last.still_open(&first);
-                    last.hold.extend(open);
-                }
                 (staged, last)
             }
             None => (staged, first),
@@ -1820,6 +1822,7 @@ Rules:
                         // What the checks found is mended, or it wouldn't
                         // have come to the landing.
                         next.checks_found.clear();
+                        next.checks_open = Default::default();
                         if plan.clean {
                             // The account is of work that is gone.
                             next.checks_only.clear();

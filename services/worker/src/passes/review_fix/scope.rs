@@ -22,7 +22,8 @@ shorten it there). \"out_of_scope\": nothing in the comments asks \
 for it: a similar line elsewhere the comment did not name, the same change applied to \
 neighbouring code, a refactor, a rename, reformatting, or a cleanup. When a comment names one \
 place, changes to other places that look the same are out of scope unless the comment says to \
-change all of them. Name the comment number a requested hunk serves. Give every hunk id exactly \
+change all of them. When the ticket's text is given, it counts only for the files that aren't \
+text: for every other hunk only the comments count. Name the comment number a requested hunk serves. Give every hunk id exactly \
 once.";
 
 /// The judge's answer schema.
@@ -351,6 +352,7 @@ mod tests {
         let p = prompt("Make the note bold.", &[], false, ticket, named);
         assert!(p.contains(ticket));
         assert!(p.contains("It is no review comment."));
+        assert!(SYSTEM.contains("it counts only for the files that aren't text"));
         assert!(SYSTEM.contains("a picture, snapshot or baseline that follows from a requested"));
     }
 
