@@ -386,8 +386,9 @@ impl PreviewAccess {
             "kind": self.kind.as_str(),
             "address": self.address,
             "secret_set": secret_set,
-            // Required counts only while it runs.
-            "ui_proof_required": self.ui_proof_required && self.proof_on(),
+            // As saved: a simulator's proof reads it with the browser's off,
+            // and a form that shows it off would save it off.
+            "ui_proof_required": self.ui_proof_required,
             "ui_proof": self.proof.as_str(),
             "sign_in": self.sign_in,
             "account_set": account_set,
@@ -555,7 +556,8 @@ mod tests {
         let a = PreviewAccess::from_item(&old).unwrap();
         assert!(!a.proof_on());
         assert_eq!(a.view(false, false)["ui_proof"], "off");
-        assert_eq!(a.view(false, false)["ui_proof_required"], false);
+        // What was saved is what the form shows, so saving it changes nothing.
+        assert_eq!(a.view(false, false)["ui_proof_required"], true);
         // Off, screenshots, screenshots and video: each its own choice.
         assert!(Proof::Off < Proof::Screenshots && Proof::Screenshots < Proof::Video);
         for p in [Proof::Off, Proof::Screenshots, Proof::Video] {

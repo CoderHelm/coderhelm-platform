@@ -223,3 +223,26 @@ fn it_runs_once_the_preview_settles_and_again_on_a_new_head() {
         false,
     ));
 }
+
+/// A proof that only waits for the head's other checks is no work: the
+/// rest of the watch goes on, until something changed or its hour is up.
+#[test]
+fn a_proof_that_waits_for_checks_holds_nothing_else_back() {
+    use crate::passes::pr_watch::{after_preview, ui_proof_rests, Act, Performed};
+    let wait = common::ui_proof::Wait {
+        head: "abc1234def56".into(),
+        since: 1000,
+        ..Default::default()
+    }
+    .to_json();
+    assert!(ui_proof_rests(&wait, "abc1234def56", false, 1600));
+    assert!(!ui_proof_rests(&wait, "abc1234def56", true, 1600));
+    assert!(!ui_proof_rests(&wait, "def", false, 1600));
+    let up = 1000 + common::ui_proof::WAIT_SECS;
+    assert!(!ui_proof_rests(&wait, "abc1234def56", false, up));
+    assert!(!ui_proof_rests("", "abc1234def56", false, 1600));
+    let after = |performed, due| after_preview(Act::Preview, performed, due);
+    assert_eq!(after(Performed::NotStarted, false), Act::Nothing);
+    assert_eq!(after(Performed::NotStarted, true), Act::Preview);
+    assert_eq!(after(Performed::Settled, false), Act::Preview);
+}

@@ -54,7 +54,7 @@ async fn record(
     state: &WorkerState,
     team_id: &str,
     repo: &str,
-) -> Option<(ExpoProof, HashMap<String, AttributeValue>)> {
+) -> Result<Option<(ExpoProof, HashMap<String, AttributeValue>)>, String> {
     let item = state
         .dynamo
         .get_item()
@@ -63,17 +63,24 @@ async fn record(
         .key("sk", attr_s(&expo::sk(repo)))
         .send()
         .await
-        .map_err(|e| warn!(repo, error = %e, "Could not read the simulator proof's settings"))
-        .ok()?
-        .item?;
-    Some((ExpoProof::from_item(&item)?, item))
+        .map_err(|e| {
+            warn!(repo, error = %e, "Could not read the simulator proof's settings");
+            e.to_string()
+        })?
+        .item;
+    Ok(item.and_then(|i| Some((ExpoProof::from_item(&i)?, i))))
 }
 
-/// Whether the repository's proofs run on a simulator.
-pub(crate) async fn connected(state: &WorkerState, team_id: &str, repo: &str) -> bool {
-    record(state, team_id, repo)
-        .await
-        .is_some_and(|(e, _)| e.when != expo::When::Off)
+/// Whether the repository's proofs run on a simulator; an error when that
+/// couldn't be read.
+pub(crate) async fn connected(
+    state: &WorkerState,
+    team_id: &str,
+    repo: &str,
+) -> Result<bool, String> {
+    Ok(record(state, team_id, repo)
+        .await?
+        .is_some_and(|(e, _)| e.when != expo::When::Off))
 }
 
 async fn secrets(
@@ -104,7 +111,8 @@ pub(crate) async fn queue_due(state: &WorkerState, c: &Candidate, head: &str) {
     {
         return;
     }
-    if !connected(state, &c.team_id, &format!("{}/{}", c.owner, c.repo)).await {
+    let repo = format!("{}/{}", c.owner, c.repo);
+    if !matches!(connected(state, &c.team_id, &repo).await, Ok(true)) {
         return;
     }
     let msg = ExpoProofMessage {
@@ -330,7 +338,7 @@ pub async fn run(state: &WorkerState, msg: &ExpoProofMessage) {
         return;
     };
     let repo = format!("{}/{}", c.owner, c.repo);
-    let Some((e, item)) = record(state, &c.team_id, &repo).await else {
+    let Ok(Some((e, item))) = record(state, &c.team_id, &repo).await else {
         return;
     };
     let Some(github) = pr_watch::client(state, c.installation_id) else {
@@ -364,6 +372,20 @@ pub async fn run(state: &WorkerState, msg: &ExpoProofMessage) {
         reader: ui::READER,
         ..Default::default()
     };
+    if msg.person.is_none() {
+        // Not read is not "no": the watch asks again.
+        let Ok(access) = super::preview::load_access(state, &c.team_id, &repo).await else {
+            return;
+        };
+        st.required = access.is_some_and(|(a, _)| a.ui_proof_required);
+    }
+    let run = super::preview::Pr {
+        team_id: &c.team_id,
+        run_id: &c.run_id,
+        owner: &c.owner,
+        repo: &c.repo,
+        number: c.pr,
+    };
     let go = if msg.person.is_some() {
         let Some(go) = e.wants_from_person(&labels) else {
             return;
@@ -381,9 +403,14 @@ pub async fn run(state: &WorkerState, msg: &ExpoProofMessage) {
             Ok(go) => go,
             Err(why) => {
                 // Said on the run page and settled: a label added later asks
-                // again.
+                // again. Where the proof is required, its check says so too.
                 st.why = why;
+                st.screen = st.required;
                 super::ui_proof::save(state, &c.team_id, &c.run_id, &st).await;
+                if st.required {
+                    let url = super::ui_proof::run_url(state, &c.run_id);
+                    super::ui_proof::check(&github, &c.owner, &c.repo, &st, &url).await;
+                }
                 return;
             }
         }
@@ -393,7 +420,7 @@ pub async fn run(state: &WorkerState, msg: &ExpoProofMessage) {
         .await
         .ok()
         .and_then(|v| v["check_runs"].as_array().cloned());
-    if !checks.is_some_and(|runs| expo::checks_done(&runs)) {
+    if !checks.as_deref().is_some_and(expo::checks_done) {
         info!(run_id = %c.run_id, pr = c.pr, "Simulator proof: the head's checks are still running");
         if let Some(again) = wait_again(msg) {
             send(state, again, WAIT_SECS).await;
@@ -402,6 +429,19 @@ pub async fn run(state: &WorkerState, msg: &ExpoProofMessage) {
                       update; add the label again once they finish"
                 .into();
             tell_person(&github, &c, &st, None).await;
+        }
+        if let (None, Some(runs)) = (&msg.person, &checks) {
+            let wait = ui::Wait::from_json(&c.ui_wait);
+            let waits = expo::waits(runs);
+            super::ui_proof::hold(
+                state,
+                &github,
+                &run,
+                wait.as_ref(),
+                (&head, &waits),
+                st.required,
+            )
+            .await;
         }
         return;
     }
@@ -440,9 +480,6 @@ pub async fn run(state: &WorkerState, msg: &ExpoProofMessage) {
         release(state, &c, &head, until, missing).await;
         return;
     }
-    st.required = super::preview::load_access(state, &c.team_id, &repo)
-        .await
-        .is_some_and(|(a, _)| a.ui_proof_required);
     let criteria = super::e2e_proof::criteria_of(state, &c.team_id, &c.run_id).await;
     let missing = prove(
         &go, state, &github, &c, &e, &item, criteria, &mut st, deadline, pull,
@@ -526,12 +563,7 @@ async fn report(state: &WorkerState, github: &GitHubClient, c: &Candidate, st: &
         state, github, &c.team_id, &c.run_id, &c.owner, &c.repo, c.pr,
     )
     .await;
-    let app = common::public_urls::app_url(&state.config.stage);
-    let run_url = if app.is_empty() {
-        String::new()
-    } else {
-        format!("{app}/runs/detail?id={}", c.run_id)
-    };
+    let run_url = super::ui_proof::run_url(state, &c.run_id);
     super::ui_proof::check(github, &c.owner, &c.repo, st, &run_url).await;
     let items = ui::present::coder_items(st);
     if !items.is_empty() {

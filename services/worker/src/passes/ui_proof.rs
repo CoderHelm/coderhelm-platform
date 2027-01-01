@@ -43,41 +43,41 @@ const MAX_SCREEN: usize = 16_000;
 /// Media kept per head, in bytes at most.
 const MAX_MEDIA: usize = 150 * 1024 * 1024;
 
-/// The proof kept on the run.
-pub(crate) async fn load(state: &WorkerState, team_id: &str, run_id: &str) -> Option<State> {
-    if run_id.is_empty() {
-        return None;
-    }
-    let item = state
-        .dynamo
-        .get_item()
-        .table_name(&state.config.runs_table_name)
-        .key("team_id", attr_s(team_id))
-        .key("run_id", attr_s(run_id))
-        .projection_expression("#f")
-        .expression_attribute_names("#f", ui::FIELD)
-        .send()
-        .await
-        .ok()?
-        .item?;
-    State::from_json(item.get(ui::FIELD)?.as_s().ok()?)
+/// What the run keeps of its UI proof.
+#[derive(Debug, Default)]
+struct Kept {
+    proof: Option<State>,
+    /// A person's ask for a video on this pull request.
+    ask: Option<ui::Ask>,
+    /// What the head's proof waits for.
+    wait: Option<ui::Wait>,
 }
 
-/// A person's ask for a video on this run's pull request.
-async fn load_ask(state: &WorkerState, team_id: &str, run_id: &str) -> Option<ui::Ask> {
+/// Reads what the run keeps. A failed read is an error, never "nothing
+/// kept": a proof would be made twice on its word.
+async fn load(state: &WorkerState, team_id: &str, run_id: &str) -> Result<Kept, String> {
     let item = state
         .dynamo
         .get_item()
         .table_name(&state.config.runs_table_name)
         .key("team_id", attr_s(team_id))
         .key("run_id", attr_s(run_id))
-        .projection_expression("#f")
-        .expression_attribute_names("#f", ui::ASK_FIELD)
+        .projection_expression("#f, #a, #w")
+        .expression_attribute_names("#f", ui::FIELD)
+        .expression_attribute_names("#a", ui::ASK_FIELD)
+        .expression_attribute_names("#w", ui::WAIT_FIELD)
+        .consistent_read(true)
         .send()
         .await
-        .ok()?
-        .item?;
-    serde_json::from_str(item.get(ui::ASK_FIELD)?.as_s().ok()?).ok()
+        .map_err(|e| e.to_string())?
+        .item
+        .unwrap_or_default();
+    let s = |k: &str| item.get(k).and_then(|v| v.as_s().ok()).map(String::as_str);
+    Ok(Kept {
+        proof: s(ui::FIELD).and_then(State::from_json),
+        ask: s(ui::ASK_FIELD).and_then(|a| serde_json::from_str(a).ok()),
+        wait: s(ui::WAIT_FIELD).and_then(ui::Wait::from_json),
+    })
 }
 
 /// The ask was answered: with a video, or with why there is none.
@@ -94,6 +94,91 @@ async fn clear_ask(state: &WorkerState, team_id: &str, run_id: &str) {
         .await
     {
         warn!(run_id, error = %e, "UI proof: the ask couldn't be cleared");
+    }
+}
+
+/// What claiming a proof came to.
+#[derive(Debug, PartialEq, Eq)]
+enum Claim {
+    /// This look makes it; how many the pull request has had with it.
+    Taken(u32),
+    /// The pull request has had all of its proofs.
+    Used,
+    /// Another look is making it, or it couldn't be claimed.
+    No,
+}
+
+/// Claims the proof named `key` and counts it for the pull request, in one
+/// write, before anything is spent. `before`: how many the proof kept says
+/// were made, for a run from before they were counted here.
+async fn claim(state: &WorkerState, p: &super::preview::Pr<'_>, key: &str, before: u32) -> Claim {
+    use aws_sdk_dynamodb::operation::update_item::UpdateItemError;
+    use aws_sdk_dynamodb::types::{
+        AttributeValue, ReturnValue, ReturnValuesOnConditionCheckFailure,
+    };
+    let n = |v: i64| AttributeValue::N(v.to_string());
+    let count = |i: &HashMap<String, AttributeValue>| {
+        i.get(ui::MADE_FIELD)
+            .and_then(|v| v.as_n().ok())
+            .and_then(|v| v.parse::<u32>().ok())
+    };
+    let now = chrono::Utc::now().timestamp();
+    let sent = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(p.team_id))
+        .key("run_id", attr_s(p.run_id))
+        .update_expression("SET #c = :c, #t = :now, #m = if_not_exists(#m, :before) + :one")
+        .condition_expression(ui::CLAIM_RULE)
+        .expression_attribute_names("#c", ui::CLAIM_FIELD)
+        .expression_attribute_names("#t", ui::CLAIM_AT_FIELD)
+        .expression_attribute_names("#m", ui::MADE_FIELD)
+        .expression_attribute_values(":c", attr_s(key))
+        .expression_attribute_values(":now", n(now))
+        .expression_attribute_values(":stale", n(now - ui::RECORDING_SECS))
+        .expression_attribute_values(":before", n(before.into()))
+        .expression_attribute_values(":one", n(1))
+        .expression_attribute_values(":max", n(ui::MAX_PER_PR.into()))
+        .return_values(ReturnValue::UpdatedNew)
+        .return_values_on_condition_check_failure(ReturnValuesOnConditionCheckFailure::AllOld)
+        .send()
+        .await;
+    match sent {
+        Ok(o) => Claim::Taken(o.attributes.as_ref().and_then(count).unwrap_or(before + 1)),
+        Err(e) => match e.as_service_error() {
+            Some(UpdateItemError::ConditionalCheckFailedException(c)) => {
+                match c.item().and_then(count) {
+                    Some(made) if made >= ui::MAX_PER_PR => Claim::Used,
+                    _ => Claim::No,
+                }
+            }
+            _ => {
+                warn!(run_id = p.run_id, error = %e, "UI proof: it couldn't be claimed");
+                Claim::No
+            }
+        },
+    }
+}
+
+/// Takes back the count of a claim nothing was made on.
+async fn uncount(state: &WorkerState, p: &super::preview::Pr<'_>) {
+    let n = |v: i64| aws_sdk_dynamodb::types::AttributeValue::N(v.to_string());
+    if let Err(e) = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(p.team_id))
+        .key("run_id", attr_s(p.run_id))
+        .update_expression("ADD #m :back")
+        .condition_expression("#m > :none")
+        .expression_attribute_names("#m", ui::MADE_FIELD)
+        .expression_attribute_values(":back", n(-1))
+        .expression_attribute_values(":none", n(0))
+        .send()
+        .await
+    {
+        warn!(run_id = p.run_id, error = %e, "UI proof: a count couldn't be taken back");
     }
 }
 
@@ -123,6 +208,7 @@ async fn count_today(state: &WorkerState, team_id: &str) -> bool {
         .is_ok()
 }
 
+/// Keeps the proof on the run; what it waited for is over with it.
 pub(super) async fn save(state: &WorkerState, team_id: &str, run_id: &str, st: &State) {
     if run_id.is_empty() {
         return;
@@ -133,8 +219,9 @@ pub(super) async fn save(state: &WorkerState, team_id: &str, run_id: &str, st: &
         .table_name(&state.config.runs_table_name)
         .key("team_id", attr_s(team_id))
         .key("run_id", attr_s(run_id))
-        .update_expression("SET #f = :v")
+        .update_expression("SET #f = :v REMOVE #w")
         .expression_attribute_names("#f", ui::FIELD)
+        .expression_attribute_names("#w", ui::WAIT_FIELD)
         .expression_attribute_values(":v", attr_s(&st.to_json()))
         .send()
         .await
@@ -393,39 +480,124 @@ async fn keep_media(
     kept
 }
 
-/// Whether the head's CI is green: nothing failing, nothing running, but
-/// for CoderHelm's own checks. `None` when it couldn't be read.
-async fn ci_green(gh: &GitHubClient, owner: &str, repo: &str, head: &str) -> Option<bool> {
+/// What of the head's other checks isn't green yet, CoderHelm's own aside.
+/// `None` when they couldn't be read.
+async fn waits_for(gh: &GitHubClient, owner: &str, repo: &str, head: &str) -> Option<ui::Waits> {
     let listing = gh.list_check_runs_for_ref(owner, repo, head).await.ok()?;
-    let theirs: Vec<serde_json::Value> = listing["check_runs"]
-        .as_array()?
-        .iter()
-        .filter(|c| !super::is_own_login(c["name"].as_str().unwrap_or("")))
-        .cloned()
-        .collect();
-    let (failing, running) =
-        super::pr_watch::failing_names(&serde_json::json!({ "check_runs": theirs }));
-    Some(failing.is_empty() && !running)
+    listing["check_runs"].as_array()?;
+    Some(waits_of(&listing))
 }
 
-/// Why no proof may be made now, `None` when one may (and it is counted):
-/// this pull request's own limit, the team's token limit, the day's.
-async fn limit_reached(state: &WorkerState, team_id: &str, made: u32) -> Option<String> {
+/// The same from the listing itself. Pure.
+fn waits_of(listing: &serde_json::Value) -> ui::Waits {
+    use super::reviewer_guide::State as Check;
+    let mut waits = ui::Waits::default();
+    for c in super::reviewer_guide::checks_of(listing) {
+        if super::is_own_login(&c.name) {
+            continue;
+        }
+        match c.state {
+            Check::Failed => waits.red.push(c.name),
+            Check::Running => waits.unfinished.push(c.name),
+            _ => {}
+        }
+    }
+    waits.red.sort();
+    waits.unfinished.sort();
+    waits
+}
+
+/// Keeps what the head's proof waits for, and says it on the head's check
+/// when the repository requires the proof. Nothing when neither changed.
+pub(super) async fn hold(
+    state: &WorkerState,
+    github: &GitHubClient,
+    p: &super::preview::Pr<'_>,
+    kept: Option<&ui::Wait>,
+    (head, waits): (&str, &ui::Waits),
+    required: bool,
+) {
+    let now = chrono::Utc::now().timestamp();
+    let Some(next) = ui::wait_step(kept, head, waits, now) else {
+        return;
+    };
+    if required {
+        let body = ui::present::wait_body(&next, &run_url(state, p.run_id));
+        if let Err(e) = put_check(github, p.owner, p.repo, head, &body).await {
+            warn!(run_id = p.run_id, error = %e, "UI proof: what it waits for couldn't be said on the head");
+            // Said on the next look, unless GitHub won't have it at all.
+            if !common::review_check::is_refusal(&e) {
+                return;
+            }
+        }
+    }
+    if let Err(e) = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(p.team_id))
+        .key("run_id", attr_s(p.run_id))
+        .update_expression("SET #w = :w")
+        .condition_expression("attribute_exists(run_id)")
+        .expression_attribute_names("#w", ui::WAIT_FIELD)
+        .expression_attribute_values(":w", attr_s(&next.to_json()))
+        .send()
+        .await
+    {
+        warn!(run_id = p.run_id, error = %e, "UI proof: what it waits for couldn't be kept");
+    }
+}
+
+/// The run's page; "" when this install has no address.
+pub(super) fn run_url(state: &WorkerState, run_id: &str) -> String {
+    let app = common::public_urls::app_url(&state.config.stage);
+    if app.is_empty() || run_id.is_empty() {
+        return String::new();
+    }
+    format!("{app}/runs/detail?id={run_id}")
+}
+
+/// What a proof over its pull request's limit says.
+fn all_used() -> String {
+    format!(
+        "this pull request has used its {} UI proofs",
+        ui::MAX_PER_PR
+    )
+}
+
+/// Whether a proof may be made now: its count when it may (it is claimed
+/// and counted), why not when a limit was reached, and nothing when another
+/// look has it. `key` names this start of it.
+async fn may_make(
+    state: &WorkerState,
+    p: &super::preview::Pr<'_>,
+    key: &str,
+    made: u32,
+) -> Option<Result<u32, String>> {
     if made >= ui::MAX_PER_PR {
-        return Some(format!(
-            "this pull request has used its {} UI proofs",
-            ui::MAX_PER_PR
+        return Some(Err(all_used()));
+    }
+    if super::check_budget_exceeded(state, p.team_id)
+        .await
+        .is_some()
+    {
+        return Some(Err(
+            "the team has reached its token limit for this month".into()
         ));
     }
-    if super::check_budget_exceeded(state, team_id).await.is_some() {
-        return Some("the team has reached its token limit for this month".into());
+    let made = match claim(state, p, key, made).await {
+        Claim::Taken(n) => n,
+        Claim::Used => return Some(Err(all_used())),
+        Claim::No => return None,
+    };
+    if count_today(state, p.team_id).await {
+        return Some(Ok(made));
     }
-    (!count_today(state, team_id).await).then(|| {
-        format!(
-            "the team has used its {} UI proofs for today",
-            ui::MAX_PER_DAY
-        )
-    })
+    uncount(state, p).await;
+    Some(Err(format!(
+        "the team has used its {} UI proofs for today",
+        ui::MAX_PER_DAY
+    )))
 }
 
 /// Makes the UI proof of the head once, after the preview reading settled.
@@ -437,10 +609,18 @@ pub(crate) async fn prove(
     pv: &PreviewState,
     pr: &serde_json::Value,
 ) -> (Option<State>, bool) {
-    let ask = load_ask(state, p.team_id, p.run_id).await;
     let (team_id, run_id) = (p.team_id, p.run_id);
-    let (st, fresh) = prove_wanted(state, github, p, pv, pr, ask.as_ref()).await;
-    if fresh && ask.is_some() {
+    let kept = match load(state, team_id, run_id).await {
+        Ok(k) => k,
+        Err(e) => {
+            // Nothing is made on a failed read; the next look reads again.
+            warn!(run_id, error = %e, "UI proof: the run couldn't be read");
+            return (None, false);
+        }
+    };
+    let asked = kept.ask.is_some();
+    let (st, fresh) = prove_wanted(state, github, p, pv, pr, kept).await;
+    if fresh && asked {
         clear_ask(state, team_id, run_id).await;
     }
     (st, fresh)
@@ -452,13 +632,19 @@ async fn prove_wanted(
     p: super::preview::Pr<'_>,
     pv: &PreviewState,
     pr: &serde_json::Value,
-    ask: Option<&ui::Ask>,
+    kept: Kept,
 ) -> (Option<State>, bool) {
-    let kept = load(state, p.team_id, p.run_id).await;
+    let Kept {
+        proof: kept,
+        ask,
+        wait,
+    } = kept;
+    let ask = ask.as_ref();
+    let wait = wait.filter(|w| w.head == pv.head);
     let visible = pv.stage != common::preview::Stage::NotNeeded;
     let settled = !pv.pending();
     let stored = kept.as_ref().map(State::to_json).unwrap_or_default();
-    if !ui::due(&stored, &pv.head, settled, visible, ask.is_some()) {
+    if !ui::due(&stored, &pv.head, settled, ask.is_some()) {
         return (kept, false);
     }
     let repo_full = format!("{}/{}", p.owner, p.repo);
@@ -466,13 +652,21 @@ async fn prove_wanted(
     // before the web's own setting: "off" written down here would stand in
     // the way of the app's proof. An ask for a video from before Expo was
     // connected would otherwise wait for ever.
-    if super::ui_proof_expo::connected(state, p.team_id, &repo_full).await {
-        if ask.is_some() {
-            clear_ask(state, p.team_id, p.run_id).await;
+    match super::ui_proof_expo::connected(state, p.team_id, &repo_full).await {
+        Ok(false) => {}
+        Ok(true) => {
+            if ask.is_some() {
+                clear_ask(state, p.team_id, p.run_id).await;
+            }
+            return (kept, false);
         }
-        return (kept, false);
+        // Not known is not off: nothing is written down, and it is asked
+        // again on the next look.
+        Err(_) => return (kept, false),
     }
-    let access = super::preview::load_access(state, p.team_id, &repo_full).await;
+    let Ok(access) = super::preview::load_access(state, p.team_id, &repo_full).await else {
+        return (kept, false);
+    };
     let required = access.as_ref().is_some_and(|(a, _)| a.ui_proof_required);
     let head = pv.head.clone();
     let go = ui::allowed(access.as_ref().map(|(a, _)| a), ask);
@@ -491,17 +685,49 @@ async fn prove_wanted(
             ..Default::default()
         };
         save(state, p.team_id, p.run_id, &st).await;
-        if required {
+        if required || wait.is_some() {
             // Branch protection may wait for the check since before UI proof
             // was off: a neutral one lets the merge go on.
-            check(github, p.owner, p.repo, &st, "").await;
+            let body = ui::present::check_body(&st, "");
+            if let Err(e) = put_check(github, p.owner, p.repo, &st.head, &body).await {
+                warn!(run_id = p.run_id, error = %e, "UI proof: that it is off couldn't be said on the head");
+            }
         }
         return (Some(st), false);
     };
     let film = go.video();
-    if ci_green(github, p.owner, p.repo, &head).await != Some(true) {
-        return (kept, false);
+    let made_on = head.clone();
+    if !visible && ask.is_none() {
+        // No page to open: settled at once, and said where it is required.
+        let st = State {
+            head,
+            why: "the change touches no page a person sees".into(),
+            required,
+            made,
+            made_on,
+            at: chrono::Utc::now().to_rfc3339(),
+            reader: ui::READER,
+            ..Default::default()
+        };
+        save(state, p.team_id, p.run_id, &st).await;
+        return (Some(st), required);
     }
+    match waits_for(github, p.owner, p.repo, &head).await {
+        Some(w) if w.is_empty() => {}
+        Some(w) => {
+            hold(state, github, &p, wait.as_ref(), (&head, &w), required).await;
+            return (kept, false);
+        }
+        None => return (kept, false),
+    }
+    let sign_in = access.as_ref().and_then(|(a, _)| a.sign_in.clone());
+    let account = match &sign_in {
+        Some(_) => match super::preview::load_account(state, p.team_id, &repo_full).await {
+            Ok(a) => a,
+            Err(_) => return (kept, false),
+        },
+        None => None,
+    };
     let last = kept.clone();
     // A proof of this head that was cut off is tried once more, then said.
     let before = kept.filter(|k| k.head == head && k.recording);
@@ -534,7 +760,7 @@ async fn prove_wanted(
         video: film,
         asked_by: ask.map(|a| a.by.clone()).unwrap_or_default(),
         made,
-        made_on: head.clone(),
+        made_on,
         reader: ui::READER,
         ..Default::default()
     };
@@ -565,7 +791,10 @@ async fn prove_wanted(
         .collect();
     st.screens = ui::fingerprint(&screens).unwrap_or_default();
     // A push that leaves the screens alone keeps the proof there is.
-    if let Some(before) = last.filter(|b| ui::still_good(b, &st.screens, film)) {
+    if let Some(before) = last
+        .clone()
+        .filter(|b| ui::still_good(b, &st.screens, film))
+    {
         let same = State {
             made_on: before.media_head().to_string(),
             head,
@@ -592,13 +821,17 @@ async fn prove_wanted(
         save(state, p.team_id, p.run_id, &st).await;
         return (Some(st), true);
     }
-    // The limits, before anything is spent.
-    if let Some(limit) = limit_reached(state, p.team_id, made).await {
-        st.limit = limit;
-        save(state, p.team_id, p.run_id, &st).await;
-        return (Some(st), true);
+    // The limits, before anything is spent, and one look at a time.
+    let key = ui::claim_key(&head, tries, ask);
+    match may_make(state, &p, &key, made).await {
+        Some(Ok(n)) => st.made = n,
+        Some(Err(limit)) => {
+            st.limit = limit;
+            save(state, p.team_id, p.run_id, &st).await;
+            return (Some(st), true);
+        }
+        None => return (last, false),
     }
-    st.made = made + 1;
     let diff: String = changed
         .iter()
         .filter(|(path, _, _)| {
@@ -606,11 +839,6 @@ async fn prove_wanted(
         })
         .map(|(path, _, patch)| format!("--- {path}\n{patch}\n"))
         .collect();
-    let sign_in = access.as_ref().and_then(|(a, _)| a.sign_in.clone());
-    let account = match &sign_in {
-        Some(_) => super::preview::load_account(state, p.team_id, &repo_full).await,
-        None => None,
-    };
     let screens = screens_code(github, (p.owner, p.repo, &head), &reach.visible).await;
     let code = scenario::Code {
         screens: &screens,
@@ -814,7 +1042,8 @@ async fn prove_wanted(
         &state.config.sandbox_bucket_name,
         &state.config.sandbox_project_name,
     )
-    .with_egress(crate::agent::policy::sandbox_egress(state, p.team_id).await);
+    .with_egress(crate::agent::policy::sandbox_egress(state, p.team_id).await)
+    .with_setup(ui::setup_command(&go));
     // The source archives, when an app is started in the sandbox.
     let mut sources: Vec<(&str, String)> = Vec::new();
     if local.is_some() {
@@ -857,7 +1086,6 @@ async fn prove_wanted(
         }
     };
     let key = format!("{}-ui-proof-{}", p.run_id, head.get(..12).unwrap_or(&head));
-    let cmd = ui::command(&go);
     // The plan is on the run before anything is run: what is expected was
     // written first, and a step cut off here leaves its trace.
     st.scenarios = scenarios.clone();
@@ -871,7 +1099,7 @@ async fn prove_wanted(
             crate::clients::sandbox::ScriptRun {
                 key: &key,
                 source,
-                cmd: &cmd,
+                cmd: ui::COMMAND,
                 secret: Some(bundle.as_str()),
                 hosts: ui::egress_hosts(&head_url, &base_url, local.is_some()),
                 max_files: crate::clients::sandbox::MAX_SCRIPT_FILES,
@@ -890,10 +1118,13 @@ async fn prove_wanted(
     let out = match out {
         Ok(o) if o.ran => o,
         Ok(o) => {
-            st.why = format!(
-                "the driver didn't run in the sandbox ({})",
-                common::truncate_str(&hide(o.output.lines().last().unwrap_or("")), 160)
-            );
+            st.why = match ui::setup_stopped(&o.output) {
+                Some(why) => hide(&why),
+                None => format!(
+                    "the driver didn't run in the sandbox ({})",
+                    common::truncate_str(&hide(o.output.lines().last().unwrap_or("")), 160)
+                ),
+            };
             st.criteria = drv::proofs(&[], &drv::Results::default(), &none);
             save(state, p.team_id, p.run_id, &st).await;
             return (Some(st), true);
@@ -1010,28 +1241,37 @@ pub(crate) async fn check(
         return None;
     }
     let body = ui::present::check_body(st, run_url);
-    let existing = github
-        .list_check_runs_for_ref(owner, repo, &st.head)
+    put_check(github, owner, repo, &st.head, &body)
         .await
+        .map_err(|e| {
+            warn!(owner, repo, error = %e, "UI proof: the check couldn't be put on the head");
+        })
         .ok()
-        .and_then(|v| {
-            v["check_runs"].as_array().and_then(|a| {
-                a.iter()
-                    .find(|c| c["name"].as_str() == Some(ui::CHECK_NAME))
-                    .and_then(|c| c["id"].as_u64())
-            })
-        });
-    let r = match existing {
+}
+
+/// Writes the head's UI proof check, over the one there when it has one.
+async fn put_check(
+    github: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    head: &str,
+    body: &serde_json::Value,
+) -> Result<u64, String> {
+    let there = github
+        .list_named_checks(owner, repo, head, ui::CHECK_NAME)
+        .await
+        .map_err(|e| e.to_string())?;
+    let existing = there["check_runs"]
+        .as_array()
+        .and_then(|a| a.iter().find_map(|c| c["id"].as_u64()));
+    match existing {
         Some(id) => github
-            .update_check_run(owner, repo, id, &body)
+            .update_check_run(owner, repo, id, body)
             .await
             .map(|_| id),
-        None => github.create_check_run(owner, repo, &body).await,
-    };
-    r.map_err(|e| {
-        warn!(owner, repo, error = %e, "UI proof: the check couldn't be put on the head");
-    })
-    .ok()
+        None => github.create_check_run(owner, repo, body).await,
+    }
+    .map_err(|e| e.to_string())
 }
 
 // Shared with any other test that needs the stand-in state.
@@ -1102,11 +1342,12 @@ mod tests {
         let body = &code[start..];
         let leave = body.find("let Some(go) = go else").unwrap();
         for spends in [
-            "ci_green(",
+            "waits_for(",
+            "may_make(",
+            "claim(",
             "compare_files_with_patches(",
             "write_scenarios(",
             "count_today(",
-            "limit_reached(",
             ".run_script(",
             "ensure_source(",
             "keep_media(",
@@ -1133,6 +1374,16 @@ mod tests {
     /// one given; every other read finds nothing.
     async fn recorder(
         settings: serde_json::Value,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        answering(settings, "", "").await
+    }
+
+    /// The same, answering the calls named `refused` (operation and table)
+    /// with the error `why`.
+    async fn answering(
+        settings: serde_json::Value,
+        refused: &'static str,
+        why: &'static str,
     ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1181,11 +1432,18 @@ mod tests {
                 } else {
                     "{}".to_string()
                 };
-                log.lock().unwrap().push(format!("{what} {table}"));
+                let call = format!("{what} {table}");
+                let refuse = !refused.is_empty() && call.ends_with(refused);
+                let (status, answer) = if refuse {
+                    ("400 Bad Request", why.to_string())
+                } else {
+                    ("200 OK", answer)
+                };
+                log.lock().unwrap().push(call);
                 let _ = s
                     .write_all(
                         format!(
-                            "HTTP/1.1 200 OK\r\ncontent-type: application/x-amz-json-1.0\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                            "HTTP/1.1 {status}\r\ncontent-type: application/x-amz-json-1.0\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
                             answer.len()
                         )
                         .as_bytes(),
@@ -1199,7 +1457,13 @@ mod tests {
     /// What one look at a settled, visible pull request does with a
     /// settings row.
     async fn one_look(settings: serde_json::Value) -> (Option<State>, bool, Vec<String>) {
-        let (url, calls) = recorder(settings).await;
+        look_at(recorder(settings).await, common::preview::Stage::Checked).await
+    }
+
+    async fn look_at(
+        (url, calls): (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>),
+        stage: common::preview::Stage,
+    ) -> (Option<State>, bool, Vec<String>) {
         let state = super::fake_aws_state::state(&url);
         let gh = GitHubClient::new("1", "test-key", 0, &reqwest::Client::new()).unwrap();
         let p = super::super::preview::Pr {
@@ -1211,7 +1475,7 @@ mod tests {
         };
         let pv = PreviewState {
             head: "abc1234def56".into(),
-            stage: common::preview::Stage::Checked,
+            stage,
             url: "https://pr-7.preview.fernway.example".into(),
             ..Default::default()
         };
@@ -1252,7 +1516,6 @@ mod tests {
                 calls,
                 [
                     "dynamodb_20120810.getitem runs",
-                    "dynamodb_20120810.getitem runs",
                     "dynamodb_20120810.getitem settings",
                     "dynamodb_20120810.getitem settings",
                     "dynamodb_20120810.updateitem runs",
@@ -1263,6 +1526,97 @@ mod tests {
         // Turned on, the same look goes on to the head's CI instead.
         let (st, _, _) = one_look(row(Some("screenshots"))).await;
         assert!(st.is_none(), "on is not written down as off");
+    }
+
+    const DENIED: &str =
+        r#"{"__type":"com.amazon.coral.validate#ValidationException","message":"x"}"#;
+
+    /// A setting or a run that couldn't be read is not "off" and not
+    /// "nothing made": nothing is written down, and the next look asks again.
+    #[tokio::test]
+    async fn a_failed_read_writes_nothing_down_and_makes_nothing() {
+        for refused in ["getitem settings", "getitem runs"] {
+            let server = answering(serde_json::json!({}), refused, DENIED).await;
+            let (st, fresh, calls) = look_at(server, common::preview::Stage::Checked).await;
+            assert!(st.is_none() && !fresh, "{refused}");
+            assert!(
+                !calls.iter().any(|c| c.contains("updateitem")),
+                "{refused}: {calls:?}"
+            );
+        }
+    }
+
+    /// A repository that requires the proof isn't held by a change with no
+    /// page to open.
+    #[tokio::test]
+    async fn a_change_without_a_page_settles_a_required_proof() {
+        let row = serde_json::json!({"Item": {"repo": {"S": "fernway/shop"},
+            "kind": {"S": "none"}, "ui_proof": {"S": "screenshots"},
+            "ui_proof_required": {"BOOL": true}}});
+        let (st, fresh, _) = look_at(recorder(row).await, common::preview::Stage::NotNeeded).await;
+        let st = st.unwrap();
+        assert!(fresh && st.required && !st.screen);
+        assert_eq!(ui::present::conclusion(&st), "success");
+    }
+
+    /// Two looks at once make one proof, and the most a pull request gets
+    /// holds whatever either of them read before.
+    #[tokio::test]
+    async fn a_proof_is_claimed_and_counted_in_one_write_before_it_is_made() {
+        let p = || super::super::preview::Pr {
+            team_id: "TEAM#1",
+            run_id: "run-1",
+            owner: "fernway",
+            repo: "shop",
+            number: 7,
+        };
+        let claimed = |why: &'static str| async move {
+            let refused = if why.is_empty() {
+                ""
+            } else {
+                "updateitem runs"
+            };
+            let (url, calls) = answering(serde_json::json!({}), refused, why).await;
+            let state = super::fake_aws_state::state(&url);
+            let got = may_make(&state, &p(), "abc@0", 1).await;
+            let calls = calls.lock().unwrap().clone();
+            (got, calls)
+        };
+        let (got, calls) = claimed("").await;
+        assert_eq!(got, Some(Ok(2)));
+        let run = calls.iter().position(|c| c.contains("updateitem runs"));
+        let day = calls.iter().position(|c| c.contains("updateitem settings"));
+        assert!(run.is_some() && run < day, "{calls:?}");
+        // Another look has it, or the write failed: nothing is made or said.
+        let taken = r#"{"__type":"com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException","Item":{"ui_proof_made":{"N":"2"}}}"#;
+        for why in [taken, DENIED] {
+            let (got, calls) = claimed(why).await;
+            assert_eq!(got, None);
+            assert!(!calls.iter().any(|c| c.contains("updateitem settings")));
+        }
+        let used = r#"{"__type":"com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException","Item":{"ui_proof_made":{"N":"3"}}}"#;
+        let (got, _) = claimed(used).await;
+        assert!(got.unwrap().unwrap_err().contains("used its 3 UI proofs"));
+    }
+
+    #[test]
+    fn what_a_proof_waits_for_is_every_other_check_that_is_not_green() {
+        let run = |name: &str, status: &str, conclusion: &str| {
+            serde_json::json!({"name": name, "status": status, "conclusion": conclusion,
+                "started_at": "2027-01-01T10:00:00Z"})
+        };
+        let w = waits_of(&serde_json::json!({"check_runs": [
+            run("test", "completed", "failure"),
+            run("deploy", "waiting", ""),
+            run("lint", "completed", "success"),
+            run("CoderHelm review", "in_progress", ""),
+        ]}));
+        assert_eq!(w.red, ["test"]);
+        assert_eq!(w.unfinished, ["deploy"]);
+        assert!(waits_of(&serde_json::json!({"check_runs": [
+            run("lint", "completed", "success"),
+        ]}))
+        .is_empty());
     }
 
     #[test]

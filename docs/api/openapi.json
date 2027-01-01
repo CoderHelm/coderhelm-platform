@@ -12158,6 +12158,13 @@
             ],
             "type": "boolean"
           },
+          "waits_for": {
+            "description": "What the head's other checks still lack before it is made; empty when\nit waits for none.",
+            "examples": [
+              "test to pass and deploy to finish"
+            ],
+            "type": "string"
+          },
           "why": {
             "description": "Why it didn't run or was cut, or why nothing ran; empty otherwise.",
             "examples": [
@@ -12186,6 +12193,7 @@
           "video",
           "asked_by",
           "video_asked",
+          "waits_for",
           "limit",
           "made_on",
           "media_gone"
@@ -12497,7 +12505,7 @@
         "description": "One side and how it was reached.",
         "properties": {
           "how": {
-            "description": "`preview`, `staging`, `base_preview`, `local_app`, `ci` or `none`.",
+            "description": "`preview`, `staging`, `base_preview`, `local_app`, `ci`, `simulator` or\n`none`.",
             "examples": [
               "preview"
             ],

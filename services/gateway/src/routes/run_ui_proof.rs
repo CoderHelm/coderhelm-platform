@@ -127,7 +127,8 @@ pub struct RunUiProofCriterion {
 /// One side and how it was reached.
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct RunUiProofSide {
-    /// `preview`, `staging`, `base_preview`, `local_app`, `ci` or `none`.
+    /// `preview`, `staging`, `base_preview`, `local_app`, `ci`, `simulator` or
+    /// `none`.
     #[schema(example = "preview")]
     pub how: String,
     /// In words: "the preview", "the app started in the sandbox (npm run dev, port 5173)".
@@ -211,6 +212,10 @@ pub struct RunUiProof {
     /// A person asked for a video that isn't made yet.
     #[schema(example = false)]
     pub video_asked: bool,
+    /// What the head's other checks still lack before it is made; empty when
+    /// it waits for none.
+    #[schema(example = "test to pass and deploy to finish")]
+    pub waits_for: String,
     /// Why nothing was made: a limit was reached. Empty otherwise.
     #[schema(example = "")]
     pub limit: String,
@@ -344,6 +349,7 @@ pub fn view(st: &ui::State) -> RunUiProof {
         video: st.video,
         asked_by: st.asked_by.clone(),
         video_asked: false,
+        waits_for: String::new(),
         limit: st.limit.clone(),
         made_on: st.media_head().to_string(),
     }
@@ -353,7 +359,9 @@ pub fn view(st: &ui::State) -> RunUiProof {
 /// for a repository that hasn't turned it on, unless a person asked for a
 /// video here.
 pub fn of_item(item: &super::run_search::Item) -> Option<RunUiProof> {
-    let asked = item.contains_key(ui::ASK_FIELD);
+    let s = |k: &str| item.get(k).and_then(|v| v.as_s().ok()).map(String::as_str);
+    // An ask nothing will answer any more isn't shown as coming.
+    let asked = item.contains_key(ui::ASK_FIELD) && ended(item).is_none();
     let st = item
         .get(ui::FIELD)
         .and_then(|v| v.as_s().ok())
@@ -367,10 +375,32 @@ pub fn of_item(item: &super::run_search::Item) -> Option<RunUiProof> {
         },
         None => return None,
     };
+    // Of an older head than the proof's, it waits for nothing any more.
+    let waits_for = s(ui::WAIT_FIELD)
+        .and_then(ui::Wait::from_json)
+        .filter(|w| (asked || w.head != st.head) && ended(item).is_none())
+        .map(|w| w.waits.words())
+        .unwrap_or_default();
     Some(RunUiProof {
         video_asked: asked,
+        waits_for,
         ..view(&st)
     })
+}
+
+/// Why the run's pull request gets no more proofs, `None` while it may.
+fn ended(item: &super::run_search::Item) -> Option<&'static str> {
+    let s = |k: &str| {
+        item.get(k)
+            .and_then(|v| v.as_s().ok())
+            .map_or("", String::as_str)
+    };
+    ui::not_followed(
+        s("status"),
+        s("pr_outcome"),
+        s("updated_at"),
+        chrono::Utc::now(),
+    )
 }
 
 type Refusal = (StatusCode, Json<serde_json::Value>);
@@ -393,11 +423,8 @@ fn no_video(item: &super::run_search::Item) -> Option<&'static str> {
     if !pr {
         return Some("This run has no pull request yet.");
     }
-    if matches!(
-        s("status"),
-        Some("merged") | Some(common::run_status::CLOSED)
-    ) {
-        return Some("This pull request is closed.");
+    if let Some(why) = ended(item) {
+        return Some(why);
     }
     let st = st?;
     if st.recording {
@@ -670,11 +697,42 @@ mod tests {
         assert!(no_video(&item("completed", Some(used)))
             .unwrap()
             .contains("used all"));
+        // Closed since, its run over, or too old to be followed: refused.
+        let with = |k: &str, v: String| {
+            let mut i = item("completed", None);
+            i.insert(k.into(), S(v));
+            i
+        };
+        let old = chrono::Utc::now() - chrono::Duration::days(ui::FOLLOW_DAYS + 1);
+        for i in [
+            with("pr_outcome", "closed".into()),
+            with("pr_outcome", "merged".into()),
+            with("updated_at", old.to_rfc3339()),
+            item("failed", None),
+        ] {
+            assert!(no_video(&i).is_some());
+        }
         // Off shows nothing; asked, the page says one is coming.
         let mut i = item("completed", Some(off));
         assert!(of_item(&i).is_none());
         i.insert(ui::ASK_FIELD.into(), S("{}".into()));
-        assert!(of_item(&i).unwrap().video_asked);
+        let v = of_item(&i).unwrap();
+        assert!(v.video_asked && v.waits_for.is_empty());
+        // It waits for the head's checks, and which.
+        let wait = ui::Wait {
+            head: "abc".into(),
+            waits: ui::Waits {
+                red: vec!["test".into()],
+                unfinished: vec!["deploy".into()],
+            },
+            ..Default::default()
+        };
+        i.insert(ui::WAIT_FIELD.into(), S(wait.to_json()));
+        let v = of_item(&i).unwrap();
+        assert_eq!(v.waits_for, "test to pass and deploy to finish");
+        // Closed: nothing is coming any more.
+        i.insert("pr_outcome".into(), S("closed".into()));
+        assert!(of_item(&i).is_none());
     }
 
     #[test]

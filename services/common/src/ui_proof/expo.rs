@@ -710,17 +710,37 @@ pub const COMMAND: &str = "./node_modules/node-linux-x64/bin/node expo.mjs";
 /// is published by one of them, so with none yet (right after a push) there
 /// is nothing to open. CoderHelm's own never count.
 pub fn checks_done(check_runs: &[Value]) -> bool {
-    let mut others = check_runs
-        .iter()
-        .filter(|c| {
-            !c["app"]["slug"]
-                .as_str()
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .contains("coderhelm")
-        })
-        .peekable();
+    let mut others = others(check_runs).peekable();
     others.peek().is_some() && others.all(|c| c["status"].as_str() == Some("completed"))
+}
+
+fn others(check_runs: &[Value]) -> impl Iterator<Item = &Value> {
+    check_runs.iter().filter(|c| {
+        !c["app"]["slug"]
+            .as_str()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("coderhelm")
+    })
+}
+
+/// What the head still waits for while [`checks_done`] says no: the checks
+/// that haven't finished, or the one that publishes the update when none
+/// has started.
+pub fn waits(check_runs: &[Value]) -> super::Waits {
+    let mut unfinished: Vec<String> = others(check_runs)
+        .filter(|c| c["status"].as_str() != Some("completed"))
+        .map(|c| c["name"].as_str().unwrap_or("a check").to_string())
+        .collect();
+    unfinished.sort();
+    unfinished.dedup();
+    if unfinished.is_empty() {
+        unfinished.push("the check that publishes the app's update".into());
+    }
+    super::Waits {
+        red: Vec::new(),
+        unfinished,
+    }
 }
 
 #[cfg(test)]
@@ -741,6 +761,20 @@ mod tests {
 
     fn labels(l: &[&str]) -> Vec<String> {
         l.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn what_a_simulators_proof_waits_for_is_always_named() {
+        let run = |name: &str, status: &str, app: &str| serde_json::json!({"name": name, "status": status, "app": {"slug": app}});
+        let runs = [
+            run("CoderHelm UI proof", "in_progress", "coderhelm"),
+            run("publish", "in_progress", "github-actions"),
+            run("lint", "completed", "github-actions"),
+        ];
+        assert!(!checks_done(&runs));
+        assert_eq!(waits(&runs).words(), "publish to finish");
+        assert!(!checks_done(&runs[..1]));
+        assert!(waits(&runs[..1]).words().contains("publishes"));
     }
 
     #[test]

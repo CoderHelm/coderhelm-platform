@@ -5,7 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import zlib from 'node:zlib';
-import { readyPort, hitsIn, scrub, bareUrl, zipTexts, maskCss, joinPath, parts, reservedEmail, timeline, onVideo, chapterFile, STILL_MS, CHAPTER_MS } from './driver.mjs';
+import { readyPort, hitsIn, scrub, bareUrl, zipTexts, maskCss, joinPath, parts, reservedEmail, timeline, onVideo, chapterFile, STILL_MS, CHAPTER_MS, siteOf, needsHost, sessionValues, keepsTrace } from './driver.mjs';
 
 const patterns = {
   email: String.raw`[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}`,
@@ -105,4 +105,32 @@ test('chapters are named after the checks, and nothing in a name breaks the file
   assert.ok(f.startsWith(';FFMETADATA1\n'));
   assert.ok(f.includes('START=0\nEND=1500\ntitle=The cart opens\n'));
   assert.ok(f.includes('START=1500\nEND=4000\ntitle=Total \\= $42\\; \\#1\n'));
+});
+
+test('only the page itself and the app\'s own hosts can make a check impossible', () => {
+  const side = 'pr-7.preview.fernway.example';
+  assert.equal(siteOf('api.fernway.example:8443'), 'fernway.example');
+  assert.equal(siteOf('shop.fernway.co.uk'), 'fernway.co.uk');
+  assert.ok(needsHost('api.fernway.example', false, side));
+  assert.ok(needsHost('login.other.example', true, side));
+  assert.ok(!needsHost('cdn.counting.example', false, side));
+  assert.ok(needsHost('localhost:4000', false, 'localhost:5173'));
+  assert.ok(!needsHost('10.0.0.9', false, '10.0.0.8'));
+});
+
+test('a run with a saved sign-in keeps no trace, and its session is hidden like a password', () => {
+  const session = {
+    cookies: [{ name: 'sid', value: 'a1b2c3d4e5f6a7b8c9' }, { name: 'theme', value: 'dark' }],
+    origins: [{ origin: 'https://fernway.example', localStorage: [
+      { name: 'auth', value: '{"user":{"token":"eyJ0.made9up.token1value"},"home":"https://fernway.example/a1"}' },
+      { name: 'note', value: 'a longer note with 3 spaces' },
+    ] }],
+  };
+  assert.ok(keepsTrace(true, undefined));
+  assert.ok(!keepsTrace(true, session) && !keepsTrace(false, undefined));
+  const values = sessionValues(session);
+  assert.deepEqual(values.sort(), ['a1b2c3d4e5f6a7b8c9', 'eyJ0.made9up.token1value']);
+  assert.ok(!scrub('401 for a1b2c3d4e5f6a7b8c9', values, patterns).includes('a1b2c3'));
+  assert.match(hitsIn('token eyJ0.made9up.token1value', values, patterns), /secret/);
+  assert.deepEqual(sessionValues(null), []);
 });

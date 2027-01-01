@@ -16,7 +16,7 @@
 
 use serde_json::{json, Value};
 
-use super::{CriterionProof, State, Verdict, CHECK_NAME, HEADING};
+use super::{listed, CriterionProof, State, Verdict, Wait, CHECK_NAME, HEADING};
 
 fn short(sha: &str) -> &str {
     &sha[..sha.len().min(7)]
@@ -423,7 +423,12 @@ pub fn title(st: &State) -> String {
         return "No screen changed".into();
     }
     if st.criteria.is_empty() {
-        return "Nothing could be checked in a browser".into();
+        return match st.why.trim_end_matches('.') {
+            "" => "Nothing could be checked".into(),
+            why => {
+                crate::truncate_str(&format!("Couldn't be checked: {why}"), 200).replace('`', "")
+            }
+        };
     }
     // A check's title is plain text: no code marks.
     upper_first(&tally(st)).replace('`', "")
@@ -504,6 +509,63 @@ pub fn check_body(st: &State, run_url: &str) -> Value {
                 b["output"]["text"] = json!(t);
             }
         }
+    }
+    b
+}
+
+/// What a wait's check concludes with: nothing while it waits. Past its
+/// hour, a red check holds the merge with it: a person can read which and
+/// mend it, and the proof is then made by itself. Checks that only never
+/// finished don't: one of them may be waiting for this very check, and
+/// nothing was found wrong.
+pub fn wait_conclusion(w: &Wait) -> Option<&'static str> {
+    w.over.then_some(if w.waits.red.is_empty() {
+        "neutral"
+    } else {
+        "failure"
+    })
+}
+
+/// The check a repository that requires the proof has on a head whose proof
+/// waits for the other checks.
+pub fn wait_body(w: &Wait, run_url: &str) -> Value {
+    let head = short(&w.head);
+    let (title, summary) = if !w.over {
+        (
+            format!("Waiting for {}", w.waits.words()),
+            format!(
+                "CoderHelm checks the change on `{head}` once the other checks are green. It waits an hour at most, then says here that it couldn't."
+            ),
+        )
+    } else if w.waits.red.is_empty() {
+        let names = listed(&w.waits.unfinished);
+        (
+            format!("Couldn't be checked: after an hour it still waits for {}", w.waits.words()),
+            format!(
+                "Nothing ran on `{head}`, so this check doesn't hold the merge. Open {names} on GitHub: it may be stuck, or waiting for a person's approval. Once it finishes, CoderHelm makes the UI proof and this check changes to what it finds."
+            ),
+        )
+    } else {
+        let names = listed(&w.waits.red);
+        (
+            format!("Couldn't be checked: after an hour it still waits for {}", w.waits.words()),
+            format!(
+                "Nothing ran on `{head}`, and this repository requires the UI proof, so the merge is held. Fix {names}, or run it again on GitHub: once it passes, CoderHelm makes the UI proof and this check changes to what it finds. An admin can also turn off **Required to merge** in Settings, Repositories, Preview access."
+            ),
+        )
+    };
+    let mut b = json!({
+        "name": CHECK_NAME,
+        "head_sha": w.head,
+        "status": "in_progress",
+        "output": { "title": crate::truncate_str(&title, 250), "summary": summary },
+    });
+    if let Some(c) = wait_conclusion(w) {
+        b["status"] = json!("completed");
+        b["conclusion"] = json!(c);
+    }
+    if let Some(u) = https(run_url) {
+        b["details_url"] = json!(u);
     }
     b
 }

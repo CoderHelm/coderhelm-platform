@@ -324,11 +324,19 @@ fn the_egress_allowlist_adds_this_runs_hosts_only() {
     );
     // The command installs CoderHelm's pinned browser and tools, never the
     // repository's.
-    let cmd = command(&Allowed { video: false });
+    let cmd = setup_command(&Allowed { video: false });
     // Pictures alone install no video encoder.
-    assert!(!cmd.contains("ffmpeg") && command(&Allowed { video: true }).contains(ENCODER));
+    assert!(!cmd.contains("ffmpeg") && setup_command(&Allowed { video: true }).contains(ENCODER));
     assert!(cmd.contains(&format!("playwright@{}", crate::preview::PLAYWRIGHT)));
-    assert!(cmd.contains("tesseract.js@7.0.0") && cmd.ends_with("node driver.mjs"));
+    assert!(cmd.contains("tesseract.js@7.0.0"));
+    // On its own, before the driver, and no package's script runs.
+    assert!(cmd.contains("--ignore-scripts") && !cmd.contains("driver.mjs"));
+    assert!(!COMMAND.contains("npm") && !COMMAND.contains("npx"));
+    assert_eq!(
+        setup_stopped("x\nthe browser couldn't be downloaded\nThe script's setup failed (exit 1)"),
+        Some("the browser couldn't be downloaded".into())
+    );
+    assert_eq!(setup_stopped("all good"), None);
 }
 
 // ── the driver's contract ─────────────────────────────────────────────────
@@ -555,36 +563,168 @@ fn ocr_text_drops_a_frame_for_a_held_value_a_real_email_or_a_phone() {
 
 #[test]
 fn it_runs_once_per_head_after_the_preview_settles_on_a_visible_change() {
-    let due = |stored: &str, head: &str, settled, visible| {
-        super::due(stored, head, settled, visible, false)
-    };
-    assert!(due("", "abc", true, true));
-    assert!(!due("", "abc", false, true));
-    assert!(!due("", "abc", true, false));
+    let due = |stored: &str, head: &str, settled| super::due(stored, head, settled, false);
+    assert!(due("", "abc", true));
+    assert!(!due("", "abc", false));
     let done = State {
         head: "abc".into(),
         reader: READER,
         ..Default::default()
     };
-    assert!(!due(&done.to_json(), "abc", true, true));
-    assert!(due(&done.to_json(), "def", true, true));
+    assert!(!due(&done.to_json(), "abc", true));
+    assert!(due(&done.to_json(), "def", true));
     // Asked for a video: made even for a head that is settled, not twice at
     // once.
-    assert!(super::due(&done.to_json(), "abc", true, true, true));
+    assert!(super::due(&done.to_json(), "abc", true, true));
     let old = State {
         reader: 0,
         ..done.clone()
     };
-    assert!(due(&old.to_json(), "abc", true, true));
+    assert!(due(&old.to_json(), "abc", true));
     // One being recorded is left alone, until it must have been cut off.
     let at = |mins: i64| State {
         recording: true,
         at: (chrono::Utc::now() - chrono::Duration::minutes(mins)).to_rfc3339(),
         ..done.clone()
     };
-    assert!(!due(&at(5).to_json(), "abc", true, true));
-    assert!(!super::due(&at(5).to_json(), "abc", true, true, true));
-    assert!(due(&at(30).to_json(), "abc", true, true));
+    assert!(!due(&at(5).to_json(), "abc", true));
+    assert!(!super::due(&at(5).to_json(), "abc", true, true));
+    assert!(due(&at(30).to_json(), "abc", true));
+}
+
+#[test]
+fn a_simulators_proof_from_before_the_update_still_stands() {
+    let app = State {
+        head: "abc".into(),
+        screen: true,
+        reader: expo::READER,
+        head_side: Side {
+            how: How::Simulator,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(app.reader < READER, "made by the reading before");
+    assert!(!due(&app.to_json(), "abc", true, false));
+    assert!(due(&app.to_json(), "def", true, false));
+    // A browser's of that reading is made again.
+    let web = State {
+        head_side: Side {
+            how: How::Preview,
+            ..Default::default()
+        },
+        ..app
+    };
+    assert!(due(&web.to_json(), "abc", true, false));
+}
+
+fn waits(red: &[&str], unfinished: &[&str]) -> Waits {
+    let v = |l: &[&str]| l.iter().map(|s| s.to_string()).collect();
+    Waits {
+        red: v(red),
+        unfinished: v(unfinished),
+    }
+}
+
+#[test]
+fn a_wait_for_the_other_checks_is_said_once_ends_after_an_hour_and_always_says_why() {
+    let red = waits(&["test"], &["deploy"]);
+    let first = wait_step(None, "abc", &red, 1000).unwrap();
+    assert!(!first.over && first.since == 1000);
+    let b = present::wait_body(&first, "");
+    assert_eq!(b["status"], "in_progress");
+    assert_eq!(
+        b["output"]["title"],
+        "Waiting for test to pass and deploy to finish"
+    );
+    // The same again says nothing; another reason is said, the clock kept.
+    assert_eq!(wait_step(Some(&first), "abc", &red, 1600), None);
+    let moved = wait_step(Some(&first), "abc", &waits(&["test"], &[]), 1600).unwrap();
+    assert!(moved.since == 1000 && !moved.over);
+    // A look that read nothing new has nothing to do before the hour is up.
+    assert!(moved.rests("abc", false, 1600));
+    assert!(!moved.rests("abc", true, 1600) && !moved.rests("def", false, 1600));
+    let end = 1000 + WAIT_SECS;
+    assert!(!moved.rests("abc", false, end));
+    // Past it, red holds the merge and says what to mend.
+    let over = wait_step(Some(&moved), "abc", &moved.waits, end).unwrap();
+    let b = present::wait_body(&over, "");
+    assert_eq!(
+        (b["status"].as_str(), b["conclusion"].as_str()),
+        (Some("completed"), Some("failure"))
+    );
+    let said = b["output"]["summary"].as_str().unwrap();
+    assert!(said.contains("Fix test") && said.contains("Required to merge"));
+    assert!(over.rests("abc", false, end + 9) && !over.rests("abc", true, end + 9));
+    assert_eq!(wait_step(Some(&over), "abc", &over.waits, end + 9), None);
+    // One that never finishes may be waiting for this check: it lets go.
+    let stuck = wait_step(Some(&over), "abc", &waits(&[], &["merge gate"]), end + 9).unwrap();
+    let b = present::wait_body(&stuck, "");
+    assert_eq!(b["conclusion"], "neutral");
+    assert!(b["output"]["title"]
+        .as_str()
+        .unwrap()
+        .contains("merge gate to finish"));
+    // A new head starts its own hour.
+    assert!(!wait_step(Some(&over), "def", &red, end + 9).unwrap().over);
+}
+
+#[test]
+fn nothing_waits_for_the_check_that_waits() {
+    let l = serde_json::json!({"check_runs": [
+        {"name": CHECK_NAME, "status": "in_progress"},
+        {"name": "test", "status": "in_progress"},
+    ]});
+    let left = without_waiting(l);
+    assert_eq!(left["check_runs"].as_array().unwrap().len(), 1);
+    assert_eq!(left["check_runs"][0]["name"], "test");
+    let done = serde_json::json!({"check_runs": [{"name": CHECK_NAME, "status": "completed"}]});
+    assert_eq!(without_waiting(done.clone()), done);
+}
+
+#[test]
+fn a_required_proof_that_could_not_start_says_why_on_its_check() {
+    let st = State {
+        head: "abc1234".into(),
+        required: true,
+        screen: true,
+        why: "add the `ui-proof` label to run it on a simulator".into(),
+        ..Default::default()
+    };
+    assert_eq!(present::conclusion(&st), "failure");
+    assert_eq!(
+        present::title(&st),
+        "Couldn't be checked: add the ui-proof label to run it on a simulator"
+    );
+}
+
+#[test]
+fn a_pull_request_is_followed_until_it_closes_its_run_ends_or_it_is_old() {
+    let now = chrono::Utc::now();
+    let days = |n: i64| (now - chrono::Duration::days(n)).to_rfc3339();
+    let why =
+        |status: &str, outcome: &str, age: i64| not_followed(status, outcome, &days(age), now);
+    assert_eq!(why("completed", "", 1), None);
+    assert_eq!(why("awaiting_ci", "", 1), None);
+    for (status, outcome) in [("merged", ""), ("closed", ""), ("completed", "closed")] {
+        assert!(why(status, outcome, 1).unwrap().contains("closed"));
+    }
+    assert!(why("failed", "", 1).unwrap().contains("run has ended"));
+    assert!(why("completed", "", FOLLOW_DAYS)
+        .unwrap()
+        .contains("14 days"));
+    assert_eq!(not_followed("completed", "", "", now), None);
+}
+
+#[test]
+fn two_looks_at_once_name_the_same_proof() {
+    let ask = Ask {
+        by: "a@example.com".into(),
+        at: "2027-01-01T10:00:00Z".into(),
+    };
+    assert_eq!(claim_key("abc", 1, None), claim_key("abc", 1, None));
+    assert_ne!(claim_key("abc", 1, None), claim_key("abc", 2, None));
+    assert_ne!(claim_key("abc", 1, None), claim_key("abc", 1, Some(&ask)));
 }
 
 #[test]

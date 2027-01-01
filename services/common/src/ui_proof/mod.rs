@@ -68,6 +68,14 @@ mod tests;
 
 /// The run attribute holding the [`State`] JSON.
 pub const FIELD: &str = "ui_proof";
+/// The run attribute holding what the head's proof waits for ([`Wait`]).
+pub const WAIT_FIELD: &str = "ui_proof_wait";
+/// The run attributes that claim a proof before anything is spent on it:
+/// which one was started ([`claim_key`]), when (epoch seconds), and how many
+/// the pull request has had.
+pub const CLAIM_FIELD: &str = "ui_proof_claim";
+pub const CLAIM_AT_FIELD: &str = "ui_proof_claim_at";
+pub const MADE_FIELD: &str = "ui_proof_made";
 /// The check run's name on the pull request.
 pub const CHECK_NAME: &str = "CoderHelm UI proof";
 /// The heading of the block in the pull request's description.
@@ -82,6 +90,12 @@ pub const MAX_FILMS: usize = 1;
 /// said.
 pub const MAX_PER_PR: u32 = 3;
 pub const MAX_PER_DAY: u32 = 10;
+/// How long a proof waits for the head's other checks before its own check
+/// says it couldn't be made, and why.
+pub const WAIT_SECS: i64 = 60 * 60;
+/// Days the watch follows a finished run's pull request after its last
+/// change: an ask for a video past them would never be answered.
+pub const FOLLOW_DAYS: i64 = 14;
 /// Steps a scenario has at least and at most.
 pub const MIN_STEPS: usize = 3;
 pub const MAX_STEPS: usize = 12;
@@ -567,12 +581,14 @@ impl State {
 }
 
 /// Whether the UI proof of `head` is still to be made: the head's preview
-/// reading is settled (`preview_settled`), the change has a visible surface
-/// (`visible`, the preview's stage isn't "not needed"), and the proof kept
-/// (`stored`) is of another head or an older reading. `asked`: a person
-/// asked for a video of this pull request, which is made once whatever the
-/// setting and the last proof are.
-pub fn due(stored: &str, head: &str, preview_settled: bool, visible: bool, asked: bool) -> bool {
+/// reading is settled (`preview_settled`), and the proof kept (`stored`) is
+/// of another head or an older reading. A change that touches no page is
+/// settled too: a repository that requires the proof is told so on its
+/// check. A simulator's proof stands whatever this reading's version is: a
+/// browser makes none in its place. `asked`: a person asked for a video of
+/// this pull request, which is made once whatever the setting and the last
+/// proof are.
+pub fn due(stored: &str, head: &str, preview_settled: bool, asked: bool) -> bool {
     if head.is_empty() || !preview_settled {
         return false;
     }
@@ -580,11 +596,157 @@ pub fn due(stored: &str, head: &str, preview_settled: bool, visible: bool, asked
         return State::from_json(stored)
             .is_none_or(|s| !(s.head == head && s.recording) || s.cut_off(chrono::Utc::now()));
     }
-    if !visible {
-        return false;
-    }
-    State::from_json(stored).is_none_or(|s| !s.settled(head, chrono::Utc::now()))
+    State::from_json(stored).is_none_or(|s| {
+        !(s.settled(head, chrono::Utc::now()) || (s.on_simulator() && s.settled_on_simulator(head)))
+    })
 }
+
+// ── waiting for the other checks ─────────────────────────────────────────
+
+/// What the head's other checks still lack before its proof is made.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Waits {
+    /// Finished and not green.
+    pub red: Vec<String>,
+    /// Queued, running, or waiting for a person.
+    pub unfinished: Vec<String>,
+}
+
+impl Waits {
+    pub fn is_empty(&self) -> bool {
+        self.red.is_empty() && self.unfinished.is_empty()
+    }
+
+    /// "test to pass and deploy to finish", plain text.
+    pub fn words(&self) -> String {
+        [(&self.red, "pass"), (&self.unfinished, "finish")]
+            .iter()
+            .filter(|(names, _)| !names.is_empty())
+            .map(|(names, verb)| format!("{} to {verb}", listed(names)))
+            .collect::<Vec<_>>()
+            .join(" and ")
+    }
+}
+
+/// Names in a row: "test", "test and lint", "test, lint and 3 more".
+pub fn listed(names: &[String]) -> String {
+    let plain: Vec<String> = names
+        .iter()
+        .map(|n| crate::truncate_str(crate::pr_body::one_line(n).trim(), 60).replace('`', ""))
+        .collect();
+    match plain.as_slice() {
+        [] => String::new(),
+        [one] => one.clone(),
+        [a, b] => format!("{a} and {b}"),
+        [a, b, rest @ ..] => format!("{a}, {b} and {} more", rest.len()),
+    }
+}
+
+/// A head whose proof waits for the head's other checks.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Wait {
+    pub head: String,
+    /// Since when, epoch seconds.
+    pub since: i64,
+    pub waits: Waits,
+    /// It waited [`WAIT_SECS`] and its check says it couldn't be made. It
+    /// still is, as soon as the checks are green.
+    pub over: bool,
+}
+
+impl Wait {
+    pub fn from_json(s: &str) -> Option<Wait> {
+        serde_json::from_str(s).ok()
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    fn past(&self, now: i64) -> bool {
+        now - self.since >= WAIT_SECS
+    }
+
+    /// Nothing is to be done about it on a look that read nothing new: the
+    /// checks are as they were and its hour isn't up.
+    pub fn rests(&self, head: &str, fresh: bool, now: i64) -> bool {
+        self.head == head && !fresh && (self.over || !self.past(now))
+    }
+}
+
+/// The wait after a look that found `waits` missing on `head`, `None` when
+/// it is as it was kept and there is nothing new to say.
+pub fn wait_step(kept: Option<&Wait>, head: &str, waits: &Waits, now: i64) -> Option<Wait> {
+    let before = kept.filter(|w| w.head == head);
+    let next = Wait {
+        head: head.to_string(),
+        since: before.map_or(now, |w| w.since),
+        waits: waits.clone(),
+        over: false,
+    };
+    let next = Wait {
+        over: before.is_some_and(|w| w.over) || next.past(now),
+        ..next
+    };
+    (before != Some(&next)).then_some(next)
+}
+
+/// A listing of check runs without CoderHelm's own UI proof while it is
+/// still waiting: it waits for the others, so nothing may wait for it, and it
+/// is no check to fix.
+pub fn without_waiting(mut listing: serde_json::Value) -> serde_json::Value {
+    if let Some(runs) = listing["check_runs"].as_array_mut() {
+        runs.retain(|c| {
+            c["name"].as_str() != Some(CHECK_NAME) || c["status"].as_str() == Some("completed")
+        });
+    }
+    listing
+}
+
+/// Why no proof will be made for a run's pull request any more, `None` while
+/// the watch follows it: it ended (`outcome`, the run's `pr_outcome`), its
+/// run ended without one to follow, or nothing changed on the run for
+/// [`FOLLOW_DAYS`] (`updated_at`).
+pub fn not_followed(
+    status: &str,
+    outcome: &str,
+    updated_at: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<&'static str> {
+    use crate::run_status as st;
+    if matches!(outcome, "merged" | "closed") || [st::MERGED, st::CLOSED].contains(&status) {
+        return Some("This pull request is closed.");
+    }
+    if [st::FAILED, st::CANCELLED].contains(&status) {
+        return Some(
+            "This run has ended, so CoderHelm no longer follows its pull request. Retry the run, then ask again.",
+        );
+    }
+    chrono::DateTime::parse_from_rfc3339(updated_at)
+        .is_ok_and(|t| (now - t.to_utc()).num_days() >= FOLLOW_DAYS)
+        .then_some(
+            "Nothing changed here for 14 days, so CoderHelm no longer follows this pull request.",
+        )
+}
+
+/// What names one start of a proof: the head, how many times this head's was
+/// started, and the ask it answers. Two looks at once name the same one, so
+/// only the first makes it.
+pub fn claim_key(head: &str, tries: u8, ask: Option<&Ask>) -> String {
+    format!(
+        "{head}@{tries}@{READER}@{}",
+        ask.map(|a| a.at.as_str()).unwrap_or("")
+    )
+}
+
+/// When a claim is taken: fewer proofs than the most were made for the pull
+/// request, and this one wasn't started, or was and left nothing since
+/// (`:stale`).
+pub const CLAIM_RULE: &str =
+    "attribute_exists(run_id) AND (attribute_not_exists(#m) OR #m < :max) \
+     AND (attribute_not_exists(#c) OR #c <> :c OR #t < :stale)";
 
 // ── egress ───────────────────────────────────────────────────────────────
 
@@ -712,19 +874,41 @@ pub fn still_good(before: &State, screens: &str, video: bool) -> bool {
         && crate::ui_proof::media::kept(&before.kept_until)
 }
 
-/// The command that runs the driver (saved as `driver.mjs`, its config as
-/// `config.json`): CoderHelm's pinned Playwright and browser, the OCR and
-/// the video encoder, all from the package registry. What can't be
-/// installed is said on the last line, which the proof repeats.
-pub fn command(go: &Allowed) -> String {
+/// What a proof's packages say when they can't be installed: the line its
+/// reason is read from ([`setup_stopped`]).
+const SETUP_FAILED: [&str; 2] = [
+    "the browser's packages couldn't be installed",
+    "the browser couldn't be downloaded",
+];
+
+/// Installs CoderHelm's pinned Playwright and browser, the OCR and, for a
+/// video, the encoder, all from the package registry. Run on its own before
+/// the driver, and no package's own script runs, then or later.
+pub fn setup_command(go: &Allowed) -> String {
     let mut packages = PACKAGES.to_vec();
     if go.video() {
         packages.push(ENCODER);
     }
     format!(
-        "npm init -y >/dev/null 2>&1; npm i --no-save --no-audit --no-fund playwright@{} {} >/tmp/ch-npm.log 2>&1 || {{ echo \"the browser's packages couldn't be installed: $(grep -m1 -i error /tmp/ch-npm.log)\"; exit 1; }}; {} || {{ echo \"the browser couldn't be downloaded\"; exit 1; }}; node driver.mjs",
+        "npm init -y >/dev/null 2>&1; npm i --no-save --no-audit --no-fund --ignore-scripts playwright@{} {} >/tmp/ch-npm.log 2>&1 || {{ echo \"{}: $(grep -m1 -i error /tmp/ch-npm.log)\"; exit 1; }}; chmod +x node_modules/@ffmpeg-installer/*/ffmpeg 2>/dev/null; {} || {{ echo \"{}\"; exit 1; }}",
         crate::preview::PLAYWRIGHT,
         packages.join(" "),
-        crate::e2e::test_package::BROWSER_INSTALL
+        SETUP_FAILED[0],
+        crate::e2e::test_package::BROWSER_INSTALL,
+        SETUP_FAILED[1],
     )
+}
+
+/// The command that runs the driver (saved as `driver.mjs`, its config as
+/// `config.json`).
+pub const COMMAND: &str = "node driver.mjs";
+
+/// Why the driver never started, from what the sandbox printed.
+pub fn setup_stopped(output: &str) -> Option<String> {
+    output
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| SETUP_FAILED.iter().any(|f| l.starts_with(f)))
+        .map(|l| crate::truncate_str(l, 200).to_string())
 }

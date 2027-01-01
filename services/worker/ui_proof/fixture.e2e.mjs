@@ -35,7 +35,7 @@ const PACKAGES = ['tesseract.js@7.0.0', '@tesseract.js-data/eng@1.0.0', '@ffmpeg
 function install() {
   mkdirSync(DEPS, { recursive: true });
   if (!existsSync(join(DEPS, 'browsers'))) {
-    spawnSync('bash', ['-c', `npm init -y >/dev/null 2>&1; npm i --no-save --no-audit --no-fund playwright@${PLAYWRIGHT} ${PACKAGES.join(' ')}`], { cwd: DEPS, stdio: 'inherit' });
+    spawnSync('bash', ['-c', `npm init -y >/dev/null 2>&1; npm i --no-save --no-audit --no-fund --ignore-scripts playwright@${PLAYWRIGHT} ${PACKAGES.join(' ')} && chmod +x node_modules/@ffmpeg-installer/*/ffmpeg`], { cwd: DEPS, stdio: 'inherit' });
     spawnSync('npx', ['--no-install', 'playwright', 'install', 'chromium'], { cwd: DEPS, stdio: 'inherit' });
   }
   cpSync(join(here, 'driver.mjs'), join(DEPS, 'driver.mjs'));
@@ -228,6 +228,7 @@ test('a saved sign-in runs first, off camera; without one, a page that asks to s
   const h = leg(results, 0, 'head');
   assert.ok(h.assertions.every((a) => a.passed === true), JSON.stringify([h, results.sides]));
   assert.ok(h.video, JSON.stringify([results.dropped, results.cut]));
+  assert.equal(h.trace, '', 'no trace of a run that is signed in');
   const w = await reader();
   let text = '';
   for (const f of pictures(join(media, h.video), 2, 'members')) text += await w.text(f);

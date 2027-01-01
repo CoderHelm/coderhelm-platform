@@ -101,6 +101,56 @@ export function scrub(text, held, patterns) {
   return t;
 }
 
+/** The site a host belongs to: its last two names, or three under a
+ *  country's own second level (`shop.co.uk`). */
+export function siteOf(host) {
+  const name = String(host || '').toLowerCase().replace(/:\d+$/, '');
+  if (/^[\d.]+$/.test(name) || name.startsWith('[')) return name;
+  const at = name.split('.');
+  const second = at.length > 2 && at[at.length - 1].length === 2 && at[at.length - 2].length <= 3;
+  return at.slice(second ? -3 : -2).join('.');
+}
+
+/** Whether a request the sandbox couldn't make is one the page under test
+ *  can't do without: the page itself, or something on the app's own site.
+ *  Another company's script (analytics, a chat) isn't. */
+export function needsHost(host, page, sideHost) {
+  return !!page || siteOf(host) === siteOf(sideHost);
+}
+
+/** What of a signed in session must never show: the values that read like a
+ *  session's own (long, no spaces, letters and digits), out of its cookies
+ *  and its stored entries, and out of the JSON those hold. */
+export function sessionValues(session) {
+  const out = new Set();
+  const take = (v, deep = 0) => {
+    if (v && typeof v === 'object') {
+      if (deep < 6) Object.values(v).forEach((x) => take(x, deep + 1));
+      return;
+    }
+    if (typeof v !== 'string') return;
+    if (/^\s*[[{"]/.test(v)) {
+      try { return take(JSON.parse(v), deep + 1); } catch {}
+    }
+    for (const one of [v, decoded(v)]) {
+      if (one.length >= 16 && !/\s|:\/\//.test(one) && /\d/.test(one) && /[a-z]/i.test(one)) out.add(one);
+    }
+  };
+  for (const c of (session && session.cookies) || []) take(c.value);
+  for (const o of (session && session.origins) || []) for (const e of o.localStorage || []) take(e.value);
+  return [...out];
+}
+
+function decoded(v) {
+  try { return decodeURIComponent(v); } catch { return v; }
+}
+
+/** Whether a run keeps its trace: the filmed width's, and never one with a
+ *  saved sign-in's session in it. */
+export function keepsTrace(rec, session) {
+  return !!rec && !session;
+}
+
 /** A failed request's address without its query or fragment. */
 export function bareUrl(u) {
   try {
@@ -588,9 +638,10 @@ async function startFilm(context, page, viewport, dir) {
   return film;
 }
 
-/** Why a failed step says nothing about the change, or '': the page needed
- *  a host the sandbox can't reach, went to another site, or asked to sign
- *  in. Then the check couldn't be made; it didn't fail. */
+/** Why a failed step says nothing about the change, or '': the page itself
+ *  or the app's own host couldn't be reached from the sandbox, it went to
+ *  another site, or it asked to sign in. Then the check couldn't be made;
+ *  it didn't fail. */
 async function notTheChange(page, sc, side, blocked, sentTo) {
   if (blocked.size) return `the page needs ${[...blocked].slice(0, 3).join(', ')}, which the sandbox couldn't reach; add it to the hosts the sandbox may reach`;
   try {
@@ -612,20 +663,29 @@ async function notTheChange(page, sc, side, blocked, sentTo) {
 /** One run of a scenario on one side at one width. */
 async function runOnce(env, sc, side, width, legEnd, rec, dir) {
   const { cfg, held, access } = env;
+  const session = env.sessions[side.name];
+  const trace = keepsTrace(rec, session);
   const viewport = width === 'phone' ? cfg.phone : cfg.desktop;
-  const context = await open(env, side, viewport, env.sessions[side.name]);
-  if (rec) await context.tracing.start({ screenshots: true, snapshots: true });
+  const context = await open(env, side, viewport, session);
+  if (trace) await context.tracing.start({ screenshots: true, snapshots: true });
   const page = await context.newPage();
   const consoleErrors = [];
   const failed = [];
   const blocked = new Set();
+  // Other companies' hosts it couldn't reach: said beside a failure, never
+  // in its place.
+  const beside = new Set();
   const pat = cfg.patterns;
   page.on('console', (m) => { if (m.type() === 'error' && consoleErrors.length < 20) consoleErrors.push(scrub(m.text(), held, pat).slice(0, 300)); });
   page.on('pageerror', (e) => { if (consoleErrors.length < 20) consoleErrors.push(scrub(String(e.message || e), held, pat).slice(0, 300)); });
   page.on('requestfailed', (r) => {
     const why = (r.failure() || {}).errorText || 'failed';
     if (/ERR_TUNNEL_CONNECTION_FAILED|ERR_PROXY/.test(why) && /^(document|script|xhr|fetch)$/.test(r.resourceType())) {
-      try { blocked.add(new URL(r.url()).host); } catch {}
+      try {
+        const host = new URL(r.url()).host;
+        const page = r.isNavigationRequest() && !r.frame().parentFrame();
+        (needsHost(host, page, new URL(side.url).host) ? blocked : beside).add(host);
+      } catch {}
     }
     if (failed.length < 20) failed.push(scrub(`${r.method()} ${bareUrl(r.url())}: ${why}`, held, pat));
   });
@@ -671,6 +731,7 @@ async function runOnce(env, sc, side, width, legEnd, rec, dir) {
       err = scrub(String(e.message || e).split('\n')[0], held, pat).slice(0, 300);
     }
     const other = err ? await notTheChange(page, sc, side, blocked, sentTo) : '';
+    if (err && !other && beside.size) err += ` (the sandbox couldn't reach ${[...beside].slice(0, 3).join(', ')}, which the page also asks)`;
     if (isAssert) {
       const a = { says: s.says, passed: err ? (other ? null : false) : true, error: other || err, at: now(), end: 0, frame: '', full: '', clip: null };
       const base = `a${asserts.length}-${width}`;
@@ -707,12 +768,12 @@ async function runOnce(env, sc, side, width, legEnd, rec, dir) {
   }
   const ended = now();
   if (film) await film.stop();
-  let trace = '';
-  if (rec) {
-    try { await context.tracing.stop({ path: join(dir, 'trace.zip') }); trace = 'trace.zip'; } catch {}
+  let kept = '';
+  if (trace) {
+    try { await context.tracing.stop({ path: join(dir, 'trace.zip') }); kept = 'trace.zip'; } catch {}
   }
   await context.close();
-  return { asserts, consoleErrors, failed, why, trace, film, said, started, ended, typed, secs: (ended - started) / 1000 };
+  return { asserts, consoleErrors, failed, why, trace: kept, film, said, started, ended, typed, secs: (ended - started) / 1000 };
 }
 
 // ── the saved sign-in ─────────────────────────────────────────────────────
@@ -750,7 +811,10 @@ async function signIn(env, side) {
     await type(page, pass, account.password, t(), QUIET);
     await button.click({ timeout: t() });
     await page.getByText(how.signed_in).first().waitFor({ state: 'visible', timeout: t() });
-    env.sessions[side.name] = await context.storageState();
+    const session = await context.storageState();
+    // Held like the password is: looked for in every picture and line.
+    env.held.push(...sessionValues(session).filter((v) => !env.held.includes(v)));
+    env.sessions[side.name] = session;
     return '';
   } catch (e) {
     return `the saved sign-in didn't work (${scrub(String(e.message || e).split('\n')[0], [...env.held, account.user], cfg.patterns).slice(0, 160)})`;
@@ -1022,7 +1086,7 @@ async function runLeg(env, sc, side, sidx, totalEnd) {
       });
       env.typed.push(...p.typed);
     } catch (e) {
-      env.cut.push(`no phone frames of "${sc.criterion}" on ${sideWords(cfg, side.name)}: ${String(e.message || e).split('\n')[0].slice(0, 160)}`);
+      env.cut.push(`no phone frames of "${sc.criterion}" on ${sideWords(cfg, side.name)}: ${scrub(String(e.message || e).split('\n')[0], env.held, cfg.patterns).slice(0, 160)}`);
     }
   } else if (leg.assertions.length) {
     env.cut.push(`no phone frames of "${sc.criterion}" on ${sideWords(cfg, side.name)}: the ${Math.round(cfg.budget.side_ms / 1000)} second budget for the side ran out`);
