@@ -1091,11 +1091,14 @@ const SETUP_FAILED: [&str; 2] = [
 /// the driver, and no package's own script runs, then or later.
 pub fn setup_command(go: &Allowed) -> String {
     let mut packages = PACKAGES.to_vec();
+    // With no package script run, the encoder's own isn't there to do this.
+    let mut ready = "";
     if go.video() {
         packages.push(ENCODER);
+        ready = " chmod +x node_modules/@ffmpeg-installer/*/ffmpeg 2>/dev/null;";
     }
     format!(
-        "npm init -y >/dev/null 2>&1; npm i --no-save --no-audit --no-fund --ignore-scripts playwright@{} {} >/tmp/ch-npm.log 2>&1 || {{ echo \"{}: $(grep -m1 -i error /tmp/ch-npm.log)\"; exit 1; }}; chmod +x node_modules/@ffmpeg-installer/*/ffmpeg 2>/dev/null; {} || {{ echo \"{}\"; exit 1; }}",
+        "npm init -y >/dev/null 2>&1; npm i --no-save --no-audit --no-fund --ignore-scripts playwright@{} {} >/tmp/ch-npm.log 2>&1 || {{ echo \"{}: $(grep -m1 -i error /tmp/ch-npm.log)\"; exit 1; }};{ready} {} || {{ echo \"{}\"; exit 1; }}",
         crate::preview::PLAYWRIGHT,
         packages.join(" "),
         SETUP_FAILED[0],
