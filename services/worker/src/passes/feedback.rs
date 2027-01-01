@@ -93,7 +93,12 @@ pub async fn run(
         // Part of the fix outside the code never undoes the code change: a
         // pull request that carries the plan's code stays open, with the
         // outside part attached (`fix_location::route_for_feedback`).
-        if keep_code_with_outside(state, &github, &msg, &judgment.where_, &judgment.lesson).await {
+        let (place, why) = (&judgment.where_, &judgment.lesson);
+        let stays = match keep_code_with_outside(state, &github, &msg, place, why).await {
+            Ok(stays) => stays,
+            Err(e) => return comes_later(state, &msg, e).await,
+        };
+        if stays {
             if !judgment.also_wants_code_change {
                 finish_without_change(state, &msg).await;
                 return Ok(());
@@ -167,7 +172,6 @@ pub async fn run(
             // so normal contention clears in a few hops. MAX_FEEDBACK_DEFERS is the
             // backstop for a genuinely wedged slot: past it, fail loudly so the
             // anomaly surfaces instead of churning the queue for its 14-day retention.
-            const MAX_FEEDBACK_DEFERS: u32 = 15; // ~30 min at 120s, past the slot TTL
             if msg.defer_count >= MAX_FEEDBACK_DEFERS {
                 error!(
                     run_id = %msg.run_id,
@@ -211,11 +215,32 @@ pub async fn run(
     // branch, checks it again with the current setup and lands it. What it
     // was asked leads the round's instructions, so the scope check judges
     // the held changes against it. A later step of the same round already
-    // has it.
-    let held_work = if msg.round_attempt == 0 {
-        outstanding_work(state, &github, &msg).await
+    // has it, on the run's record: the round's starting point, its WIP branch
+    // and the comments its coder had.
+    let prior = if msg.round_attempt > 0 {
+        match super::token_room::run_item(state, &msg.team_id, &msg.run_id).await {
+            Ok(item) => common::run_round::Round::from_item(&item)
+                .filter(|r| r.kind == common::run_round::Kind::Feedback),
+            Err(e) => return comes_later(state, &msg, e.into()).await,
+        }
     } else {
         None
+    };
+    let held_work = if prior.is_none() {
+        match outstanding_work(state, &github, &msg).await {
+            Ok(w) => w,
+            Err(e) => return comes_later(state, &msg, e).await,
+        }
+    } else {
+        None
+    };
+    // What a parked fix was asked, which this round takes up.
+    let parked_ask = match &held_work {
+        Some(_) => None,
+        None => match ask_of_a_parked_fix(state, &msg).await {
+            Ok(ask) => ask,
+            Err(e) => return comes_later(state, &msg, e.into()).await,
+        },
     };
     if let Some(w) = &held_work {
         info!(run_id = %msg.run_id, wip_branch = %w.wip_branch, held = w.held, "Resuming the round's outstanding work first");
@@ -223,7 +248,7 @@ pub async fn run(
         also_asked(&mut msg.asked, &w.asked);
         super::local_run::sent_work::taken_up(state, &msg.team_id, &msg.run_id, &w.wip_branch)
             .await;
-    } else if let Some(ask) = ask_of_a_parked_fix(state, &msg).await {
+    } else if let Some(ask) = parked_ask {
         // This round takes its place on the run.
         msg.review_body = format!("{ask}\n\n## The new comment\n{}", msg.review_body);
     }
@@ -409,7 +434,7 @@ pub async fn run(
     // was written since has a round of its own.
     let checks_only = !msg.checks_only.trim().is_empty();
     let had = match checks_only {
-        true => comments_the_coder_had(state, &msg).await,
+        true => prior.as_ref().and_then(|r| r.comments.clone()),
         false => None,
     };
     let comments = match &had {
@@ -1109,29 +1134,6 @@ Rules:
             return Ok(());
         }
     }
-    // A continuing step keeps the round's starting point and its WIP branch.
-    let prior = if msg.round_attempt > 0 {
-        state
-            .dynamo
-            .get_item()
-            .table_name(&state.config.runs_table_name)
-            .key(
-                "team_id",
-                aws_sdk_dynamodb::types::AttributeValue::S(msg.team_id.clone()),
-            )
-            .key(
-                "run_id",
-                aws_sdk_dynamodb::types::AttributeValue::S(msg.run_id.clone()),
-            )
-            .send()
-            .await
-            .ok()
-            .and_then(|r| r.item)
-            .and_then(|i| common::run_round::Round::from_item(&i))
-            .filter(|r| r.kind == common::run_round::Kind::Feedback)
-    } else {
-        None
-    };
     // What an earlier step took up is on the record alone when the message goes
     // on as it first came.
     if let Some(p) = &prior {
@@ -1467,9 +1469,7 @@ Rules:
     let mut commit_subject = String::new();
     let load = || {
         super::review_fix::load_wip(
-            &github,
-            &msg.repo_owner,
-            &msg.repo_name,
+            &land_pr,
             &feedback_round.base_sha,
             &feedback_round.wip_branch,
         )
@@ -1770,6 +1770,9 @@ Rules:
         .await;
     }
     let told = super::words::read_by_now(state, &msg.team_id, &msg.run_id, told).await;
+    if response == CUT_ACCOUNT && !fix_pushed {
+        response = CUT_WITHOUT_PUSH.to_string();
+    }
     let response = told.clean(&response, PLAIN_ACCOUNT);
     // A held round's replies say so, first.
     let response = super::review_fix::held_replies(&response, &held);
@@ -4437,39 +4440,27 @@ async fn finish_without_change(state: &WorkerState, msg: &FeedbackMessage) {
 /// open, the outside part is recorded on the run's decision and listed on
 /// the pull request (done by CoderHelm where it can, the rest once under
 /// "Needed from you"), and true is returned. False when there is no code to
-/// keep: the caller closes the pull request as before.
+/// keep: the caller closes the pull request as before. `Err`: the pull
+/// request or the run couldn't be read, which closes nothing.
 pub(crate) async fn keep_code_with_outside(
     state: &WorkerState,
     github: &GitHubClient,
     msg: &FeedbackMessage,
     where_: &str,
     cause: &str,
-) -> bool {
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
     use super::fix_location::{self, Route};
-    let Ok(pr) = github
+    let pr = github
         .get_pull_request(&msg.repo_owner, &msg.repo_name, msg.pr_number)
-        .await
-    else {
-        return false;
-    };
+        .await?;
     if pr["state"].as_str() != Some("open") {
-        return false;
+        return Ok(false);
     }
     let changed = pr["changed_files"].as_u64().unwrap_or(0);
-    let record = state
-        .dynamo
-        .get_item()
-        .table_name(&state.config.runs_table_name)
-        .key("team_id", super::attr_s(&msg.team_id))
-        .key("run_id", super::attr_s(&msg.run_id))
-        .send()
-        .await
-        .ok()
-        .and_then(|o| o.item)
-        .unwrap_or_default();
+    let record = super::token_room::run_item(state, &msg.team_id, &msg.run_id).await?;
     let planned = super::outside_exec::decision_of(&record);
     if fix_location::route_for_feedback(planned.as_ref(), changed) != Route::CodeAndOutside {
-        return false;
+        return Ok(false);
     }
     let run = (msg.team_id.as_str(), msg.run_id.as_str());
     // The run keeps both as they are; the pull request gets them without a
@@ -4488,7 +4479,7 @@ pub(crate) async fn keep_code_with_outside(
         "A person said part of the fix is outside the code: the code change stays in the open pull request, and the outside part is listed on it",
     )
     .await;
-    true
+    Ok(true)
 }
 
 /// While a run is awaiting CI or running, the resume flow owns CI fixing
@@ -5098,13 +5089,6 @@ mod write_schema_tests {
     }
 }
 
-/// The comments the coder of the round on the record had. `None` when the
-/// record doesn't say.
-async fn comments_the_coder_had(state: &WorkerState, msg: &FeedbackMessage) -> Option<Vec<String>> {
-    let item = super::token_room::run_item(state, &msg.team_id, &msg.run_id).await;
-    common::run_round::Round::from_item(&item.ok()?)?.comments
-}
-
 fn id_of(c: &ReviewComment) -> Option<String> {
     c.comment_id.map(|id| id.to_string())
 }
@@ -5126,16 +5110,44 @@ fn also_asked(asked: &mut Vec<String>, more: &[String]) {
 
 /// What a parked fix that nothing else would ask for again was asked, when it
 /// has no work yet (`outstanding_work`) and its run doesn't go on by itself.
-async fn ask_of_a_parked_fix(state: &WorkerState, msg: &FeedbackMessage) -> Option<String> {
+/// `Err`: the run couldn't be read.
+async fn ask_of_a_parked_fix(
+    state: &WorkerState,
+    msg: &FeedbackMessage,
+) -> Result<Option<String>, String> {
     use common::run_round::{Kind, Round, State};
     if msg.round_attempt > 0 {
-        return None;
+        return Ok(None);
     }
-    let item = super::token_room::run_item(state, &msg.team_id, &msg.run_id).await;
-    let round = Round::from_item(&item.ok()?)?;
-    let only_here = matches!(round.kind, Kind::SecurityFix | Kind::PlannedWork);
-    let waits = round.state == State::Pending && only_here;
-    waits.then(|| format!("## Still to do from before\n{}", round.feedback.trim()))
+    let item = super::token_room::run_item(state, &msg.team_id, &msg.run_id).await?;
+    let waits = Round::from_item(&item).filter(|r| {
+        let only_here = matches!(r.kind, Kind::SecurityFix | Kind::PlannedWork);
+        r.state == State::Pending && only_here
+    });
+    Ok(waits.map(|r| format!("## Still to do from before\n{}", r.feedback.trim())))
+}
+
+/// How often a comment comes back while the run or its branch can't be read,
+/// or another step writes: about half an hour at two minutes each, past the
+/// time a step may hold the run.
+const MAX_FEEDBACK_DEFERS: u32 = 15;
+
+/// What the run has of earlier work can't be read: nothing begins over it, and
+/// the comment comes back in a while. When it can't be sent on, or came back
+/// too often, the queue keeps it.
+async fn comes_later(
+    state: &WorkerState,
+    msg: &FeedbackMessage,
+    e: Box<dyn std::error::Error + Send + Sync>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    warn!(run_id = %msg.run_id, error = %e, "What the run has can't be read; the comment comes back");
+    if wait_for_github(state, msg, &*e).await {
+        return Ok(());
+    }
+    if msg.defer_count < MAX_FEEDBACK_DEFERS && send_delayed_feedback(state, msg, 120).await {
+        return Ok(());
+    }
+    Err(super::comes_back::NotKept::new(format!("what the run has couldn't be read ({e})")).into())
 }
 
 /// The reply of a comment round whose last step was cut off before it gave
@@ -5143,14 +5155,19 @@ async fn ask_of_a_parked_fix(state: &WorkerState, msg: &FeedbackMessage) -> Opti
 const CUT_ACCOUNT: &str = "The changes for these comments are in the commit pushed to this pull \
                            request; the step's time ended before it wrote its own summary.";
 
+/// The same when the step that checks it pushed nothing.
+const CUT_WITHOUT_PUSH: &str = "The step's time ended before it wrote its own summary. CoderHelm \
+                                pushed nothing for these comments in its last step.";
+
 /// The reply of a comment round when nobody can say whether its own quotes
 /// what somebody wrote to the run.
 pub(crate) const PLAIN_ACCOUNT: &str =
     "This round is over. Anything it changed is in the commits of this \
                              pull request.";
 
-/// What the round wrote can't be read, so nothing of it is checked or landed:
-/// it ends unfinished, and its branch keeps the work.
+/// What the round wrote can't be read, so nothing of it is checked or landed.
+/// While the round may continue it goes on in a fresh step, on the branch that
+/// keeps the work, as after a fault of its landing; then it ends unfinished.
 async fn left_unread(
     state: &WorkerState,
     msg: &FeedbackMessage,
@@ -5159,6 +5176,19 @@ async fn left_unread(
     why: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (team, run_id) = (&msg.team_id, &msg.run_id);
+    if round.may_continue() {
+        super::round::record(state, team, run_id, round).await;
+        let mut next = msg.clone();
+        next.round_attempt = round.attempt;
+        if send_delayed_feedback(state, &next, 60).await {
+            let line = format!(
+                "The round's changes on branch `{}` couldn't be read from GitHub. CoderHelm reads them again in a fresh step.",
+                round.wip_branch
+            );
+            super::add_progress_note(state, team, run_id, &line).await;
+            return Ok(());
+        }
+    }
     let why = format!(
         "its changes on branch `{}` couldn't be read from GitHub ({why})",
         round.wip_branch
@@ -5173,15 +5203,16 @@ async fn left_unread(
 /// (common::held_work): the unfinished round on the run record when its
 /// WIP branch is still there, else a WIP branch with changes the pull
 /// request lacks (a round held before the record kept held rounds), whose
-/// requests are the last review a person submitted before it stopped.
+/// requests are the last review a person submitted before it stopped. `Err`:
+/// the run or its branch couldn't be read, which is never "nothing is left".
 async fn outstanding_work(
     state: &WorkerState,
     github: &GitHubClient,
     msg: &FeedbackMessage,
-) -> Option<common::held_work::Outstanding> {
-    let item = super::token_room::run_item(state, &msg.team_id, &msg.run_id)
-        .await
-        .ok()?;
+) -> Result<Option<common::held_work::Outstanding>, Box<dyn std::error::Error + Send + Sync>> {
+    let item = super::token_room::run_item(state, &msg.team_id, &msg.run_id).await?;
+    let branch = item.get("branch").and_then(|v| v.as_s().ok());
+    let branch = branch.map_or("", String::as_str);
     // This round has the run's writer slot, so nobody works on the one that is
     // on the record: its work and its ask are taken up, never written over.
     if let Some(round) = common::run_round::Round::from_item(&item) {
@@ -5191,41 +5222,45 @@ async fn outstanding_work(
             github,
             owner: &msg.repo_owner,
             repo: &msg.repo_name,
-            branch: item.get("branch")?.as_s().ok()?,
+            branch,
         };
-        if !super::round::has_work(&pr, &round.wip_branch).await {
-            return None;
+        if branch.is_empty() || !super::round::has_work(&pr, &round.wip_branch).await {
+            return Ok(None);
         }
         let why = "another comment came first";
         let left = common::run_round::Incomplete::of(&round, why, &round.started_at);
-        return common::held_work::Outstanding::from_incomplete(&left);
+        return Ok(common::held_work::Outstanding::from_incomplete(&left));
     }
     if let Some(w) = common::run_round::Incomplete::from_item(&item)
         .as_ref()
         .and_then(common::held_work::Outstanding::from_incomplete)
     {
         if github
-            .get_ref(&msg.repo_owner, &msg.repo_name, &w.wip_branch)
-            .await
-            .is_ok()
+            .ref_exists(&msg.repo_owner, &msg.repo_name, &w.wip_branch)
+            .await?
         {
-            return Some(w);
+            return Ok(Some(w));
         }
     }
-    let branch = item.get("branch").and_then(|v| v.as_s().ok())?;
     if branch.is_empty() {
-        return None;
+        return Ok(None);
     }
+    let (owner, repo) = (&msg.repo_owner, &msg.repo_name);
     let wip = common::run_round::wip_branch(branch);
-    let compare = github
-        .get_diff(&msg.repo_owner, &msg.repo_name, branch, &wip)
-        .await
-        .ok()?;
-    let mut w = common::held_work::Outstanding::from_wip_compare(&wip, &compare)?;
+    // Without either branch there is no such work.
+    for needed in [branch, wip.as_str()] {
+        if !github.ref_exists(owner, repo, needed).await? {
+            return Ok(None);
+        }
+    }
+    let compare = github.get_diff(owner, repo, branch, &wip).await?;
+    let Some(mut w) = common::held_work::Outstanding::from_wip_compare(&wip, &compare) else {
+        return Ok(None);
+    };
     if super::local_run::sent_work::is_on(&item, &wip) {
         w.held = false;
         w.reason = "it began on a person's machine".into();
-        return Some(w);
+        return Ok(Some(w));
     }
     if let Ok(reviews) = github
         .list_pr_reviews(&msg.repo_owner, &msg.repo_name, msg.pr_number)
@@ -5233,7 +5268,7 @@ async fn outstanding_work(
     {
         w.requests = common::held_work::requests_from_reviews(&reviews, &w.since);
     }
-    Some(w)
+    Ok(Some(w))
 }
 
 /// The ticket and pull request a round's replies may name.

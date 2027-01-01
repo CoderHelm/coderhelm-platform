@@ -35,6 +35,9 @@ pub struct Staged {
     files: Mutex<BTreeMap<String, Change>>,
     /// The commit messages the agent gave, in order, for the one commit.
     messages: Mutex<Vec<String>>,
+    /// Files the round changed in a way no text shows: their mode, or bytes
+    /// that aren't text. The checks can't judge them; the landing reads them.
+    beyond_text: Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl Staged {
@@ -58,6 +61,13 @@ impl Staged {
                     original,
                     current: content,
                 });
+        }
+    }
+
+    /// The round changed `path`, and not its text.
+    pub fn note_beyond_text(&self, path: &str) {
+        if let Ok(mut b) = self.beyond_text.lock() {
+            b.insert(path.to_string());
         }
     }
 
@@ -91,8 +101,10 @@ impl Staged {
             .unwrap_or_default()
     }
 
+    /// Whether the round changes nothing.
     pub fn is_empty(&self) -> bool {
-        self.changes().is_empty()
+        let beyond = self.beyond_text.lock().is_ok_and(|b| !b.is_empty());
+        self.changes().is_empty() && !beyond
     }
 
     /// Every hunk of the round, numbered from 1 in path order.

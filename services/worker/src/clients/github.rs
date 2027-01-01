@@ -877,6 +877,14 @@ pub fn is_not_found(e: &(dyn std::error::Error + Send + Sync)) -> bool {
     e.to_string().contains("(404 Not Found)")
 }
 
+/// How the error for a file that was read, and holds no text, ends.
+const NOT_TEXT: &str = "is not UTF-8 text";
+
+/// Whether the file is there and was read, but holds no text.
+pub fn is_not_text(e: &(dyn std::error::Error + Send + Sync)) -> bool {
+    e.to_string().ends_with(NOT_TEXT)
+}
+
 /// What a contents-API response says about a file's body.
 #[derive(Debug, PartialEq)]
 enum ContentsBody {
@@ -934,7 +942,7 @@ fn decode_base64_text(path: &str, clean: &str) -> Result<String, String> {
     let bytes = B64
         .decode(clean)
         .map_err(|e| format!("'{path}': content is not valid base64 ({e})"))?;
-    String::from_utf8(bytes).map_err(|_| format!("'{path}' is not UTF-8 text"))
+    String::from_utf8(bytes).map_err(|_| format!("'{path}' {NOT_TEXT}"))
 }
 
 /// The refusal for writing `content` over a file of `existing_size` bytes

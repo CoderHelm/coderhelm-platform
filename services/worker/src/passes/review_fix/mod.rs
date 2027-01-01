@@ -70,11 +70,11 @@ const MAX_INFRA_REPOS: usize = 4;
 /// file it changed since `base_sha`, with its content then and now. The
 /// checks read and revert this; [`write_back`] puts reverts on the WIP
 /// branch, and the round lands from there as one commit. `Err`: GitHub didn't
-/// say, which is never "it changed nothing".
+/// say, which is never "it changed nothing", and a file it didn't give is
+/// never one that isn't there. The files are those the landing reads
+/// (`round::round_changes`).
 pub async fn load_wip(
-    github: &GitHubClient,
-    owner: &str,
-    repo: &str,
+    pr: &super::round::Pr<'_>,
     base_sha: &str,
     wip: &str,
 ) -> Result<Staged, String> {
@@ -85,44 +85,75 @@ pub async fn load_wip(
     if base_sha.is_empty() {
         return Err("where it began isn't known".into());
     }
-    let compare = github.get_diff(owner, repo, base_sha, wip).await;
-    let compare = compare.map_err(|e| e.to_string())?;
+    let Some(changes) = super::round::round_changes(pr, wip, base_sha).await? else {
+        return Ok(staged);
+    };
     // The agent's checkpoint messages, for the one commit's message.
-    for m in compare["commits"].as_array().into_iter().flatten() {
-        let text = m["commit"]["message"].as_str().unwrap_or("");
+    for text in &changes.messages {
         if !text.starts_with(WRITE_BACK_MESSAGE) {
             staged.note_message(text.lines().next().unwrap_or(""));
         }
     }
-    let changed = super::round::changed_from_compare(&compare);
-    for c in &changed {
+    for c in &changes.files {
         if let Some(prev) = &c.previous {
-            let old = github
-                .read_file_live(owner, repo, prev, base_sha)
-                .await
-                .ok();
-            staged.write(prev, old, None);
+            match held_at(pr, prev, base_sha).await? {
+                Held::Text(old) => staged.write(prev, Some(old), None),
+                Held::Nothing => {}
+                Held::NotText => staged.note_beyond_text(prev),
+            }
         }
-        let original = if c.previous.is_some() {
-            None
-        } else {
-            github
-                .read_file_live(owner, repo, &c.path, base_sha)
-                .await
-                .ok()
+        let original = match &c.previous {
+            Some(_) => Held::Nothing,
+            None => held_at(pr, &c.path, base_sha).await?,
         };
-        let current = if c.removed {
-            None
-        } else {
-            let now = github.read_file_live(owner, repo, &c.path, wip).await;
-            Some(now.map_err(|e| format!("`{}`: {e}", c.path))?)
+        let current = match c.removed {
+            true => Held::Nothing,
+            false => held_at(pr, &c.path, wip).await?,
+        };
+        let (original, current) = match (original.text(), current.text()) {
+            (Ok(was), Ok(now)) if was != now => (was, now),
+            (Ok(None), Ok(None)) if !c.removed => {
+                return Err(format!("`{}` isn't on the round's branch", c.path))
+            }
+            _ => {
+                staged.note_beyond_text(&c.path);
+                continue;
+            }
         };
         staged.write(&c.path, original, current);
     }
-    if staged.is_empty() && !changed.is_empty() {
-        return Err("the files it changed couldn't be compared".into());
-    }
     Ok(staged)
+}
+
+/// What a path holds at a commit.
+enum Held {
+    Nothing,
+    Text(String),
+    /// A file that isn't text: nothing a check could read.
+    NotText,
+}
+
+impl Held {
+    /// Its text, or `None` when there is no file; `Err` for one that isn't
+    /// text.
+    fn text(self) -> Result<Option<String>, ()> {
+        match self {
+            Held::Nothing => Ok(None),
+            Held::Text(t) => Ok(Some(t)),
+            Held::NotText => Err(()),
+        }
+    }
+}
+
+/// Only GitHub's 404 means that there is no file.
+async fn held_at(pr: &super::round::Pr<'_>, path: &str, at: &str) -> Result<Held, String> {
+    use crate::clients::github::{is_not_found, is_not_text};
+    match pr.github.read_file_live(pr.owner, pr.repo, path, at).await {
+        Ok(text) => Ok(Held::Text(text)),
+        Err(e) if is_not_found(&*e) => Ok(Held::Nothing),
+        Err(e) if is_not_text(&*e) => Ok(Held::NotText),
+        Err(e) => Err(format!("`{path}`: {e}")),
+    }
 }
 
 /// Writes what the checks changed in the round (reverted hunks, files

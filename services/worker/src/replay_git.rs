@@ -435,6 +435,16 @@ impl Git {
         self.refs.insert(name, sha);
     }
 
+    /// CoderHelm takes one file out on `branch`.
+    pub fn coderhelm_removes(&mut self, branch: &str, path: &str, said: &str) {
+        let name = format!("heads/{branch}");
+        let at = self.refs[&name].clone();
+        let mut files = self.files(&at).cloned().unwrap_or_default();
+        files.remove(path);
+        let sha = self.commit_files(files, vec![at], said, "coderhelm[bot]");
+        self.refs.insert(name, sha);
+    }
+
     /// Who made each commit.
     pub fn authors(&self) -> HashMap<String, (Value, Value)> {
         let of =
