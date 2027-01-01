@@ -16,7 +16,10 @@
 //! - the description says what was checked and links the video on the run
 //!   page: no picture of the app is put on GitHub;
 //! - the "CoderHelm UI proof" check is neutral unless the repository
-//!   requires it, and always says what wasn't verified and why;
+//!   requires it, and always says what wasn't verified and why; where it is
+//!   required, only a finished proof of the head that passes, or a change
+//!   with no screen, lets the merge through
+//!   (`where_the_proof_is_required_only_a_passed_one_lets_a_merge_through`);
 //! - a criterion failing on the head goes back to the coder with the steps
 //!   that led there, and CoderHelm's own red check is never taken for CI to fix;
 //! - a frame that shows an email address after masking never leaves the
@@ -202,12 +205,14 @@ fn it_runs_once_the_preview_settles_and_again_on_a_new_head() {
         &pv,
         "abc1234def56",
         false,
+        false,
     ));
     let done = proof(false).to_json();
     assert!(!crate::passes::pr_watch::ui_proof_due(
         &done,
         &pv,
         "abc1234def56",
+        false,
         false,
     ));
     let pending = common::preview::State {
@@ -221,6 +226,7 @@ fn it_runs_once_the_preview_settles_and_again_on_a_new_head() {
         &pending,
         "abc1234def56",
         false,
+        false,
     ));
 }
 
@@ -232,15 +238,18 @@ fn a_proof_that_waits_for_checks_holds_nothing_else_back() {
     let wait = common::ui_proof::Wait {
         head: "abc1234def56".into(),
         since: 1000,
+        said: true,
         ..Default::default()
     }
     .to_json();
-    assert!(ui_proof_rests(&wait, "abc1234def56", false, 1600));
-    assert!(!ui_proof_rests(&wait, "abc1234def56", true, 1600));
-    assert!(!ui_proof_rests(&wait, "def", false, 1600));
+    assert!(ui_proof_rests(&wait, "abc1234def56", false, 1600, true));
+    assert!(!ui_proof_rests(&wait, "abc1234def56", true, 1600, true));
+    assert!(!ui_proof_rests(&wait, "def", false, 1600, true));
     let up = 1000 + common::ui_proof::WAIT_SECS;
-    assert!(!ui_proof_rests(&wait, "abc1234def56", false, up));
-    assert!(!ui_proof_rests("", "abc1234def56", false, 1600));
+    assert!(!ui_proof_rests(&wait, "abc1234def56", false, up, true));
+    assert!(!ui_proof_rests("", "abc1234def56", false, 1600, true));
+    // Turned off or on since: looked at again.
+    assert!(!ui_proof_rests(&wait, "abc1234def56", false, 1600, false));
     let after = |performed, due| after_preview(Act::Preview, performed, due);
     assert_eq!(after(Performed::NotStarted, false), Act::Nothing);
     assert_eq!(after(Performed::NotStarted, true), Act::Preview);

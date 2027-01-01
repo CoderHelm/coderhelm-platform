@@ -216,13 +216,15 @@ fn with_quarantine(ci: Ci, gate: &crate::passes::quarantine::Gate) -> Ci {
 
 /// Every check-run and commit status on `sha`. No checks at all is green
 /// (nothing to gate on). An API error is an error — never a green light.
+/// CoderHelm's own UI proof counts also while it waits: its check is only
+/// there then when the repository requires it.
 async fn ci_summary(
     github: &GitHubClient,
     owner: &str,
     repo: &str,
     sha: &str,
 ) -> Result<CheckSummary, BoxError> {
-    let runs = github.list_check_runs_for_ref(owner, repo, sha).await?;
+    let runs = github.list_every_check_run(owner, repo, sha).await?;
     let runs = runs["check_runs"].as_array().cloned();
     let runs = runs.ok_or("GitHub's list of checks couldn't be read")?;
     let mut summary = classify_check_runs(&runs);
@@ -4374,6 +4376,29 @@ mod ci_tests {
         )];
         let s = classify_check_runs(&runs);
         assert_eq!(s.ci(), Ci::Green);
+    }
+
+    #[test]
+    fn a_required_ui_proof_that_waits_or_fails_holds_the_merge() {
+        let proof = |status: &str, conclusion: serde_json::Value| {
+            classify_check_runs(&[
+                serde_json::json!({"name": "build", "status": "completed",
+                    "conclusion": "success", "started_at": "2027-01-01T10:00:00Z"}),
+                serde_json::json!({"name": common::ui_proof::CHECK_NAME, "status": status,
+                    "conclusion": conclusion, "started_at": "2027-01-01T10:00:00Z"}),
+            ])
+            .ci()
+        };
+        let name = vec![common::ui_proof::CHECK_NAME.to_string()];
+        let waits = proof("in_progress", serde_json::Value::Null);
+        assert_eq!(waits, Ci::Pending(name.clone()));
+        assert_eq!(proof("completed", "failure".into()), Ci::Failing(name));
+        assert_eq!(proof("completed", "success".into()), Ci::Green);
+        assert_eq!(proof("completed", "neutral".into()), Ci::Green);
+        // The gate reads the checks with the proof that still waits.
+        let code = include_str!("await_merge.rs");
+        let read = &code[code.find("async fn ci_summary(").unwrap()..];
+        assert!(read[..400].contains("list_every_check_run("));
     }
 
     #[test]

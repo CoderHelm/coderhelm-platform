@@ -216,9 +216,13 @@ pub struct RunUiProof {
     /// it waits for none.
     #[schema(example = "test to pass and deploy to finish")]
     pub waits_for: String,
-    /// Why nothing was made: a limit was reached. Empty otherwise.
+    /// Why nothing was made yet: a limit was reached. Empty otherwise.
     #[schema(example = "")]
     pub limit: String,
+    /// Why the last ask for a video made none; the proof here stands. Empty
+    /// otherwise.
+    #[schema(example = "this pull request has used its 10 UI proofs")]
+    pub not_made: String,
     /// The commit it was made on, when the screens haven't changed since.
     #[schema(example = "abc1234def56")]
     pub made_on: String,
@@ -351,6 +355,7 @@ pub fn view(st: &ui::State) -> RunUiProof {
         video_asked: false,
         waits_for: String::new(),
         limit: st.limit.clone(),
+        not_made: st.not_made.clone(),
         made_on: st.media_head().to_string(),
     }
 }
@@ -367,18 +372,28 @@ pub fn of_item(item: &super::run_search::Item) -> Option<RunUiProof> {
         .and_then(|v| v.as_s().ok())
         .and_then(|s| ui::State::from_json(s))
         .filter(|st| !st.off);
-    let st = match st {
-        Some(st) => st,
-        None if asked => ui::State {
+    let wait = s(ui::WAIT_FIELD)
+        .and_then(ui::Wait::from_json)
+        .filter(|_| ended(item).is_none());
+    let st = match (st, &wait) {
+        (Some(st), _) => st,
+        // Required and not made yet: the page says what it waits for.
+        (None, Some(w)) if w.said => ui::State {
+            head: w.head.clone(),
+            screen: true,
+            required: true,
+            why: format!("it waits for {}", w.waits.words()),
+            ..Default::default()
+        },
+        (None, _) if asked => ui::State {
             screen: true,
             ..Default::default()
         },
-        None => return None,
+        (None, _) => return None,
     };
     // Of an older head than the proof's, it waits for nothing any more.
-    let waits_for = s(ui::WAIT_FIELD)
-        .and_then(ui::Wait::from_json)
-        .filter(|w| (asked || w.head != st.head) && ended(item).is_none())
+    let waits_for = wait
+        .filter(|w| asked || w.head != st.head || (w.said && st.criteria.is_empty()))
         .map(|w| w.waits.words())
         .unwrap_or_default();
     Some(RunUiProof {
@@ -413,7 +428,7 @@ fn refuse(status: StatusCode, message: &str) -> Refusal {
 }
 
 /// Why a video can't be asked for on this run, `None` when it can.
-fn no_video(item: &super::run_search::Item) -> Option<&'static str> {
+fn no_video(item: &super::run_search::Item) -> Option<String> {
     let s = |k: &str| item.get(k).and_then(|v| v.as_s().ok()).map(String::as_str);
     let pr = item
         .get("pr_number")
@@ -421,16 +436,21 @@ fn no_video(item: &super::run_search::Item) -> Option<&'static str> {
         .is_some_and(|n| n != "0");
     let st = s(ui::FIELD).and_then(ui::State::from_json);
     if !pr {
-        return Some("This run has no pull request yet.");
+        return Some("This run has no pull request yet.".into());
     }
     if let Some(why) = ended(item) {
-        return Some(why);
+        return Some(why.into());
     }
     let st = st?;
     if st.recording {
-        return Some("It is being recorded now.");
+        return Some("It is being recorded now.".into());
     }
-    (st.made >= ui::MAX_PER_PR).then_some("This pull request has used all its UI proofs.")
+    if st.made >= ui::max_per_pr(st.required) {
+        return Some("This pull request has used all its UI proofs.".into());
+    }
+    // It is made by itself once the limit lets it.
+    st.held(chrono::Utc::now().timestamp())
+        .then(|| format!("Nothing can be made now: {}.", st.limit))
 }
 
 /// The repository of the run's pull request, `owner/name`.
@@ -447,8 +467,8 @@ fn repo_of(item: &super::run_search::Item) -> String {
 }
 
 /// POST /api/runs/:run_id/ui-proof/video: a video of this pull request
-/// alone, whatever its repository's setting. Made once its checks are green;
-/// asking twice is one ask.
+/// alone, whatever its repository's setting. Made once its other checks are
+/// done; asking twice is one ask.
 pub async fn ask_video(
     State(state): State<Arc<crate::AppState>>,
     Extension(claims): Extension<crate::models::Claims>,
@@ -480,7 +500,7 @@ pub async fn ask_video(
         .item
         .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "That run isn't here."))?;
     if let Some(why) = no_video(&item) {
-        return Err(refuse(StatusCode::CONFLICT, why));
+        return Err(refuse(StatusCode::CONFLICT, &why));
     }
     // Refused here, where it can be said, not left to wait for a browser
     // that never opens an app.
@@ -497,22 +517,30 @@ pub async fn ask_video(
         by: claims.email.clone(),
         at: chrono::Utc::now().to_rfc3339(),
     };
-    state
+    let sent = state
         .dynamo
         .update_item()
         .table_name(&state.config.runs_table_name)
         .key("team_id", AttributeValue::S(claims.team_id.clone()))
         .key("run_id", AttributeValue::S(run_id.clone()))
         .update_expression("SET #f = :v")
-        .condition_expression("attribute_exists(run_id)")
+        .condition_expression("attribute_exists(run_id) AND attribute_not_exists(#f)")
         .expression_attribute_names("#f", ui::ASK_FIELD)
         .expression_attribute_values(
             ":v",
             AttributeValue::S(serde_json::to_string(&ask).unwrap_or_default()),
         )
         .send()
-        .await
-        .map_err(|e| wrong(e.to_string()))?;
+        .await;
+    if let Err(e) = sent {
+        // Asked for already: that ask stands.
+        if e.as_service_error()
+            .is_some_and(|e| e.is_conditional_check_failed_exception())
+        {
+            return Ok(Json(serde_json::json!({ "asked": true })));
+        }
+        return Err(wrong(e.to_string()));
+    }
     super::preview_access::audit(
         &state,
         &claims,
@@ -694,9 +722,24 @@ mod tests {
             made: ui::MAX_PER_PR,
             ..off.clone()
         };
-        assert!(no_video(&item("completed", Some(used)))
+        assert!(no_video(&item("completed", Some(used.clone())))
             .unwrap()
             .contains("used all"));
+        // One a merge waits for has more, and a held limit says itself.
+        let required = ui::State {
+            required: true,
+            off: false,
+            ..used
+        };
+        assert_eq!(no_video(&item("completed", Some(required.clone()))), None);
+        let held = ui::State {
+            limit: "the team has used its 10 UI proofs for today".into(),
+            again_at: chrono::Utc::now().timestamp() + 600,
+            ..required
+        };
+        assert!(no_video(&item("completed", Some(held)))
+            .unwrap()
+            .contains("10 UI proofs for today"));
         // Closed since, its run over, or too old to be followed: refused.
         let with = |k: &str, v: String| {
             let mut i = item("completed", None);
@@ -729,6 +772,16 @@ mod tests {
         };
         i.insert(ui::WAIT_FIELD.into(), S(wait.to_json()));
         let v = of_item(&i).unwrap();
+        assert_eq!(v.waits_for, "test to pass and deploy to finish");
+        // Required and nothing made yet: the page says so without an ask.
+        let mut first = item("completed", None);
+        let said = ui::Wait {
+            said: true,
+            ..wait.clone()
+        };
+        first.insert(ui::WAIT_FIELD.into(), S(said.to_json()));
+        let v = of_item(&first).unwrap();
+        assert!(v.required && !v.video_asked && v.conclusion == "failure");
         assert_eq!(v.waits_for, "test to pass and deploy to finish");
         // Closed: nothing is coming any more.
         i.insert("pr_outcome".into(), S("closed".into()));

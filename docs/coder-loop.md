@@ -174,7 +174,10 @@ The causes were in the loop, not only in prompt wording:
    Expo. It waits for the head's other checks, since one of them publishes
    the update, and opens only an update published from the head commit (or
    GitHub's test merge of it); with none yet it tries again every 5 minutes,
-   3 times. A check on a blank screen proves nothing. One session a proof and
+   3 times. Where a merge waits for the proof and those checks still run
+   after an hour, it tries once with what is there; the check holds the
+   merge with its reason, and the proof is made once they are done. A check
+   on a blank screen proves nothing. One session a proof and
    one proof at a time on a pull request, stopped at the end and limited to
    the minutes the team set (3 to 8), fewer when the install left less of the
    sandbox's time. The packages are installed before the token and the test

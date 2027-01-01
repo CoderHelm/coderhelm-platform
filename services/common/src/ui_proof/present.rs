@@ -10,9 +10,11 @@
 //!   They are on the run page. A simulator's frames ([`super::expo`]) are
 //!   kept on the repository and shown here, before and after the change.
 //! - The check is neutral unless the repository requires the proof, then
-//!   green only when every criterion passes on the head. Its text always
-//!   says what wasn't verified and why ([`State::unverified`]); "nothing"
-//!   only when everything was.
+//!   green only when every criterion passes on the head, or the change
+//!   touches no screen. Until then it holds: no wait, no limit and no ask
+//!   lets a merge through, and it always says why it holds and how to go on
+//!   ([`on_head`]). Its text also says what wasn't verified and why
+//!   ([`State::unverified`]); "nothing" only when everything was.
 
 use serde_json::{json, Value};
 
@@ -395,12 +397,16 @@ fn upper_first(s: &str) -> String {
 
 /// The check's conclusion: neutral unless the repository requires the
 /// proof; then success only when there are criteria and every one passes
-/// on the head. Off, or stopped by a limit, it never holds a merge.
+/// on the head, or the change touches no screen. Waiting, stopped by a
+/// limit or not run, it holds the merge.
 pub fn conclusion(st: &State) -> &'static str {
-    if !st.required || st.off || !st.limit.is_empty() {
+    if !st.required || st.off {
         return "neutral";
     }
-    if !st.screen {
+    if st.recording || !st.limit.is_empty() {
+        return "failure";
+    }
+    if st.no_screen() {
         return "success";
     }
     let v = st.verdicts();
@@ -416,19 +422,39 @@ pub fn title(st: &State) -> String {
     if st.off {
         return "UI proof is off for this repository".into();
     }
-    if !st.limit.is_empty() {
-        return "Nothing was made: a limit was reached".into();
+    if st.recording {
+        return "Checking the change now".into();
     }
-    if !st.screen {
+    let because = |why: &str| {
+        crate::truncate_str(
+            &format!("Couldn't be checked: {}", why.trim_end_matches('.')),
+            250,
+        )
+        .replace('`', "")
+    };
+    if !st.limit.is_empty() {
+        return if st.required {
+            because(&st.limit)
+        } else {
+            "Nothing was made: a limit was reached".into()
+        };
+    }
+    if st.no_screen() {
         return "No screen changed".into();
     }
-    if st.criteria.is_empty() {
-        return match st.why.trim_end_matches('.') {
-            "" => "Nothing could be checked".into(),
-            why => {
-                crate::truncate_str(&format!("Couldn't be checked: {why}"), 200).replace('`', "")
-            }
-        };
+    // Where it holds the merge, the title says why.
+    let why = [&st.why, &st.head_side.why]
+        .into_iter()
+        .find(|w| !w.is_empty())
+        .cloned()
+        .or_else(|| {
+            st.verdicts().into_iter().find_map(|(_, v)| match v {
+                Verdict::Unverified(w) => Some(w),
+                _ => None,
+            })
+        });
+    if st.criteria.is_empty() || (st.required && !st.criteria.iter().any(|c| c.head.ran)) {
+        return why.map_or("Nothing could be checked".into(), |w| because(&w));
     }
     // A check's title is plain text: no code marks.
     upper_first(&tally(st)).replace('`', "")
@@ -441,8 +467,16 @@ pub fn summary(st: &State, run_url: &str) -> String {
         return "Nothing ran. An admin can turn it on in Settings, Repositories, Preview access."
             .into();
     }
+    let held = way_on(st, run_url);
     if !st.limit.is_empty() {
-        return format!("Nothing ran on `{}`: {}.", short(&st.head), st.limit);
+        return format!("Nothing ran on `{}`: {}.{held}", short(&st.head), st.limit);
+    }
+    if st.label_missing() {
+        return format!(
+            "Nothing ran on `{}`: {}.{held}",
+            short(&st.head),
+            st.why.trim_end_matches('.')
+        );
     }
     let mut out = String::new();
     if !st.screen {
@@ -478,6 +512,7 @@ pub fn summary(st: &State, run_url: &str) -> String {
             out.push_str(&format!("\n- {what}: {why}"));
         }
     }
+    out.push_str(&held);
     if !st.required {
         out.push_str("\n\nThis check doesn't block merging. It fails only for a repository that turns on **UI proof required** (Settings, Repositories, Preview access).");
     }
@@ -487,6 +522,95 @@ pub fn summary(st: &State, run_url: &str) -> String {
         ));
     }
     crate::truncate_str(&out, 60_000).to_string()
+}
+
+/// The way past a required proof that isn't there.
+const TURN_OFF: &str = "An admin can also turn off **Required to merge** in Settings, Repositories, Preview access: the check then lets the merge go, without a push.";
+
+/// How to go on where the check holds the merge; "" where it doesn't.
+fn way_on(st: &State, run_url: &str) -> String {
+    if conclusion(st) != "failure" {
+        return String::new();
+    }
+    // No run follows a person's own pull request.
+    let person = st.app && https(run_url).is_none();
+    let next = if !st.limit.is_empty() {
+        if st.again_at > 0 {
+            "CoderHelm tries again by itself."
+        } else {
+            ""
+        }
+    } else if !st.failing().is_empty() && person {
+        "A new commit is checked again while the label is on."
+    } else if !st.failing().is_empty() {
+        "CoderHelm fixes what is still broken, and checks the commit it pushes."
+    } else if st.label_missing() {
+        "The proof starts when the label is added."
+    } else if st.app || st.on_simulator() {
+        "To try again on this commit, add the label again."
+    } else if https(run_url).is_some() {
+        "To try again on this commit, press **Record a video** on the run page."
+    } else {
+        ""
+    };
+    let off = if person {
+        "An admin can also turn off **Required to merge** in Settings, Repositories, Preview access; add the label again after that."
+    } else {
+        TURN_OFF
+    };
+    let all: Vec<&str> = [
+        "This repository requires the UI proof, so the merge is held.",
+        next,
+        off,
+    ]
+    .into_iter()
+    .filter(|s| !s.is_empty())
+    .collect();
+    format!("\n\n{}", all.join(" "))
+}
+
+/// What a look has for the head's check.
+#[derive(Debug, Clone, Copy)]
+pub enum Next<'a> {
+    /// The proof waits for the head's other checks.
+    Waits(&'a Wait),
+    /// The proof starts.
+    Starts(&'a State),
+    /// What came of it.
+    Is(&'a State),
+}
+
+/// The check to write on the head for `next`, `None` to leave the one there.
+/// A finished proof of this head (`kept`) keeps its check until another
+/// finished one replaces it; a proof that isn't required says nothing while
+/// it waits or runs.
+pub fn on_head(kept: Option<&State>, next: Next, run_url: &str) -> Option<Value> {
+    let stands = |head: &str| kept.is_some_and(|k| k.finished(head));
+    match next {
+        Next::Waits(w) => (w.said && !stands(&w.head)).then(|| wait_body(w, run_url)),
+        Next::Starts(st) => (st.required && !stands(&st.head)).then(|| starts_body(st, run_url)),
+        Next::Is(st) => (!(st.head.is_empty() || st.recording)
+            && (st.screen || st.required)
+            && (st.finished(&st.head) || !stands(&st.head)))
+        .then(|| check_body(st, run_url)),
+    }
+}
+
+/// The check of a required proof that is being made.
+fn starts_body(st: &State, run_url: &str) -> Value {
+    let mut b = json!({
+        "name": CHECK_NAME,
+        "head_sha": st.head,
+        "status": "in_progress",
+        "output": {
+            "title": "Checking the change now",
+            "summary": format!("CoderHelm clicks through the change on `{}`. This repository requires the UI proof, so the merge waits for what it finds.", short(&st.head)),
+        },
+    });
+    if let Some(u) = https(run_url) {
+        b["details_url"] = json!(u);
+    }
+    b
 }
 
 /// The check run's body (create or update) for `head`.
@@ -513,44 +637,37 @@ pub fn check_body(st: &State, run_url: &str) -> Value {
     b
 }
 
-/// What a wait's check concludes with: nothing while it waits. Past its
-/// hour, a red check holds the merge with it: a person can read which and
-/// mend it, and the proof is then made by itself. Checks that only never
-/// finished don't: one of them may be waiting for this very check, and
-/// nothing was found wrong.
-pub fn wait_conclusion(w: &Wait) -> Option<&'static str> {
-    w.over.then_some(if w.waits.red.is_empty() {
-        "neutral"
-    } else {
-        "failure"
-    })
-}
-
-/// The check a repository that requires the proof has on a head whose proof
-/// waits for the other checks.
+/// The check of a head whose proof waits for its other checks: it holds
+/// while the repository requires the proof, and lets go when it no longer
+/// does (`said` taken back).
 pub fn wait_body(w: &Wait, run_url: &str) -> Value {
     let head = short(&w.head);
-    let (title, summary) = if !w.over {
+    let (title, conclusion, summary) = if !w.said {
         (
             format!("Waiting for {}", w.waits.words()),
+            Some("neutral"),
             format!(
-                "CoderHelm checks the change on `{head}` once the other checks are green. It waits an hour at most, then says here that it couldn't."
+                "Nothing ran on `{head}` yet. This repository doesn't require the UI proof, so this check doesn't hold the merge."
             ),
         )
-    } else if w.waits.red.is_empty() {
-        let names = listed(&w.waits.unfinished);
+    } else if !w.over {
         (
-            format!("Couldn't be checked: after an hour it still waits for {}", w.waits.words()),
+            format!("Waiting for {}", w.waits.words()),
+            None,
             format!(
-                "Nothing ran on `{head}`, so this check doesn't hold the merge. Open {names} on GitHub: it may be stuck, or waiting for a person's approval. Once it finishes, CoderHelm makes the UI proof and this check changes to what it finds."
+                "CoderHelm checks the change on `{head}` once its other checks have finished, whether they pass or not. After an hour it doesn't wait any longer. This repository requires the UI proof, so the merge waits for it. {TURN_OFF}"
             ),
         )
     } else {
-        let names = listed(&w.waits.red);
         (
-            format!("Couldn't be checked: after an hour it still waits for {}", w.waits.words()),
             format!(
-                "Nothing ran on `{head}`, and this repository requires the UI proof, so the merge is held. Fix {names}, or run it again on GitHub: once it passes, CoderHelm makes the UI proof and this check changes to what it finds. An admin can also turn off **Required to merge** in Settings, Repositories, Preview access."
+                "Couldn't be checked yet: after an hour it still waits for {}",
+                w.waits.words()
+            ),
+            Some("failure"),
+            format!(
+                "The app's update for `{head}` wasn't published when CoderHelm looked for it. This repository requires the UI proof, so the merge is held. Open {} on GitHub: it may be stuck, or waiting for a person's approval. Once it finishes, CoderHelm makes the UI proof by itself. {TURN_OFF}",
+                listed(&w.waits.unfinished)
             ),
         )
     };
@@ -560,7 +677,7 @@ pub fn wait_body(w: &Wait, run_url: &str) -> Value {
         "status": "in_progress",
         "output": { "title": crate::truncate_str(&title, 250), "summary": summary },
     });
-    if let Some(c) = wait_conclusion(w) {
+    if let Some(c) = conclusion {
         b["status"] = json!("completed");
         b["conclusion"] = json!(c);
     }

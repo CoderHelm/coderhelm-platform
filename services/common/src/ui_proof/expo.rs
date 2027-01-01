@@ -63,6 +63,8 @@ pub const LEASE_FIELD: &str = "ui_proof_expo_until";
 pub const LEASE_SECS: i64 = 16 * 60;
 /// The label that asks for a proof, unless the team names another.
 pub const DEFAULT_LABEL: &str = "ui-proof";
+/// How the reason starts while the label isn't on the pull request.
+pub const LABEL_MISSING: &str = "add the `";
 
 /// Simulator minutes one proof may use: at least, unless set, and at most.
 /// The most leaves the sandbox's 12 minutes room for the install before the
@@ -332,7 +334,7 @@ impl ExpoProof {
                 .then_some(go)
                 .ok_or_else(|| {
                     format!(
-                        "add the `{}` label to run it on a simulator",
+                        "{LABEL_MISSING}{}` label to run it on a simulator",
                         self.label.trim()
                     )
                 }),

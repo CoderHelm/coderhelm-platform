@@ -12080,7 +12080,7 @@
             "type": "string"
           },
           "limit": {
-            "description": "Why nothing was made: a limit was reached. Empty otherwise.",
+            "description": "Why nothing was made yet: a limit was reached. Empty otherwise.",
             "examples": [
               ""
             ],
@@ -12099,6 +12099,13 @@
               false
             ],
             "type": "boolean"
+          },
+          "not_made": {
+            "description": "Why the last ask for a video made none; the proof here stands. Empty\notherwise.",
+            "examples": [
+              "this pull request has used its 10 UI proofs"
+            ],
+            "type": "string"
           },
           "recording": {
             "description": "It is being recorded now; the steps are what will be done.",
@@ -12195,6 +12202,7 @@
           "video_asked",
           "waits_for",
           "limit",
+          "not_made",
           "made_on",
           "media_gone"
         ],

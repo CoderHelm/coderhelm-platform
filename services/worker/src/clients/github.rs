@@ -7316,6 +7316,18 @@ impl GitHubClient {
         repo: &str,
         git_ref: &str,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        let all = self.list_every_check_run(owner, repo, git_ref).await?;
+        Ok(common::ui_proof::without_waiting(all))
+    }
+
+    /// The same with CoderHelm's own UI proof while it waits, for the merge
+    /// gate: a proof the repository requires is waited for.
+    pub async fn list_every_check_run(
+        &self,
+        owner: &str,
+        repo: &str,
+        git_ref: &str,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let url =
             format!("{API_BASE}/repos/{owner}/{repo}/commits/{git_ref}/check-runs?per_page=100");
         let mut all = self.get(&url).await?;
@@ -7332,7 +7344,7 @@ impl GitHubClient {
                 runs.extend(more);
             }
         }
-        Ok(common::ui_proof::without_waiting(all))
+        Ok(all)
     }
 
     /// The check runs named `name` on commit `head`.

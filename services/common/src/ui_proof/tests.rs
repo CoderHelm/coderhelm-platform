@@ -563,7 +563,7 @@ fn ocr_text_drops_a_frame_for_a_held_value_a_real_email_or_a_phone() {
 
 #[test]
 fn it_runs_once_per_head_after_the_preview_settles_on_a_visible_change() {
-    let due = |stored: &str, head: &str, settled| super::due(stored, head, settled, false);
+    let due = |stored: &str, head: &str, settled| super::due(stored, head, settled, false, false);
     assert!(due("", "abc", true));
     assert!(!due("", "abc", false));
     let done = State {
@@ -575,7 +575,7 @@ fn it_runs_once_per_head_after_the_preview_settles_on_a_visible_change() {
     assert!(due(&done.to_json(), "def", true));
     // Asked for a video: made even for a head that is settled, not twice at
     // once.
-    assert!(super::due(&done.to_json(), "abc", true, true));
+    assert!(super::due(&done.to_json(), "abc", true, true, false));
     let old = State {
         reader: 0,
         ..done.clone()
@@ -588,7 +588,7 @@ fn it_runs_once_per_head_after_the_preview_settles_on_a_visible_change() {
         ..done.clone()
     };
     assert!(!due(&at(5).to_json(), "abc", true));
-    assert!(!super::due(&at(5).to_json(), "abc", true, true));
+    assert!(!super::due(&at(5).to_json(), "abc", true, true, false));
     assert!(due(&at(30).to_json(), "abc", true));
 }
 
@@ -605,8 +605,8 @@ fn a_simulators_proof_from_before_the_update_still_stands() {
         ..Default::default()
     };
     assert!(app.reader < READER, "made by the reading before");
-    assert!(!due(&app.to_json(), "abc", true, false));
-    assert!(due(&app.to_json(), "def", true, false));
+    assert!(!due(&app.to_json(), "abc", true, false, false));
+    assert!(due(&app.to_json(), "def", true, false, false));
     // A browser's of that reading is made again.
     let web = State {
         head_side: Side {
@@ -615,7 +615,7 @@ fn a_simulators_proof_from_before_the_update_still_stands() {
         },
         ..app
     };
-    assert!(due(&web.to_json(), "abc", true, false));
+    assert!(due(&web.to_json(), "abc", true, false, false));
 }
 
 fn waits(red: &[&str], unfinished: &[&str]) -> Waits {
@@ -627,9 +627,10 @@ fn waits(red: &[&str], unfinished: &[&str]) -> Waits {
 }
 
 #[test]
-fn a_wait_for_the_other_checks_is_said_once_ends_after_an_hour_and_always_says_why() {
+fn a_wait_for_the_other_checks_is_said_once_and_holds_with_its_reason_past_the_hour() {
     let red = waits(&["test"], &["deploy"]);
-    let first = wait_step(None, "abc", &red, 1000).unwrap();
+    let step = |kept: Option<&Wait>, w: &Waits, now: i64| wait_step(kept, "abc", w, now, true);
+    let first = step(None, &red, 1000).unwrap();
     assert!(!first.over && first.since == 1000);
     let b = present::wait_body(&first, "");
     assert_eq!(b["status"], "in_progress");
@@ -638,35 +639,47 @@ fn a_wait_for_the_other_checks_is_said_once_ends_after_an_hour_and_always_says_w
         "Waiting for test to pass and deploy to finish"
     );
     // The same again says nothing; another reason is said, the clock kept.
-    assert_eq!(wait_step(Some(&first), "abc", &red, 1600), None);
-    let moved = wait_step(Some(&first), "abc", &waits(&["test"], &[]), 1600).unwrap();
+    assert_eq!(step(Some(&first), &red, 1600), None);
+    let moved = step(Some(&first), &waits(&[], &["deploy"]), 1600).unwrap();
     assert!(moved.since == 1000 && !moved.over);
-    // A look that read nothing new has nothing to do before the hour is up.
-    assert!(moved.rests("abc", false, 1600));
-    assert!(!moved.rests("abc", true, 1600) && !moved.rests("def", false, 1600));
+    // A look that read nothing new has nothing to do before the hour is up,
+    // unless the setting changed.
+    assert!(moved.rests("abc", false, 1600, true));
+    assert!(!moved.rests("abc", false, 1600, false));
+    assert!(!moved.rests("abc", true, 1600, true) && !moved.rests("def", false, 1600, true));
     let end = 1000 + WAIT_SECS;
-    assert!(!moved.rests("abc", false, end));
-    // Past it, red holds the merge and says what to mend.
-    let over = wait_step(Some(&moved), "abc", &moved.waits, end).unwrap();
+    assert!(!moved.rests("abc", false, end, true) && moved.past(end));
+    // Past it, the merge is still held, and the title says why.
+    let over = step(Some(&moved), &moved.waits, end).unwrap();
     let b = present::wait_body(&over, "");
     assert_eq!(
         (b["status"].as_str(), b["conclusion"].as_str()),
         (Some("completed"), Some("failure"))
     );
-    let said = b["output"]["summary"].as_str().unwrap();
-    assert!(said.contains("Fix test") && said.contains("Required to merge"));
-    assert!(over.rests("abc", false, end + 9) && !over.rests("abc", true, end + 9));
-    assert_eq!(wait_step(Some(&over), "abc", &over.waits, end + 9), None);
-    // One that never finishes may be waiting for this check: it lets go.
-    let stuck = wait_step(Some(&over), "abc", &waits(&[], &["merge gate"]), end + 9).unwrap();
-    let b = present::wait_body(&stuck, "");
-    assert_eq!(b["conclusion"], "neutral");
     assert!(b["output"]["title"]
         .as_str()
         .unwrap()
-        .contains("merge gate to finish"));
+        .contains("deploy to finish"));
+    let said = b["output"]["summary"].as_str().unwrap();
+    assert!(said.contains("Open deploy on GitHub") && said.contains("Required to merge"));
+    assert!(over.rests("abc", false, end + 9, true) && !over.rests("abc", true, end + 9, true));
+    assert_eq!(step(Some(&over), &over.waits, end + 9), None);
+    // A red check run again changes what it waits for, never that it holds.
+    let again = step(Some(&over), &waits(&["test"], &["merge gate"]), end + 9).unwrap();
+    assert_eq!(present::wait_body(&again, "")["conclusion"], "failure");
+    // Not required any more: the same wait lets go.
+    let free = wait_step(Some(&over), "abc", &over.waits, end + 9, false).unwrap();
+    let b = present::wait_body(&free, "");
+    assert_eq!(
+        (b["status"].as_str(), b["conclusion"].as_str()),
+        (Some("completed"), Some("neutral"))
+    );
     // A new head starts its own hour.
-    assert!(!wait_step(Some(&over), "def", &red, end + 9).unwrap().over);
+    assert!(
+        !wait_step(Some(&over), "def", &red, end + 9, true)
+            .unwrap()
+            .over
+    );
 }
 
 #[test]
@@ -722,9 +735,30 @@ fn two_looks_at_once_name_the_same_proof() {
         by: "a@example.com".into(),
         at: "2027-01-01T10:00:00Z".into(),
     };
-    assert_eq!(claim_key("abc", 1, None), claim_key("abc", 1, None));
-    assert_ne!(claim_key("abc", 1, None), claim_key("abc", 2, None));
-    assert_ne!(claim_key("abc", 1, None), claim_key("abc", 1, Some(&ask)));
+    assert_eq!(claim_key("abc", None), claim_key("abc", None));
+    assert_ne!(claim_key("abc", None), claim_key("def", None));
+    assert_ne!(claim_key("abc", None), claim_key("abc", Some(&ask)));
+}
+
+#[test]
+fn a_proof_cut_off_is_started_again_without_being_counted_again() {
+    let there = |key: &str, tries: u8, made: u32| Claimed {
+        key: key.into(),
+        at: 1000,
+        tries,
+        made,
+    };
+    let late = 1000 + RECORDING_SECS;
+    assert_eq!(there("a", 1, 1).turned("a", 10, 1500), Turned::Busy);
+    assert_eq!(there("a", 1, 1).turned("a", 10, late), Turned::Again);
+    // Also when it was the last one the pull request gets.
+    assert_eq!(there("a", 1, 10).turned("a", 10, late), Turned::Again);
+    assert_eq!(
+        there("a", MAX_TRIES, 1).turned("a", 10, late),
+        Turned::GaveUp
+    );
+    assert_eq!(there("a", 1, 10).turned("b", 10, late), Turned::Used);
+    assert_eq!(there("a", 1, 9).turned("b", 10, late), Turned::Busy);
 }
 
 #[test]
@@ -806,12 +840,13 @@ fn a_push_that_leaves_the_screens_alone_keeps_the_proof() {
 }
 
 #[test]
-fn a_limit_stops_it_and_says_so_and_never_holds_a_merge() {
+fn a_limit_stops_it_says_so_and_holds_only_where_the_proof_is_required() {
+    let now = chrono::Utc::now();
     let st = State {
         head: "abc1234def".into(),
         screen: true,
-        required: true,
         limit: "the team has used its 10 UI proofs for today".into(),
+        reader: READER,
         ..Default::default()
     };
     assert_eq!(present::conclusion(&st), "neutral");
@@ -819,6 +854,260 @@ fn a_limit_stops_it_and_says_so_and_never_holds_a_merge() {
         .unwrap()
         .contains("Nothing was made: the team has used its 10"));
     assert!(present::summary(&st, "").contains("10 UI proofs for today"));
+    assert!(!due(&st.to_json(), &st.head, true, false, false));
+    // Required, it holds with its reason, and is tried again at its time.
+    let held = State {
+        required: true,
+        again_at: now.timestamp() + 600,
+        ..st.clone()
+    };
+    assert_eq!(present::conclusion(&held), "failure");
+    assert!(present::title(&held).contains("10 UI proofs for today"));
+    let said = present::summary(&held, "");
+    assert!(said.contains("tries again by itself") && said.contains("Required to merge"));
+    for asked in [false, true] {
+        assert!(!due(&held.to_json(), &held.head, true, asked, false));
+    }
+    let then = State {
+        again_at: now.timestamp() - 1,
+        ..held.clone()
+    };
+    assert!(due(&then.to_json(), &then.head, true, false, false));
+    // The pull request's own limit isn't tried again.
+    let used = State {
+        again_at: 0,
+        ..held
+    };
+    assert!(!due(&used.to_json(), &used.head, true, false, false));
+    assert_eq!((max_per_pr(false), max_per_pr(true)), (3, 10));
+}
+
+/// A proof of one head in every state a run can keep.
+fn every_result(required: bool) -> Vec<(&'static str, State)> {
+    let all = state(required);
+    let with = |passed: bool| {
+        let mut s = all.clone();
+        s.criteria.truncate(1);
+        for a in &mut s.criteria[0].head.assertions {
+            a.passed = Some(passed);
+        }
+        s
+    };
+    let none = State {
+        criteria: Vec::new(),
+        ..all.clone()
+    };
+    let limit = |again_at: i64| State {
+        limit: "a limit".into(),
+        again_at,
+        ..none.clone()
+    };
+    let mut blind = with(true);
+    blind.criteria[0].head.ran = false;
+    blind.criteria[0].head.assertions.clear();
+    blind.criteria[0].head.why = "the page asked for a sign-in".into();
+    vec![
+        ("passed", with(true)),
+        ("failed", with(false)),
+        ("some", all.clone()),
+        ("blind", blind),
+        (
+            "no screen",
+            State {
+                screen: false,
+                why: "the change touches no screen".into(),
+                ..none.clone()
+            },
+        ),
+        (
+            "no label",
+            State {
+                screen: required,
+                why: format!(
+                    "{}ui-proof` label to run it on a simulator",
+                    expo::LABEL_MISSING
+                ),
+                ..none.clone()
+            },
+        ),
+        (
+            "cut off",
+            State {
+                why: "the recording was cut off twice before it finished".into(),
+                ..none.clone()
+            },
+        ),
+        ("limit for now", limit(i64::MAX)),
+        ("limit for good", limit(0)),
+        (
+            "recording",
+            State {
+                recording: true,
+                at: chrono::Utc::now().to_rfc3339(),
+                ..none.clone()
+            },
+        ),
+        (
+            "off",
+            State {
+                off: true,
+                screen: false,
+                ..none
+            },
+        ),
+    ]
+}
+
+fn lets_through(check: &Value) -> bool {
+    check["status"] == "completed"
+        && ["neutral", "success"].contains(&check["conclusion"].as_str().unwrap_or(""))
+}
+
+/// The proof itself says the merge may go: a finished one of the head with
+/// every criterion passing, or no screen to check.
+fn passed(st: &State) -> bool {
+    st.finished(&st.head)
+        && (st.no_screen()
+            || (!st.criteria.is_empty() && st.criteria.iter().all(|c| c.verdict().passes())))
+}
+
+/// Every row of (required, what the run keeps of this head, what a look
+/// finds next, a limit, an ask): where the proof is required, no check is
+/// neutral or green without a finished proof of that head that passes, and
+/// nothing but another finished proof touches a finished one's.
+#[test]
+fn where_the_proof_is_required_only_a_passed_one_lets_a_merge_through() {
+    let head = state(true).head;
+    let mut rows = 0;
+    for required in [true, false] {
+        let mut kept: Vec<(&str, Option<State>)> = vec![("nothing", None)];
+        // Also what was kept before the setting changed.
+        for was in [true, false] {
+            for (name, st) in every_result(was) {
+                let now = st.resettled(required, 1).unwrap_or(st);
+                assert!(now.required == required || now.recording, "{name}");
+                kept.push((name, Some(now)));
+            }
+        }
+        let wait = |over: bool, said: bool| Wait {
+            head: head.clone(),
+            since: 1,
+            waits: waits(&["test"], &["deploy"]),
+            over,
+            said,
+        };
+        for (name, before) in &kept {
+            let before = before.as_ref();
+            let stands = before.is_some_and(|k| k.finished(&head));
+            // What is on the head while nothing happens.
+            let mut check = before
+                .filter(|k| !k.recording)
+                .map(|k| present::check_body(k, ""));
+            let holds = |what: &str, check: &Option<Value>, st: Option<&State>| {
+                let free = check.as_ref().is_some_and(lets_through);
+                assert!(
+                    !required || !free || st.is_some_and(passed),
+                    "{name}, {what}: {check:?}"
+                );
+            };
+            holds("kept", &check, before);
+            for asked in [false, true] {
+                // The wait for the other checks, in its hour and after it.
+                for over in [false, true] {
+                    let w = wait(over, required && !stands);
+                    let said = present::on_head(before, present::Next::Waits(&w), "");
+                    assert!(!(stands && said.is_some()), "{name}: a wait wrote over it");
+                    assert_eq!(said.is_some(), required && !stands, "{name}");
+                    holds("waits", &said.clone().or(check.clone()), before);
+                    if said.is_some() {
+                        check = said;
+                    }
+                    rows += 1;
+                }
+                // It starts, and everything that can come of it.
+                for (next, new) in every_result(required) {
+                    if new.recording {
+                        let said = present::on_head(before, present::Next::Starts(&new), "");
+                        assert!(!(stands && said.is_some()), "{name}: a start wrote over it");
+                        holds("starts", &said.or(check.clone()), before);
+                        rows += 1;
+                        continue;
+                    }
+                    // Required and off is no setting a repository can have.
+                    if new.off {
+                        continue;
+                    }
+                    let new = State {
+                        asked_by: if asked { "a@example.com" } else { "" }.into(),
+                        ..new
+                    };
+                    let (after, replaced) = settle(before, new.clone());
+                    if stands && !new.finished(&head) {
+                        assert!(!replaced && !after.not_made.is_empty(), "{name}, {next}");
+                        let same = State {
+                            not_made: String::new(),
+                            made: before.unwrap().made,
+                            ..after.clone()
+                        };
+                        assert_eq!(Some(&same), before, "{name}, {next}");
+                        assert_eq!(
+                            present::on_head(before, present::Next::Is(&new), ""),
+                            None,
+                            "{name}, {next}"
+                        );
+                    } else {
+                        assert!(replaced && after == new, "{name}, {next}");
+                    }
+                    let said = replaced
+                        .then(|| present::on_head(None, present::Next::Is(&after), ""))
+                        .flatten();
+                    holds(next, &said.or(check.clone()), Some(&after));
+                    rows += 1;
+                }
+            }
+        }
+    }
+    assert!(rows > 500, "{rows}");
+}
+
+#[test]
+fn a_changed_setting_frees_a_held_head_and_holds_one_without_a_proof() {
+    for (name, st) in every_result(true) {
+        let free = st.resettled(false, 1).unwrap();
+        assert!(lets_through(&present::check_body(&free, "")), "{name}");
+        assert_eq!(free.resettled(false, 1), None, "{name}");
+    }
+    for (name, st) in every_result(false) {
+        if st.recording {
+            assert_eq!(st.resettled(true, 1), None);
+            continue;
+        }
+        let held = st.resettled(true, 1).unwrap();
+        let through = lets_through(&present::check_body(&held, ""));
+        assert_eq!(through, passed(&held), "{name}");
+        // One that made nothing because none was needed is made next, by a
+        // browser or on a simulator.
+        if ["no label", "off", "limit for now", "limit for good"].contains(&name) {
+            assert!(due(&held.to_json(), &held.head, true, false, false));
+            assert!(!held.settled_on_simulator(&held.head), "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_repository_on_a_simulator_has_no_browsers_proof_due_whatever_is_kept() {
+    let old = State {
+        head: "abc".into(),
+        reader: expo::READER,
+        why: "no Expo access token is saved for the repository".into(),
+        ..Default::default()
+    };
+    for stored in [String::new(), old.to_json()] {
+        assert!(due(&stored, "abc", true, false, false));
+        assert!(!due(&stored, "abc", true, false, true));
+        // An ask is due, to be answered.
+        assert!(due(&stored, "abc", true, true, true));
+    }
 }
 
 #[test]

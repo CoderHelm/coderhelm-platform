@@ -76,6 +76,11 @@ pub const WAIT_FIELD: &str = "ui_proof_wait";
 pub const CLAIM_FIELD: &str = "ui_proof_claim";
 pub const CLAIM_AT_FIELD: &str = "ui_proof_claim_at";
 pub const MADE_FIELD: &str = "ui_proof_made";
+/// How many times the claimed proof was started.
+pub const CLAIM_TRIES_FIELD: &str = "ui_proof_claim_tries";
+/// The newest head anything was written down for. A proof of an older one
+/// that finishes later changes nothing on the run.
+pub const HEAD_FIELD: &str = "ui_proof_head";
 /// The check run's name on the pull request.
 pub const CHECK_NAME: &str = "CoderHelm UI proof";
 /// The heading of the block in the pull request's description.
@@ -87,18 +92,31 @@ pub const MAX_SCENARIOS: usize = 3;
 pub const MAX_FILMS: usize = 1;
 /// Proofs made for one pull request at most, and in one day for a team, on
 /// top of the team's own token limits. Past either, nothing runs and it is
-/// said.
+/// said. A pull request that can't merge without its proof gets more.
 pub const MAX_PER_PR: u32 = 3;
+pub const MAX_PER_PR_REQUIRED: u32 = 10;
 pub const MAX_PER_DAY: u32 = 10;
-/// How long a proof waits for the head's other checks before its own check
-/// says it couldn't be made, and why.
+/// How long a proof waits for the head's other checks. Past it a required
+/// one is made without them.
 pub const WAIT_SECS: i64 = 60 * 60;
+/// How often a required proof held by the team's token limit looks whether
+/// the limit was raised.
+pub const LIMIT_LOOK_SECS: i64 = 60 * 60;
 /// Days the watch follows a finished run's pull request after its last
 /// change: an ask for a video past them would never be answered.
 pub const FOLLOW_DAYS: i64 = 14;
 /// Steps a scenario has at least and at most.
 pub const MIN_STEPS: usize = 3;
 pub const MAX_STEPS: usize = 12;
+
+/// Proofs one pull request may have.
+pub fn max_per_pr(required: bool) -> u32 {
+    if required {
+        MAX_PER_PR_REQUIRED
+    } else {
+        MAX_PER_PR
+    }
+}
 
 /// The time budgets the driver keeps, in milliseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -427,8 +445,16 @@ pub struct State {
     pub asked_by: String,
     /// Proofs made for this pull request so far, this one included.
     pub made: u32,
-    /// Why nothing was made: a limit was reached. "" otherwise.
+    /// Why nothing was made yet: a limit was reached. "" otherwise.
     pub limit: String,
+    /// When a required proof a limit stopped is tried again, epoch seconds;
+    /// 0: not by itself.
+    pub again_at: i64,
+    /// Why the last ask for another proof of this head made nothing, one
+    /// line; the proof here stands. "" otherwise.
+    pub not_made: String,
+    /// An app's proof ([`expo`]), made on a simulator, whatever came of it.
+    pub app: bool,
     /// The changed screens' fingerprint ([`fingerprint`]) and the commit the
     /// proof was made on: a push that leaves the screens alone keeps it.
     pub screens: String,
@@ -496,6 +522,65 @@ impl State {
             .any(|s| s.how == How::Simulator)
     }
 
+    /// It waits for its label to be added to the pull request
+    /// ([`expo::ExpoProof::wants`]): nothing ran.
+    pub fn label_missing(&self) -> bool {
+        self.criteria.is_empty() && self.why.starts_with(expo::LABEL_MISSING)
+    }
+
+    /// The change was read and touches no screen.
+    pub fn no_screen(&self) -> bool {
+        !self.screen && !self.off && self.limit.is_empty() && !self.label_missing()
+    }
+
+    /// A finished proof of `head`: something ran on it, or there was no
+    /// screen to run anything on. What merely waits, was stopped by a limit
+    /// or couldn't be run isn't one, and never takes one's place
+    /// ([`settle`]).
+    pub fn finished(&self, head: &str) -> bool {
+        !head.is_empty()
+            && self.head == head
+            && !self.recording
+            && !self.off
+            && self.limit.is_empty()
+            && (self.no_screen() || self.criteria.iter().any(|c| c.head.ran))
+    }
+
+    /// A limit stopped the required proof, and it is to be tried again at a
+    /// time still to come.
+    pub fn held(&self, now: i64) -> bool {
+        self.required && !self.limit.is_empty() && self.again_at > now
+    }
+
+    /// The same once the repository's setting is `required`, `None` when
+    /// nothing changes. Turned off, whatever holds the head lets go. Turned
+    /// on, a head that has no proof because none was needed holds until it
+    /// has one, which is due at once.
+    pub fn resettled(&self, required: bool, now: i64) -> Option<State> {
+        let same = self.required == required && !(required && self.off);
+        if same || (self.recording && required) {
+            return None;
+        }
+        let label = self.label_missing();
+        let none = self.off || label || !self.limit.is_empty();
+        if required && none {
+            return Some(State {
+                required,
+                off: false,
+                screen: true,
+                why: String::new(),
+                limit: "none was needed until now; CoderHelm makes it next".into(),
+                again_at: now,
+                ..self.clone()
+            });
+        }
+        Some(State {
+            required,
+            screen: self.screen && !label,
+            ..self.clone()
+        })
+    }
+
     /// The simulator's proof is settled for `head`. Not by a web reading
     /// that made nothing (off, a limit) or never finished: those say nothing
     /// on the app.
@@ -559,7 +644,13 @@ impl State {
     /// The proof is settled for `head`: a reading of this version made it,
     /// or is making it now (started less than [`RECORDING_SECS`] ago).
     pub fn settled(&self, head: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
-        self.head == head && self.reader >= READER && !(self.recording && self.cut_off(now))
+        self.head == head
+            && self.reader >= READER
+            && !(self.recording && self.cut_off(now))
+            && !(self.required
+                && !self.limit.is_empty()
+                && self.again_at > 0
+                && !self.held(now.timestamp()))
     }
 
     /// A proof that was being recorded and never finished.
@@ -587,18 +678,54 @@ impl State {
 /// check. A simulator's proof stands whatever this reading's version is: a
 /// browser makes none in its place. `asked`: a person asked for a video of
 /// this pull request, which is made once whatever the setting and the last
-/// proof are.
-pub fn due(stored: &str, head: &str, preview_settled: bool, asked: bool) -> bool {
+/// proof are. `simulator`: the repository's proofs run on one
+/// ([`expo`]), so none is due here, whatever is kept; only an ask is, to be
+/// answered.
+pub fn due(stored: &str, head: &str, preview_settled: bool, asked: bool, simulator: bool) -> bool {
     if head.is_empty() || !preview_settled {
         return false;
     }
-    if asked {
-        return State::from_json(stored)
-            .is_none_or(|s| !(s.head == head && s.recording) || s.cut_off(chrono::Utc::now()));
+    if simulator {
+        return asked;
     }
-    State::from_json(stored).is_none_or(|s| {
-        !(s.settled(head, chrono::Utc::now()) || (s.on_simulator() && s.settled_on_simulator(head)))
-    })
+    let now = chrono::Utc::now();
+    let Some(s) = State::from_json(stored).filter(|s| s.head == head) else {
+        return true;
+    };
+    if asked {
+        return !(s.recording && !s.cut_off(now)) && !s.held(now.timestamp());
+    }
+    !(s.settled(head, now) || (s.on_simulator() && s.settled_on_simulator(head)))
+}
+
+/// What the run keeps once `new` is made, and whether `new` took the place
+/// of what was `kept`. A finished proof of the same head gives way only to
+/// another finished one; else it stays, with why nothing new was made.
+pub fn settle(kept: Option<&State>, new: State) -> (State, bool) {
+    match kept {
+        Some(k) if k.finished(&new.head) && !new.finished(&new.head) => {
+            let why = [&new.limit, &new.why, &new.head_side.why]
+                .into_iter()
+                .find(|w| !w.is_empty())
+                .cloned()
+                .or_else(|| {
+                    new.criteria.iter().find_map(|c| match c.verdict() {
+                        Verdict::Unverified(w) => Some(w),
+                        _ => None,
+                    })
+                })
+                .unwrap_or_else(|| "nothing could be checked".into());
+            (
+                State {
+                    not_made: why.trim_end_matches('.').to_string(),
+                    made: new.made.max(k.made),
+                    ..k.clone()
+                },
+                false,
+            )
+        }
+        _ => (new, true),
+    }
 }
 
 // ── waiting for the other checks ─────────────────────────────────────────
@@ -651,9 +778,12 @@ pub struct Wait {
     /// Since when, epoch seconds.
     pub since: i64,
     pub waits: Waits,
-    /// It waited [`WAIT_SECS`] and its check says it couldn't be made. It
-    /// still is, as soon as the checks are green.
+    /// It waited [`WAIT_SECS`]. A proof still missing then is made as soon
+    /// as the checks are done.
     pub over: bool,
+    /// The head's check says it: the proof is required, and the head has no
+    /// finished one.
+    pub said: bool,
 }
 
 impl Wait {
@@ -665,26 +795,36 @@ impl Wait {
         serde_json::to_string(self).unwrap_or_default()
     }
 
-    fn past(&self, now: i64) -> bool {
+    /// Its hour is up.
+    pub fn past(&self, now: i64) -> bool {
         now - self.since >= WAIT_SECS
     }
 
     /// Nothing is to be done about it on a look that read nothing new: the
-    /// checks are as they were and its hour isn't up.
-    pub fn rests(&self, head: &str, fresh: bool, now: i64) -> bool {
-        self.head == head && !fresh && (self.over || !self.past(now))
+    /// checks are as they were, its hour isn't up, and whether the head's
+    /// check is to say it (`says`) hasn't changed.
+    pub fn rests(&self, head: &str, fresh: bool, now: i64, says: bool) -> bool {
+        self.head == head && !fresh && self.said == says && (self.over || !self.past(now))
     }
 }
 
 /// The wait after a look that found `waits` missing on `head`, `None` when
-/// it is as it was kept and there is nothing new to say.
-pub fn wait_step(kept: Option<&Wait>, head: &str, waits: &Waits, now: i64) -> Option<Wait> {
+/// it is as it was kept and there is nothing new to say. `says`: the head's
+/// check is to say it.
+pub fn wait_step(
+    kept: Option<&Wait>,
+    head: &str,
+    waits: &Waits,
+    now: i64,
+    says: bool,
+) -> Option<Wait> {
     let before = kept.filter(|w| w.head == head);
     let next = Wait {
         head: head.to_string(),
         since: before.map_or(now, |w| w.since),
         waits: waits.clone(),
         over: false,
+        said: says,
     };
     let next = Wait {
         over: before.is_some_and(|w| w.over) || next.past(now),
@@ -694,8 +834,8 @@ pub fn wait_step(kept: Option<&Wait>, head: &str, waits: &Waits, now: i64) -> Op
 }
 
 /// A listing of check runs without CoderHelm's own UI proof while it is
-/// still waiting: it waits for the others, so nothing may wait for it, and it
-/// is no check to fix.
+/// still waiting: it waits for the others, so none of what it waits for may
+/// wait for it, and it is no check to fix. The merge gate reads them all.
 pub fn without_waiting(mut listing: serde_json::Value) -> serde_json::Value {
     if let Some(runs) = listing["check_runs"].as_array_mut() {
         runs.retain(|c| {
@@ -731,22 +871,63 @@ pub fn not_followed(
         )
 }
 
-/// What names one start of a proof: the head, how many times this head's was
-/// started, and the ask it answers. Two looks at once name the same one, so
-/// only the first makes it.
-pub fn claim_key(head: &str, tries: u8, ask: Option<&Ask>) -> String {
+/// What names one proof: the head and the ask it answers. Two looks at once
+/// name the same one, so only the first makes it, and it is counted once
+/// however many times it has to be started.
+pub fn claim_key(head: &str, ask: Option<&Ask>) -> String {
     format!(
-        "{head}@{tries}@{READER}@{}",
+        "{head}@{READER}@{}",
         ask.map(|a| a.at.as_str()).unwrap_or("")
     )
 }
 
-/// When a claim is taken: fewer proofs than the most were made for the pull
-/// request, and this one wasn't started, or was and left nothing since
-/// (`:stale`).
+/// When a proof is claimed and counted: fewer than the most were made for
+/// the pull request, and this one wasn't started.
 pub const CLAIM_RULE: &str =
     "attribute_exists(run_id) AND (attribute_not_exists(#m) OR #m < :max) \
-     AND (attribute_not_exists(#c) OR #c <> :c OR #t < :stale)";
+     AND (attribute_not_exists(#c) OR #c <> :c)";
+
+/// The claim a run keeps.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Claimed {
+    pub key: String,
+    pub at: i64,
+    pub tries: u8,
+    pub made: u32,
+}
+
+/// What is left to a look [`CLAIM_RULE`] turned away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Turned {
+    /// The pull request has had all of its proofs.
+    Used,
+    /// Another look is making one.
+    Busy,
+    /// It was cut off and left nothing: it is started again, not counted
+    /// again.
+    Again,
+    /// It was cut off every time it was started.
+    GaveUp,
+}
+
+impl Claimed {
+    pub fn turned(&self, key: &str, max: u32, now: i64) -> Turned {
+        if self.key != key {
+            return if self.made >= max {
+                Turned::Used
+            } else {
+                Turned::Busy
+            };
+        }
+        if now - self.at < RECORDING_SECS {
+            Turned::Busy
+        } else if self.tries >= MAX_TRIES {
+            Turned::GaveUp
+        } else {
+            Turned::Again
+        }
+    }
+}
 
 // ── egress ───────────────────────────────────────────────────────────────
 

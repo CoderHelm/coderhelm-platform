@@ -261,6 +261,19 @@ pub(crate) async fn load_account(
     })
 }
 
+/// The repository's preview access without its secret. None when the team
+/// saved none.
+pub(crate) async fn load_setting(
+    state: &WorkerState,
+    team_id: &str,
+    repo: &str,
+) -> Result<Option<PreviewAccess>, String> {
+    Ok(access_record(state, team_id, repo)
+        .await?
+        .as_ref()
+        .and_then(PreviewAccess::from_item))
+}
+
 /// The repository's preview access with its opened secret ("" when it has
 /// none). None when the team saved none.
 pub(crate) async fn load_access(
