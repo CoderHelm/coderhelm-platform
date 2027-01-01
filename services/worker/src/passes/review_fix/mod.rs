@@ -99,7 +99,7 @@ pub async fn load_wip(
             match held_at(pr, prev, base_sha).await? {
                 Held::Text(old) => staged.write(prev, Some(old), None),
                 Held::Nothing => {}
-                Held::NotText => staged.note_beyond_text(prev),
+                Held::NotText => staged.note_beyond_text(prev, "removed"),
             }
         }
         let original = match &c.previous {
@@ -110,13 +110,19 @@ pub async fn load_wip(
             true => Held::Nothing,
             false => held_at(pr, &c.path, wip).await?,
         };
+        let what = match (&original, &current) {
+            (Held::NotText, Held::Nothing) => "removed",
+            (Held::Nothing, Held::NotText) => "added",
+            (Held::NotText, _) | (_, Held::NotText) => "changed",
+            _ => "",
+        };
         let (original, current) = match (original.text(), current.text()) {
             (Ok(was), Ok(now)) if was != now => (was, now),
             (Ok(None), Ok(None)) if !c.removed => {
                 return Err(format!("`{}` isn't on the round's branch", c.path))
             }
             _ => {
-                staged.note_beyond_text(&c.path);
+                staged.note_beyond_text(&c.path, what);
                 continue;
             }
         };
@@ -544,8 +550,9 @@ async fn scope_step(
     out: &mut Check,
 ) {
     let hunks = staged.hunks();
-    let total = hunks.len();
-    let Some(mut verdicts) = judge_scope(round, &hunks, usage).await else {
+    let not_text = staged.not_text();
+    let total = hunks.len() + not_text.len();
+    let Some(mut verdicts) = judge_scope(round, &hunks, &not_text, usage).await else {
         out.evidence.push(format!(
             "Scope: the check could not read the {total} hunk(s) against the comments; nothing taken out"
         ));
@@ -557,7 +564,22 @@ async fn scope_step(
             "Scope: kept {kept} hunk(s) that shorten a file a comment asks to cut down"
         ));
     }
-    let ids = scope::out_of_scope(&verdicts);
+    let (ids, files): (Vec<usize>, Vec<usize>) = scope::out_of_scope(&verdicts)
+        .into_iter()
+        .partition(|id| *id <= hunks.len());
+    // No text to take out of one: the coder mends it, or a person decides.
+    for id in &files {
+        let (path, what) = &not_text[id - hunks.len() - 1];
+        let line =
+            format!("`{path}`, which isn't text, is {what}, and no review comment asked for that");
+        match last {
+            true => out.hold.push(line),
+            false => out.findings.push(format!("{line}. Put it back as it was.")),
+        }
+    }
+    if ids.is_empty() && !files.is_empty() {
+        return;
+    }
     if ids.is_empty() {
         out.evidence.push(format!(
             "Scope: all {total} hunk(s) are what the review comments asked for"
@@ -610,16 +632,25 @@ async fn scope_step(
 async fn judge_scope(
     round: &Round<'_>,
     hunks: &[staged::NumberedHunk],
+    not_text: &[(String, &'static str)],
     usage: &mut TokenUsage,
 ) -> Option<Vec<scope::Verdict>> {
-    if hunks.is_empty() {
+    if hunks.is_empty() && not_text.is_empty() {
         return Some(Vec::new());
     }
-    let ids: Vec<usize> = hunks.iter().map(|h| h.id).collect();
+    // A file that isn't text is named after the hunks, as one more of them.
+    let ids: Vec<usize> = (1..=hunks.len() + not_text.len()).collect();
+    let named = not_text
+        .iter()
+        .zip(hunks.len() + 1..)
+        .map(|((path, what), id)| {
+            format!("[hunk {id}]\n`{path}` is {what}. It isn't text, so only its name is shown.\n")
+        });
     let text = common::head_tail_str(
         &hunks
             .iter()
             .map(|h| format!("[hunk {}]\n{}", h.id, h.hunk.render()))
+            .chain(named)
             .collect::<Vec<_>>()
             .join("\n"),
         MAX_HUNK_TEXT,

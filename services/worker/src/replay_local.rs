@@ -9602,13 +9602,121 @@ fn an_answered_comment_goes_on_to_the_planned_work_it_owes() {
             let mark = owed.then_some(proof::OWED_LISTED);
             proof::save_owed(&r.state, TEAM, &r.run, mark).await;
             let went = goes_on_to_planned_work(&r.state, TEAM, &r.run, 7).await;
-            assert_eq!(went, goes_on, "{}", r.whole_story());
+            let story = r.whole_story();
+            assert_eq!(went, goes_on, "{story}");
+            let says = story.contains("It waits for what an earlier round left");
+            assert_eq!(says, left, "{story}");
             let row = r.row();
             let status = if goes_on { "awaiting_ci" } else { "completed" };
             assert_eq!(row["status"], json!(status), "{row:#}");
             assert_eq!(row["planned_owed"].is_null(), !owed, "{row:#}");
             assert_eq!(row["round_incomplete"].is_null(), !unfinished, "{row:#}");
         }
+    });
+}
+
+/// Work that landed, with only its branch left, holds no planned work up.
+/// Neither does a branch without work whose compare GitHub refuses. Work that
+/// compare would show does, also when GitHub refuses it.
+#[test]
+fn only_work_that_isnt_there_holds_planned_work_up() {
+    use crate::passes::{proof, resume::goes_on_to_planned_work};
+    deep(|| async {
+        for (left, landed, refused) in [
+            (true, true, false),
+            (true, true, true),
+            (false, false, true),
+            (true, false, true),
+        ] {
+            let r = Replay::on_its_pull_request().await;
+            let branch = r.branch_of_its_pull();
+            let (head, wip) = (at(&r, &branch), common::run_round::wip_branch(&branch));
+            {
+                let mut g = r.git.lock().unwrap();
+                g.refs.insert(format!("heads/{wip}"), head);
+                if left {
+                    let file = ("src/cart/summary.ts", SHORTER);
+                    g.coderhelm_writes(&wip, file, "SHOP-42: Shorter");
+                }
+                if landed {
+                    g.lands(&wip, &branch);
+                }
+                if refused {
+                    g.refuses = Some(format!("{branch}...{wip}").leak());
+                }
+            }
+            let ended = [("status", text("completed"))];
+            r.tables().set_run(TEAM, &r.run, &ended).await.unwrap();
+            proof::save_owed(&r.state, TEAM, &r.run, Some(proof::OWED_LISTED)).await;
+            let went = goes_on_to_planned_work(&r.state, TEAM, &r.run, 7).await;
+            let story = r.whole_story();
+            assert_eq!(went, !left || landed, "{left} {landed} {refused}: {story}");
+        }
+    });
+}
+
+/// The next comment takes up what an earlier round left on its branch, also
+/// when GitHub refuses the compare that shows it.
+#[test]
+fn work_left_on_a_branch_is_taken_up_without_its_compare() {
+    deep(|| async {
+        let r = Replay::on_its_pull_request().await;
+        let file = ("src/cart/half.ts", "export const half = 1;\n");
+        r.a_step_after(file).await;
+        let branch = r.branch_of_its_pull();
+        let wip = common::run_round::wip_branch(&branch);
+        // The run doesn't say that a round left it.
+        crate::passes::round::clear(&r.state, TEAM, &r.run).await;
+        r.git.lock().unwrap().refuses = Some(format!("{branch}...{wip}").leak());
+        let comment = comment_on(&r, 2);
+        Box::pin(crate::passes::feedback::run(&r.state, comment))
+            .await
+            .unwrap();
+        let story = r.whole_story();
+        assert_eq!(r.holds(&branch, file.0).as_deref(), Some(file.1), "{story}");
+    });
+}
+
+/// A comment whose run can't be looked at for half an hour is kept on the run,
+/// which says what couldn't be read, and Resume answers it.
+#[test]
+fn a_comment_that_came_back_too_often_waits_on_the_run() {
+    use crate::passes::{comes_back, feedback};
+    deep(|| async {
+        let r = Replay::on_its_pull_request().await;
+        let sets = [
+            ("local_follow_choice", text("cloud")),
+            ("status", text("completed")),
+        ];
+        r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+        let wip = common::run_round::wip_branch(&r.branch_of_its_pull());
+        let unread: &'static str = format!("/git/ref/heads/{wip}").leak();
+        r.git.lock().unwrap().refuses = Some(unread);
+        let mut next = comment_on(&r, 2);
+        let mut came_back = 0;
+        loop {
+            let from = r.aws.store.sent().len();
+            let round = Box::pin(feedback::run(&r.state, next));
+            let (done, again) = comes_back::watched(round).await;
+            let story = r.whole_story();
+            assert!(done.is_ok() && !again, "{story}");
+            let Some(again) = r.comes_back_since(from) else {
+                break;
+            };
+            came_back += 1;
+            assert!(came_back < 20, "{story}");
+            next = again;
+        }
+        assert!(came_back > 0);
+        let (row, story) = (r.row(), r.whole_story());
+        let kept = row["round_incomplete"]["feedback"].to_string();
+        assert!(kept.contains("Say it shorter."), "{row:#}");
+        assert!(story.contains("couldn't be read"), "{story}");
+        assert!(story.contains("Press Resume"), "{story}");
+        r.git.lock().unwrap().refuses = None;
+        let from = r.called();
+        press_resume(&r, "feedback").await.unwrap();
+        assert!(r.was_asked(from, "Say it shorter."), "{}", r.whole_story());
     });
 }
 
@@ -10494,27 +10602,36 @@ fn planned_work_waits_for_the_work_of_an_earlier_step() {
 }
 
 /// Another round begins on the branch an earlier one left. Its work gets a
-/// branch of its own, unless it is on the pull request already. While that
-/// branch can't be made, nothing begins.
+/// branch of its own, unless it is on the pull request already; also when that
+/// can't be told. What a person pushed on such a branch stays. While the branch
+/// can't be made, nothing begins.
 #[test]
 fn work_an_earlier_round_left_gets_its_own_branch() {
     use crate::passes::round;
     deep(|| async {
-        for way in ["left", "landed", "refused"] {
+        for way in ["left", "landed", "refused", "unread", "pushed"] {
             let r = Replay::on_its_pull_request().await;
             let file = ("src/cart/half.ts", "export const half = 1;\n");
             r.a_step_after(file).await;
             let branch = r.row()["branch"].as_str().unwrap().to_string();
             let wip = common::run_round::wip_branch(&branch);
             let left = at(&r, &wip);
+            let aside = format!("{wip}-kept-{}", &left[..7]);
             {
                 let mut g = r.git.lock().unwrap();
                 match way {
                     "landed" => g.lands(&wip, &branch),
                     "refused" => g.refuses = Some("/git/refs"),
+                    "unread" => g.refuses = Some(format!("{branch}...{left}").leak()),
+                    // Kept before, and a person went on there.
+                    "pushed" => {
+                        g.refs.insert(format!("heads/{aside}"), left.clone());
+                        g.somebody_writes(&aside, "src/cart/note.ts", "export {};\n");
+                    }
                     _ => {}
                 }
             }
+            let theirs = (way == "pushed").then(|| at(&r, &aside));
             let github = r.github();
             let pr = r.on_the_pull(&github, &branch);
             let on = round::open_wip(&pr, "").await.map_err(|e| e.to_string());
@@ -10527,11 +10644,15 @@ fn work_an_earlier_round_left_gets_its_own_branch() {
             }
             assert_eq!(on, Ok(wip.clone()), "{story}");
             assert_eq!(at(&r, &wip), at(&r, &branch), "{way}: {story}");
-            let aside = format!("{wip}-kept-{}", &left[..7]);
-            let kept = way == "left";
+            let kept = way != "landed";
             let there = r.holds(&aside, file.0);
             assert_eq!(there.as_deref(), kept.then_some(file.1), "{way}: {story}");
-            assert_eq!(story.contains(&aside), kept, "{way}: {story}");
+            // The run names it once.
+            let named = ["left", "unread"].contains(&way);
+            assert_eq!(story.contains(&aside), named, "{way}: {story}");
+            if let Some(theirs) = theirs {
+                assert_eq!(at(&r, &aside), theirs, "{story}");
+            }
         }
     });
 }
@@ -10550,8 +10671,9 @@ impl Replay {
     }
 }
 
-/// A round whose files can't be read goes on in a fresh step once they can. In
-/// the end the run says that it is unfinished, and on which branch its work is.
+/// A round whose files can't be read is read once more, and lands when they
+/// can; its coder isn't asked again. Else the run says that it is unfinished,
+/// and on which branch its work is.
 #[test]
 fn a_round_that_cannot_be_read_goes_on() {
     deep(|| async {
@@ -10573,6 +10695,12 @@ fn a_round_that_cannot_be_read_goes_on() {
             let after = r.holds(&wip, path);
             let unread: &'static str = format!("{path}?ref={start}").leak();
             r.git.lock().unwrap().refuses = Some(unread);
+            let coders = || {
+                let calls = r.calls.lock().unwrap();
+                let coder = |c: &&Call| c.asked.contains("Keep replies SHORT");
+                calls.iter().filter(coder).count()
+            };
+            let asked = coders();
             let mut steps = 0;
             loop {
                 let from = r.aws.store.sent().len();
@@ -10585,7 +10713,8 @@ fn a_round_that_cannot_be_read_goes_on() {
                 };
                 steps += 1;
                 assert_eq!(again.round_attempt, 1 + steps, "{change} {story}");
-                assert!(steps < 20, "{change} {story}");
+                assert_eq!(steps, 1, "{change} {story}");
+                assert!(!again.checks_only.is_empty(), "{change} {story}");
                 next = again;
                 if mends {
                     r.git.lock().unwrap().refuses = None;
@@ -10595,7 +10724,8 @@ fn a_round_that_cannot_be_read_goes_on() {
             }
             r.git.lock().unwrap().refuses = None;
             let (row, story) = (r.row(), r.whole_story());
-            assert!(steps > 0, "{change} {story}");
+            assert_eq!(steps, 1, "{change} {story}");
+            assert_eq!(coders(), asked + 1, "{change} {story}");
             if mends {
                 assert_eq!(r.holds(&branch, path), after, "{change} {story}");
                 continue;
@@ -10607,6 +10737,35 @@ fn a_round_that_cannot_be_read_goes_on() {
             let notes = row["progress_notes"].to_string();
             assert!(!notes.contains("It saved no work"), "{notes}");
         }
+    });
+}
+
+/// A file that isn't text is named to the check of the comments, and lands
+/// with the round.
+#[test]
+fn a_picture_taken_out_is_named_to_the_check() {
+    deep(|| async {
+        let r = Replay::first_round_landed().await;
+        r.has_a_pull_request().await;
+        let branch = r.row()["branch"].as_str().unwrap().to_string();
+        let wip = common::run_round::wip_branch(&branch);
+        let picture = "public/logo.png";
+        let bytes: &[u8] = &[0x89, 0x50, 0x4e, 0x47, 0xff, 0xfe];
+        {
+            let mut g = r.git.lock().unwrap();
+            g.coderhelm_puts(&branch, (picture, bytes), "SHOP-42: A picture");
+        }
+        let next = r.a_step_after(("src/cart/summary.ts", SHORTER)).await;
+        {
+            let mut g = r.git.lock().unwrap();
+            g.coderhelm_removes(&wip, picture, "SHOP-42: Without it");
+        }
+        let from = r.called();
+        crate::passes::feedback::run(&r.state, next).await.unwrap();
+        let story = r.whole_story();
+        let named = format!("`{picture}` is removed");
+        assert!(r.was_asked(from, &named), "{story}");
+        assert_eq!(r.holds(&branch, picture), None, "{story}");
     });
 }
 
@@ -10824,6 +10983,11 @@ fn a_message_isnt_quoted_by_what_is_written_later() {
         assert!(on_it, "{story}");
         let kept = r.row()["fix_decision"].to_string();
         assert!(kept.contains(SAID), "{kept}");
+        // A pull request that isn't there has no code to keep.
+        let mut gone = comment_on(&r, 2);
+        gone.pr_number = 99;
+        let on_it = feedback::keep_code_with_outside(&r.state, &gh, &gone, place, SAID).await;
+        assert!(matches!(on_it, Ok(false)), "{}", r.whole_story());
         let body = r.git.lock().unwrap().pull.as_ref().unwrap().body.clone();
         assert!(body.contains(place) && !body.contains(SAID), "{body}");
 

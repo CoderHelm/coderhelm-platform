@@ -37,7 +37,8 @@ pub struct Staged {
     messages: Mutex<Vec<String>>,
     /// Files the round changed in a way no text shows: their mode, or bytes
     /// that aren't text. The checks can't judge them; the landing reads them.
-    beyond_text: Mutex<std::collections::BTreeSet<String>>,
+    /// What happened to each that isn't text; empty for the others.
+    beyond_text: Mutex<BTreeMap<String, &'static str>>,
 }
 
 impl Staged {
@@ -64,11 +65,21 @@ impl Staged {
         }
     }
 
-    /// The round changed `path`, and not its text.
-    pub fn note_beyond_text(&self, path: &str) {
+    /// The round changed `path`, and not its text. `what` happened to a file
+    /// that isn't text; empty for one that is.
+    pub fn note_beyond_text(&self, path: &str, what: &'static str) {
         if let Ok(mut b) = self.beyond_text.lock() {
-            b.insert(path.to_string());
+            b.insert(path.to_string(), what);
         }
+    }
+
+    /// The files the round changed that aren't text, and what happened to each.
+    pub fn not_text(&self) -> Vec<(String, &'static str)> {
+        let Ok(b) = self.beyond_text.lock() else {
+            return Vec::new();
+        };
+        let named = b.iter().filter(|(_, what)| !what.is_empty());
+        named.map(|(path, what)| (path.clone(), *what)).collect()
     }
 
     /// Records a commit message the agent gave.

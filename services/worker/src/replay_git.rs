@@ -435,11 +435,16 @@ impl Git {
 
     /// CoderHelm commits one file on `branch`.
     pub fn coderhelm_writes(&mut self, branch: &str, (path, text): (&str, &str), said: &str) {
+        self.coderhelm_puts(branch, (path, text.as_bytes()), said);
+    }
+
+    /// The same, with a file that may not be text.
+    pub fn coderhelm_puts(&mut self, branch: &str, (path, bytes): (&str, &[u8]), said: &str) {
         let name = format!("heads/{branch}");
         let at = self.refs.get(&name).unwrap_or(&self.refs["heads/main"]);
         let at = at.clone();
         let mut files = self.files(&at).cloned().unwrap_or_default();
-        let blob = self.blob(text.as_bytes().to_vec());
+        let blob = self.blob(bytes.to_vec());
         files.insert(path.into(), (crate::clients::git_mode::FILE.into(), blob));
         let sha = self.commit_files(files, vec![at], said, "coderhelm[bot]");
         self.refs.insert(name, sha);

@@ -8734,7 +8734,7 @@ pub(crate) async fn goes_on_to_planned_work(
         repo,
         branch: &branch,
     };
-    if super::round::has_work(&pr, &run_round::wip_branch(&branch)).await {
+    if super::round::planned_work_waits(&pr, &run_round::wip_branch(&branch)).await {
         info!(
             run_id,
             "The ended round left work on its branch: the planned work waits for it"

@@ -599,6 +599,21 @@ pub(crate) async fn end_unfinished(
     error: &str,
     asked: Option<&crate::models::FeedbackMessage>,
 ) -> bool {
+    leaves_unfinished(state, team_id, run_id, kind, error, asked)
+        .await
+        .is_some()
+}
+
+/// [`end_unfinished`]: whether the run has the unfinished round now, and with
+/// it what was asked. `None` where that returns false.
+pub(crate) async fn leaves_unfinished(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    kind: Kind,
+    error: &str,
+    asked: Option<&crate::models::FeedbackMessage>,
+) -> Option<bool> {
     let item = match state
         .dynamo
         .get_item()
@@ -610,7 +625,7 @@ pub(crate) async fn end_unfinished(
         .await
     {
         Ok(r) => r.item.unwrap_or_default(),
-        Err(_) => return false,
+        Err(_) => return None,
     };
     let num = |k: &str| {
         item.get(k)
@@ -630,17 +645,18 @@ pub(crate) async fn end_unfinished(
             "merged" | "cancelled" | "closed" | "retried" | "archived" | "failed"
         )
     {
-        return false;
+        return None;
     }
     let now = chrono::Utc::now().to_rfc3339();
     let round = Round::from_item(&item);
     let before = Incomplete::from_item(&item);
     let inc = left_by(round.as_ref(), before, kind, error, asked, &now);
-    if write_incomplete(state, team_id, run_id, &inc).await {
+    let wrote = write_incomplete(state, team_id, run_id, &inc).await;
+    if wrote {
         super::webhooks::emit_run(state, team_id, run_id, "completed").await;
     }
     super::add_progress_note(state, team_id, run_id, &inc.status_line()).await;
-    true
+    Some(wrote)
 }
 
 /// Whether a leftover WIP branch is unlanded work on the pull request's
@@ -770,22 +786,36 @@ async fn leftover_aside(
         return Ok(());
     }
     let head = github.get_ref(owner, repo, wip).await?;
-    let compare = github.get_diff(owner, repo, pr.branch, &head).await?;
-    if !adds_work(&compare) || is_there(pr, &head, &compare).await {
-        return Ok(());
+    let isnt = match github.get_diff(owner, repo, pr.branch, &head).await {
+        Ok(c) if !adds_work(&c) || is_there(pr, &head, &c).await => return Ok(()),
+        Ok(_) => "isn't",
+        Err(e) => {
+            warn!(wip, error = %e, "What the earlier round left can't be compared; it is kept");
+            "may not be"
+        }
+    };
+    // The short name may be taken by something else.
+    let short = head.get(..7).unwrap_or(&head);
+    for name in [short, head.as_str()] {
+        let aside = format!("{wip}-kept-{name}");
+        if github.new_branch_at(owner, repo, &aside, &head).await? {
+            let line = format!(
+                "An earlier round left work that {isnt} on the pull request. It is on branch `{aside}` now, as another round begins."
+            );
+            super::add_progress_note(pr.state, pr.run.0, pr.run.1, &line).await;
+            return Ok(());
+        }
+        // There from an earlier try, which named it on the run. A person may
+        // have pushed to it since: the work is still in it.
+        if github.get_ref(owner, repo, &aside).await? == head {
+            return Ok(());
+        }
+        let on = github.compare_status(owner, repo, &head, &aside).await;
+        if on.is_ok_and(|s| s == "ahead" || s == "identical") {
+            return Ok(());
+        }
     }
-    let aside = format!("{wip}-kept-{}", head.get(..7).unwrap_or(&head));
-    // One of that name is there from an earlier try.
-    if !github.new_branch_at(owner, repo, &aside, &head).await?
-        && github.get_ref(owner, repo, &aside).await? != head
-    {
-        return Err(format!("`{aside}` has something else").into());
-    }
-    let line = format!(
-        "An earlier round left work that isn't on the pull request. It is on branch `{aside}` now, as another round begins."
-    );
-    super::add_progress_note(pr.state, pr.run.0, pr.run.1, &line).await;
-    Ok(())
+    Err(format!("`{wip}-kept-{head}` has something else").into())
 }
 
 /// Whether every file that `compare` names is on the pull request as it is at
@@ -877,6 +907,67 @@ pub(crate) async fn has_work(pr: &Pr<'_>, wip: &str) -> bool {
         Ok(c) => adds_work(&c),
         Err(e) => !crate::clients::github::is_not_found(&*e),
     }
+}
+
+/// A compare of the pull request's branch with `wip`. One GitHub refuses is put
+/// together from the two branches' commits and trees: `None` when the last
+/// hundred of each have none in common.
+pub(crate) async fn compared(
+    pr: &Pr<'_>,
+    wip: &str,
+) -> Result<Option<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>> {
+    let (github, owner, repo) = (pr.github, pr.owner, pr.repo);
+    match github.get_diff(owner, repo, pr.branch, wip).await {
+        Ok(c) => return Ok(Some(c)),
+        Err(e) if crate::clients::github::is_not_found(&*e) => return Err(e),
+        Err(e) => warn!(wip, error = %e, "Compare refused; reading both branches' commits"),
+    }
+    let theirs = github.recent_commits(owner, repo, pr.branch, 100).await?;
+    let ours = github.recent_commits(owner, repo, wip, 100).await?;
+    // A branch that is there has commits.
+    if theirs.is_empty() || ours.is_empty() {
+        return Err("the branches' commits couldn't be read".into());
+    }
+    let sha = |c: &serde_json::Value| c["sha"].as_str().unwrap_or_default().to_string();
+    let known: std::collections::HashSet<String> = theirs.iter().map(sha).collect();
+    let Some(ahead) = ours.iter().position(|c| known.contains(&sha(c))) else {
+        return Ok(None);
+    };
+    let met = sha(&ours[ahead]);
+    let changed = between_trees(github, owner, repo, &met, wip).await?;
+    let files: Vec<serde_json::Value> = changed
+        .iter()
+        .map(|c| {
+            let status = if c.removed { "removed" } else { "modified" };
+            serde_json::json!({"filename": c.path, "status": status})
+        })
+        .collect();
+    let commits: Vec<&serde_json::Value> = ours[..ahead].iter().rev().collect();
+    Ok(Some(serde_json::json!({
+        "ahead_by": ahead, "commits": commits, "files": files,
+        "merge_base_commit": {"sha": met},
+    })))
+}
+
+/// Whether the planned work the run owes waits for what an earlier round left
+/// on `wip`, which the run then says. Work that landed, with only its branch
+/// left, holds nothing up. Neither does a branch nobody can compare: the next
+/// round keeps it aside (`open_wip`).
+pub(crate) async fn planned_work_waits(pr: &Pr<'_>, wip: &str) -> bool {
+    if wip.is_empty() || wip == pr.branch {
+        return false;
+    }
+    let Ok(Some(compare)) = compared(pr, wip).await else {
+        return false;
+    };
+    if !adds_work(&compare) || is_there(pr, wip, &compare).await {
+        return false;
+    }
+    let line = format!(
+        "The pull request still lists planned work. It waits for what an earlier round left on branch `{wip}`: a comment on the pull request goes on with that first."
+    );
+    super::add_progress_note(pr.state, pr.run.0, pr.run.1, &line).await;
+    true
 }
 
 async fn goes(pr: &Pr<'_>, wip: &str) -> Result<(), String> {
