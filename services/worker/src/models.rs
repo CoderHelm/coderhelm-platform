@@ -397,6 +397,7 @@ mod tests {
             checks_only: String::new(),
             checks_found: String::new(),
             checks_open: Default::default(),
+            description_asks: Default::default(),
             asked: vec![],
             said: vec![],
         });

@@ -2094,6 +2094,23 @@ impl TicketSource {
     }
 }
 
+/// What a round's coder recorded for the description, which is written when the
+/// round ends.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct DescriptionAsks {
+    /// Changes a person with write access asked for.
+    pub changes: Vec<String>,
+    /// It is to be rebuilt from the branch.
+    pub rebuild: bool,
+}
+
+impl DescriptionAsks {
+    pub fn is_empty(&self) -> bool {
+        *self == DescriptionAsks::default()
+    }
+}
+
 /// What a check of a round's work found that only a later check can close,
 /// from one step to the next.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
@@ -2168,6 +2185,10 @@ pub struct FeedbackMessage {
     /// What the checks of an earlier step left open in this round's work.
     #[serde(default, skip_serializing_if = "ChecksOpen::is_empty")]
     pub checks_open: ChecksOpen,
+    /// What an earlier step of this round was asked to change in the pull
+    /// request's description: the step that ends the round does it.
+    #[serde(default, skip_serializing_if = "DescriptionAsks::is_empty")]
+    pub description_asks: DescriptionAsks,
     /// Set when the round adds fixes to (or takes major bumps out of) a
     /// security bundle's pull request: its tokens count as that security
     /// ticket's fix run (`crate::security_fixes`).

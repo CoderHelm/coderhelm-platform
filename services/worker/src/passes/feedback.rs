@@ -1339,7 +1339,8 @@ Rules:
         branch: &feedback_round.wip_branch,
         base_branch: &base,
         files_modified: std::sync::Mutex::new(false),
-        description: DescriptionRequests::for_round(may_edit_description, person_asked),
+        description: DescriptionRequests::for_round(may_edit_description, person_asked)
+            .with(&msg.description_asks),
         scope_guard,
         history: Some(&history),
         graphs: Some(&graphs),
@@ -1405,6 +1406,12 @@ Rules:
     if let Some(s) = &skills {
         s.drain_usage_into(&mut usage);
     }
+    // The message for another step of the round. The description is written
+    // when the round ends, so what its coder recorded for it goes along.
+    let goes_on = || FeedbackMessage {
+        description_asks: executor.description.asks(),
+        ..msg.clone()
+    };
 
     // Out of this step's budget with work left: what it wrote is committed.
     // The round continues in a fresh step (the comments are still
@@ -1430,7 +1437,7 @@ Rules:
         );
         if feedback_round.may_continue() {
             super::round::record(state, &msg.team_id, &msg.run_id, &feedback_round).await;
-            let mut next = msg.clone();
+            let mut next = goes_on();
             next.round_attempt = feedback_round.attempt;
             if send_delayed_feedback(state, &next, 5).await {
                 // The round's one status line, rewritten in place for the
@@ -1471,7 +1478,7 @@ Rules:
         };
         if super::round::time_up(&ended) == super::round::TimeUp::Check {
             super::round::record(state, &msg.team_id, &msg.run_id, &feedback_round).await;
-            let mut next = msg.clone();
+            let mut next = goes_on();
             next.round_attempt = feedback_round.attempt;
             next.checks_only = if ended.by_itself {
                 response.clone()
@@ -1569,7 +1576,7 @@ Rules:
             Ok(staged) => staged,
             Err(why) => {
                 let round = (&feedback_round, Some(response.as_str()));
-                return left_unread(state, &msg, &land_pr, round, &why).await;
+                return left_unread(state, &goes_on(), &land_pr, round, &why).await;
             }
         };
         wrote |= !on_its_branch.is_empty();
@@ -1612,7 +1619,7 @@ Rules:
             super::review_fix::check(&checks_round, &staged, &mut usage, only, &msg.checks_open)
                 .await;
         // What it leaves open goes with the round to its next step.
-        let mut carried = msg.clone();
+        let mut carried = goes_on();
         carried.checks_open = first.open.clone();
         super::review_fix::write_back(
             &github,
@@ -1743,7 +1750,7 @@ Rules:
         // Its red tests had no time to run again on what the coder mended: a
         // step of its own runs them, and lands the work or holds it.
         if last.waits_for_its_tests() && !checks_only && !cut_off {
-            let mut next = msg.clone();
+            let mut next = goes_on();
             next.checks_open = last.open.clone();
             let round = after_its_coder(&msg, &feedback_round);
             if checks_next(state, &next, &round, &response, 5).await {
@@ -1832,7 +1839,7 @@ Rules:
                             super::round::start_clean(&land_pr, &mut again).await;
                         }
                         super::round::record(state, &msg.team_id, &msg.run_id, &again).await;
-                        let mut next = msg.clone();
+                        let mut next = goes_on();
                         next.round_attempt = feedback_round.attempt;
                         // What the checks found is mended, or it wouldn't
                         // have come to the landing.
@@ -3340,6 +3347,23 @@ impl DescriptionRequests {
             person,
             asked: std::sync::Mutex::new(Vec::new()),
             rebuild: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// With what earlier steps of the round recorded.
+    fn with(self, before: &common::messages::DescriptionAsks) -> Self {
+        Self {
+            asked: std::sync::Mutex::new(before.changes.clone()),
+            rebuild: std::sync::atomic::AtomicBool::new(before.rebuild),
+            ..self
+        }
+    }
+
+    /// What is recorded, for the round's next step.
+    fn asks(&self) -> common::messages::DescriptionAsks {
+        common::messages::DescriptionAsks {
+            changes: self.asked.lock().map(|a| a.clone()).unwrap_or_default(),
+            rebuild: self.wants_rebuild(),
         }
     }
 
@@ -5945,6 +5969,25 @@ mod description_request_tests {
             "\n\nUpdated the description as asked."
         );
         assert!(description_reply(&d.taken(), None).contains("couldn't update the description"));
+    }
+
+    /// What one step of a round recorded, the next one has.
+    #[test]
+    fn requests_go_along_to_the_rounds_next_step() {
+        // The access is asked anew.
+        let d = DescriptionRequests::new(true);
+        d.ask("Remove the banner.");
+        let next = DescriptionRequests::new(true).with(&d.asks());
+        assert_eq!(next.taken(), d.taken());
+        assert!(!next.taken().is_empty());
+        assert!(DescriptionRequests::new(false)
+            .with(&d.asks())
+            .taken()
+            .is_empty());
+        let own = DescriptionRequests::for_round(false, false);
+        own.ask("The versions are old.");
+        let next = DescriptionRequests::for_round(false, false).with(&own.asks());
+        assert!(next.wants_rebuild());
     }
 
     #[test]

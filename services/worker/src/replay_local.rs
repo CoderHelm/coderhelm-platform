@@ -154,6 +154,11 @@ const MENDED: &str = "(and it is mended)";
 /// In a message the model's stand-in reads as saying only how to build it.
 const HOW: &str = "(only how)";
 
+/// For a [`Coder`]: what it has changed in the description, instead of a file.
+const DESCRIPTION: &str = "(the description)";
+/// What somebody wants in the description.
+const MONDAY: &str = "Ana starts it on Monday.";
+
 /// The model's stand-in: answers each step, and keeps every call. The plan it
 /// answers can be changed.
 async fn model(key: &str) -> (Arc<Mutex<Vec<Call>>>, Arc<Mutex<String>>, Coder) {
@@ -173,11 +178,23 @@ async fn model(key: &str) -> (Arc<Mutex<Vec<Call>>>, Arc<Mutex<String>>, Coder) 
         let writes = codes.lock().unwrap().clone();
         if !writes.is_empty() && can_write(req) {
             let file = |(path, text, message): &(&str, String, String)| {
+                if *path == DESCRIPTION {
+                    return ("update_pr_description", json!({"change": text}));
+                }
                 let file = json!({"path": path, "content": text, "message": message,
                     "reason": "The ticket asks for it."});
                 ("write_file", file)
             };
             return asks_for_tools(&writes.iter().map(file).collect::<Vec<_>>());
+        }
+        if req["system"]
+            .to_string()
+            .contains("You keep pull request descriptions accurate")
+            && req["messages"].to_string().contains(MONDAY)
+        {
+            return streamed(&format!(
+                "## Changes\n- The cart summary is shorter. {MONDAY}\n\n---CHANGES---\n- Said who starts it"
+            ));
         }
         streamed(&match step {
             "plan" => planned.lock().unwrap().clone(),
@@ -10845,7 +10862,8 @@ fn what_a_step_without_a_coder_finds_goes_to_the_coder() {
 
 /// The coder mends what made its tests red, and they can't run again in that
 /// step: a step of its own runs them, asks no coder, and lands the work. When
-/// they can't run there either, the work is held.
+/// they can't run there either, the work is held. What the coder was asked to
+/// change in the description is done in that step, and its reply says so.
 #[test]
 fn mended_work_waits_for_its_red_tests() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -10868,7 +10886,10 @@ fn mended_work_waits_for_its_red_tests() {
                     return (0, " Tests  3 passed (3)".into());
                 }
                 git.lock().unwrap().gives_source = false;
-                *coder.lock().unwrap() = vec![(path, writes.clone(), "Name every line".into())];
+                *coder.lock().unwrap() = vec![
+                    (path, writes.clone(), "Name every line".into()),
+                    (DESCRIPTION, format!("Say this: {MONDAY}"), String::new()),
+                ];
                 let said = format!("FAIL {RED_TEST}\n Tests  1 failed | 2 passed (3)");
                 (1, said)
             });
@@ -10881,6 +10902,8 @@ fn mended_work_waits_for_its_red_tests() {
             assert!(!next.checks_only.is_empty(), "{story}");
             assert!(next.checks_found.is_empty(), "{story}");
             assert!(!next.checks_open.red.is_empty(), "{story}");
+            assert!(next.description_asks.changes[0].contains(MONDAY), "{story}");
+            assert!(!r.description().contains(MONDAY), "{story}");
 
             r.git.lock().unwrap().gives_source = runs;
             let (from, asked, jobs) = (r.aws.store.sent().len(), r.coders(), r.sandbox_jobs());
@@ -10888,6 +10911,9 @@ fn mended_work_waits_for_its_red_tests() {
             let (row, story) = (r.row(), r.whole_story());
             assert_eq!(r.coders(), asked, "{story}");
             assert_eq!(r.sandbox_jobs() > jobs, runs, "{story}");
+            assert!(r.description().contains(MONDAY), "{story}");
+            let reply = r.git.lock().unwrap().on_the_pull.clone();
+            assert!(reply.contains("Updated the description"), "{reply} {story}");
             if runs {
                 assert_eq!(r.holds(&branch, path), Some(mended), "{story}");
                 continue;
