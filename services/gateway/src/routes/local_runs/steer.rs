@@ -35,7 +35,7 @@ use common::steer::{self, Source};
 use runner_api::run_now::RunView;
 use runner_api::steer::{
     AnswerDone, AnswerPost, CancelAnswer, Conversation, RetryAnswer, RetryPost, RunQuestion,
-    RunRow, RunRows, SayAnswer, SayPost, StartAnswer, StartPost, Taken,
+    RunRow, RunRows, SayAnswer, SayPost, StartAnswer, StartPost, Taken, Told,
 };
 use runner_api::ErrorCode;
 
@@ -610,10 +610,7 @@ async fn round_of(
     let brief: Option<runner_api::run::Brief> = t.blob(&key).await.unwrap_or(None);
     let events = t.events(team, &rec.run_id, rec.round).await;
     let plan = brief
-        .map(|b| {
-            let parts = b.parts.into_iter().flat_map(|p| p.plan);
-            b.plan.into_iter().chain(parts).collect()
-        })
+        .map(|b| b.tasks().cloned().collect())
         .unwrap_or_default();
     (plan, events.unwrap_or_default())
 }
@@ -872,8 +869,12 @@ pub async fn say(
         Err(r) => return r,
     };
     super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
-    match run_messages::say(&state, &c.member, &run_id, &req.text, Source::Cli).await {
+    let (text, key) = (&req.text, &req.key);
+    match run_messages::say_once(&state, &c.member, &run_id, text, Source::Cli, key).await {
         Ok(s) => ok(SayAnswer {
+            id: s.message.id.clone(),
+            read: s.message.was_read(),
+            read_at: s.message.read_at.clone(),
             run_id: s.run_id,
             route: s.route,
             followup_run_id: s.followup_run_id,
@@ -917,16 +918,60 @@ pub async fn conversation(
     if typed(q.active.as_deref()) {
         super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
     }
-    match run_messages::conversation(&state, &c.member.team_id, &run_id, q.after.as_deref()).await {
-        Ok(conv) => {
-            let v = serde_json::to_value(&conv).unwrap_or_default();
-            match serde_json::from_value::<Conversation>(v) {
-                Ok(out) => ok(out),
-                Err(e) => unavailable("Conversation not shaped", e),
+    let item = match run_messages::read_run(&state, &c.member.team_id, &run_id).await {
+        Ok(i) => i,
+        Err(r) => return refused(r),
+    };
+    let conv = run_messages::conversation_of(&run_id, &item, q.after.as_deref());
+    let v = serde_json::to_value(&conv).unwrap_or_default();
+    match serde_json::from_value::<Conversation>(v) {
+        Ok(mut out) => {
+            for (said, m) in out.messages.iter_mut().zip(&conv.messages) {
+                said.read = m.was_read();
+                said.mine = m.by == c.member.sub;
             }
+            out.told = told(&item);
+            ok(out)
         }
-        Err(r) => refused(r),
+        Err(e) => unavailable("Conversation not shaped", e),
     }
+}
+
+/// What the run asked, what people answered in CoderHelm, and why it
+/// stopped, oldest first.
+fn told(i: &Item) -> Vec<Told> {
+    use crate::routes::api::{run_answers, run_asked};
+    let mut out = Vec::new();
+    if let Some(asked) = run_asked(i) {
+        out.extend(asked.questions.into_iter().map(|q| Told {
+            id: format!("asked-{}", q.id),
+            at: asked.asked_at.clone(),
+            kind: "question".into(),
+            by_name: String::new(),
+            text: q.question,
+        }));
+    }
+    out.extend(run_answers(i).into_iter().map(|a| Told {
+        id: format!("answered-{}", a.question_id),
+        at: a.answered_at,
+        kind: "answer".into(),
+        by_name: a.author,
+        text: a.answer,
+    }));
+    let why = match text(i, "error_message") {
+        m if m.trim().is_empty() => text(i, "error"),
+        m => m,
+    };
+    if text(i, "status") == common::run_status::FAILED && !why.trim().is_empty() {
+        // When it stopped isn't on the record: its last change may be later.
+        out.push(Told {
+            id: "stopped".into(),
+            kind: "error".into(),
+            text: common::rendered::strip_ansi(&why),
+            ..Default::default()
+        });
+    }
+    out
 }
 
 /// `POST /api/runner/runs/{run_id}/steer`.
@@ -964,16 +1009,22 @@ pub async fn taken(
     }
     let by = c.holder();
     let table = &state.config.runs_table_name;
+    let few =
+        |ids: &[String]| -> Vec<String> { ids.iter().take(steer::MAX_MESSAGES).cloned().collect() };
     for id in req.taken.iter().take(steer::MAX_MESSAGES) {
         steer::mark_taken(&state.dynamo, table, &team, &run_id, id, &by, "").await;
     }
-    if !req.replied.is_empty() && !req.reply.trim().is_empty() {
-        let ids: Vec<String> = req
-            .replied
-            .iter()
-            .take(steer::MAX_MESSAGES)
-            .cloned()
-            .collect();
+    if !req.read.is_empty() {
+        // The words that come with it are its reply to the same messages.
+        let words = match req.read == req.replied {
+            true => req.reply.as_str(),
+            false => "",
+        };
+        let ids = few(&req.read);
+        steer::mark_read(&state.dynamo, table, &team, &run_id, &ids, words).await;
+    }
+    if req.read != req.replied && !req.replied.is_empty() && !req.reply.trim().is_empty() {
+        let ids = few(&req.replied);
         steer::set_reply(&state.dynamo, table, &team, &run_id, &ids, &req.reply).await;
     }
     (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()

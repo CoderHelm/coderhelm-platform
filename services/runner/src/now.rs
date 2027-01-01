@@ -10,8 +10,8 @@
 use std::collections::HashMap;
 
 use runner_api::run_now::{
-    model_name, ContextUse, RunNow, RunStep, RunTask, RunView, ANSWER, CANCEL, CONTINUE, DONE,
-    INTERRUPT, NEXT, NOW, RETRY, STUCK,
+    model_name, ContextUse, RunNow, RunStep, RunTask, RunView, ALLOW, ANSWER, CANCEL, CONTINUE,
+    DONE, INTERRUPT, NEXT, NOW, RETRY, STUCK,
 };
 use runner_api::steer::RunRow;
 use serde_json::{json, Value};
@@ -199,6 +199,10 @@ fn both(row: &Row, e: Option<&Entry>, x: Option<&RunRow>, server: Option<&RunNow
             Some(INTERRUPT)
         }
         "interrupted" | "awaiting_start" if row.group == Group::NeedsYou => Some(CONTINUE),
+        // CoderHelm takes the answer.
+        "asking" if row.group == Group::NeedsYou && (x.is_some() || server.is_some()) => {
+            Some(ALLOW)
+        }
         _ => None,
     };
     n.can.extend(more.map(str::to_string));
@@ -356,51 +360,51 @@ const STREAM_END: u64 = 1024 * 1024;
 /// What Claude did and does on this machine, from the run's own record.
 /// `session`: Claude is there; without it nothing it began goes on.
 fn steps(w: &Work, session: bool) -> Vec<RunStep> {
-    use crate::work::{State, READS_OUTPUT, STOPS_COMMAND};
-    let mut out: Vec<RunStep> = w
-        .items
-        .iter()
-        .filter_map(|i| {
-            let What::Tool {
-                verb,
-                on,
-                state,
-                full,
-                ..
-            } = &i.what
-            else {
-                return None;
-            };
-            let ran = verb == "Run";
-            let title = if ran {
-                sentence(on)
-            } else {
-                format!("{verb} {on}").trim().to_string()
-            };
-            let on_going = *state == State::Running && session;
-            let went = match state {
-                State::Failed => " (failed)",
-                State::Running | State::Stopped if !on_going => " (stopped)",
-                _ => "",
-            };
-            let command = ran && ![READS_OUTPUT, STOPS_COMMAND].contains(&on.as_str());
-            let page = on.starts_with("https://") || on.starts_with("http://");
-            Some(RunStep {
-                title: format!("{title}{went}"),
-                state: if on_going { NOW } else { DONE }.into(),
-                at: i.at.clone(),
-                command: match (command, full.is_empty()) {
-                    (true, true) => on.clone(),
-                    _ => full.clone(),
-                },
-                files: match verb.as_str() {
-                    "Read" | "Edit" | "Write" if !on.is_empty() && !page => vec![on.clone()],
-                    _ => Vec::new(),
-                },
-            })
-        })
-        .collect();
+    let all = w.items.iter().filter_map(|i| step_of(i, session));
+    let mut out: Vec<RunStep> = all.collect();
     out.split_off(out.len().saturating_sub(STEPS))
+}
+
+/// The step `i` is, if it is one.
+pub(crate) fn step_of(i: &crate::work::Item, session: bool) -> Option<RunStep> {
+    use crate::work::{State, READS_OUTPUT, STOPS_COMMAND};
+    let What::Tool {
+        verb,
+        on,
+        state,
+        full,
+        ..
+    } = &i.what
+    else {
+        return None;
+    };
+    let ran = verb == "Run";
+    let title = if ran {
+        sentence(on)
+    } else {
+        format!("{verb} {on}").trim().to_string()
+    };
+    let on_going = *state == State::Running && session;
+    let went = match state {
+        State::Failed => " (failed)",
+        State::Running | State::Stopped if !on_going => " (stopped)",
+        _ => "",
+    };
+    let command = ran && ![READS_OUTPUT, STOPS_COMMAND].contains(&on.as_str());
+    let page = on.starts_with("https://") || on.starts_with("http://");
+    Some(RunStep {
+        title: format!("{title}{went}"),
+        state: if on_going { NOW } else { DONE }.into(),
+        at: i.at.clone(),
+        command: match (command, full.is_empty()) {
+            (true, true) => on.clone(),
+            _ => full.clone(),
+        },
+        files: match verb.as_str() {
+            "Read" | "Edit" | "Write" if !on.is_empty() && !page => vec![on.clone()],
+            _ => Vec::new(),
+        },
+    })
 }
 
 /// Puts what the run does now, its steps, tasks, plan and pull request into
@@ -563,7 +567,7 @@ mod tests {
 
     #[test]
     fn a_run_that_asks_or_was_interrupted_does_not_work() {
-        for (state, can) in [("asking", None), ("interrupted", Some("continue"))] {
+        for (state, can) in [("asking", "allow"), ("interrupted", "continue")] {
             let e = Entry {
                 state: state.into(),
                 ..coding()
@@ -571,8 +575,26 @@ mod tests {
             let r = row(&e, true, None);
             let n = both(&r, Some(&e), None, Some(&RunNow::default()));
             assert_eq!((n.working, n.needs_you), (false, true), "{state}");
-            assert_eq!(n.can.first().map(String::as_str), can);
+            assert_eq!(n.can, [can]);
+            // Without CoderHelm nothing takes the answer.
+            let alone = both(&r, Some(&e), None, None);
+            assert!(!alone.can.contains(&"allow".to_string()), "{state}");
         }
+    }
+
+    /// The person said yes to it: nothing is left to allow.
+    #[test]
+    fn a_setup_that_runs_works_and_asks_nothing() {
+        let e = Entry {
+            state: "setting up".into(),
+            action: "Setup is running: npm ci".into(),
+            ..coding()
+        };
+        let r = row(&e, true, None);
+        let n = both(&r, Some(&e), None, Some(&RunNow::default()));
+        assert_eq!((n.working, n.needs_you), (true, false));
+        assert_eq!(n.now, "Setup is running: npm ci");
+        assert!(n.can.is_empty(), "{:?}", n.can);
     }
 
     /// The round here is over: CoderHelm knows how the run goes on.

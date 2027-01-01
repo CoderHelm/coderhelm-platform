@@ -11,7 +11,7 @@ use runner_api::steer::{AnswerPost, GivenAnswer, RunQuestion, RunRow};
 use crate::form;
 use crate::home;
 use crate::runs::{self, Group, Row};
-use crate::steer_cli::{all_named, anywhere, remote_of, split, Remote};
+use crate::steer_cli::{all_named, anywhere, name_one, remote_of, split, Remote};
 use crate::style::{self, Tone};
 
 /// `coderhelm wait` ran out of time (the code `timeout` uses).
@@ -315,12 +315,9 @@ fn that_asks(key: &str) -> Result<Row, (String, i32)> {
         [one] => Ok(one.clone()),
         [] => Ok(rows.remove(0)),
         _ => {
-            let each = asks.iter().map(|r| format!("\n  {}  {}", r.run_id, r.repo));
-            let why = format!(
-                "{key} has {} runs that ask something. Name one:",
-                asks.len()
-            );
-            Err((why + &each.collect::<String>(), 2))
+            let ids = asks.iter().map(|r| (r.run_id.as_str(), r.repo.as_str()));
+            let ids: Vec<_> = ids.collect();
+            Err((name_one(key, "ask something", &ids), 2))
         }
     }
 }

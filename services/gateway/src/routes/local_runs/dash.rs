@@ -626,8 +626,13 @@ async fn progress_of(
         .unwrap_or(None);
     let Some(b) = brief else { return (0, 0, None) };
     let events = t.events(team, run, round).await.unwrap_or_default();
-    let mut done: BTreeSet<String> = b
-        .plan
+    // Numbers that repeat are told for the first repository's tasks only.
+    let repeat = runner_api::run::numbers_repeat(b.tasks().map(|t| t.id.as_str()));
+    let plan: Vec<_> = b
+        .tasks()
+        .take(if repeat { b.plan.len() } else { usize::MAX })
+        .collect();
+    let mut done: BTreeSet<String> = plan
         .iter()
         .filter(|p| p.done)
         .map(|p| p.id.clone())
@@ -641,15 +646,18 @@ async fn progress_of(
             match status {
                 runner_api::progress::StepStatus::Done
                 | runner_api::progress::StepStatus::Skipped => {
-                    done.insert(task_id.clone());
+                    // One the round no longer has counts for nothing.
+                    if plan.iter().any(|p| p.id == *task_id) {
+                        done.insert(task_id.clone());
+                    }
                 }
                 runner_api::progress::StepStatus::Started => current = Some(task_id.clone()),
                 _ => {}
             }
         }
     }
-    let title = current.and_then(|c| b.plan.iter().find(|p| p.id == c).map(|p| p.title.clone()));
-    (done.len() as u32, b.plan.len() as u32, title)
+    let title = current.and_then(|c| plan.iter().find(|p| p.id == c).map(|p| p.title.clone()));
+    (done.len() as u32, plan.len() as u32, title)
 }
 
 /// `GET /api/local-runs/me`: the person's card.
@@ -797,6 +805,20 @@ pub fn refused_shape<'a>(shapes: impl IntoIterator<Item = &'a str>) -> Option<St
     shapes
         .into_iter()
         .find_map(runner_api::commands::shape_refusal)
+}
+
+/// The commands a person allows that wouldn't hold as a rule: the machine,
+/// the repository and the shape.
+fn refused_rules(set: &PersonSettings) -> Vec<(&str, &str, &str)> {
+    let mut out = Vec::new();
+    for (device, list) in &set.allowed_commands {
+        let bad = |c: &&runner_api::machines::AllowedCommand| {
+            c.on && runner_api::commands::rule_refusal(&c.shape).is_some()
+        };
+        let each = list.iter().filter(bad);
+        out.extend(each.map(|c| (device.as_str(), c.repo.as_str(), c.shape.as_str())));
+    }
+    out
 }
 
 /// Why the person's settings can't be saved.
@@ -952,6 +974,23 @@ pub async fn save_settings(
             d.host.trim(),
             runner_api::asks::domain_refusal(&d.host).unwrap_or("")
         ));
+    }
+    // A new rule the runner would drop isn't saved. One that is there from
+    // before stays, so that it never stands in the way of other settings.
+    let new = refused_rules(&set);
+    if !new.is_empty() {
+        let was = match tables(&state)
+            .settings_of(&claims.team_id, &claims.sub)
+            .await
+        {
+            Ok(w) => w,
+            Err(e) => return unavailable("Settings not read for a save", e),
+        };
+        let had = refused_rules(&was);
+        let mut new = new.iter().filter(|r| !had.contains(r));
+        if let Some(why) = new.find_map(|r| runner_api::commands::rule_refusal(r.2)) {
+            return invalid(&why);
+        }
     }
     // Commands only for the person's own machines.
     if !set.allowed_commands.is_empty()
@@ -3635,6 +3674,36 @@ pub async fn push_forget(
 #[cfg(test)]
 mod unit {
     use super::*;
+
+    /// A round that began before a change of its tasks' numbers may have
+    /// reported one its plan doesn't have.
+    #[tokio::test]
+    async fn a_task_the_plan_doesnt_have_isnt_counted() {
+        use super::super::tests::{setup, TEAM};
+        let (_f, state) = setup().await;
+        let t = tables(&state);
+        let brief: runner_api::run::Brief = serde_json::from_value(json!({
+            "run_id": "RUN1", "round": 1, "kind": "initial", "ticket_key": "SHOP-1",
+            "ticket_title": "Show the total", "ticket_body": "", "repo": "larkspur/checkout",
+            "base_branch": "main", "base_sha": "a".repeat(40), "plan_summary": "",
+            "plan": [{"id": "t1", "title": "One"}, {"id": "t2", "title": "Two"}],
+            "answers": [], "team_rules": [], "scope": [],
+            "limits": {"max_turns": 5, "wall_minutes": 5, "stall_minutes": 5,
+                "model": "", "commands": []},
+            "brain": {}
+        }))
+        .unwrap();
+        let key = common::local_runs::store::Tables::blob_key(TEAM, "RUN1", 1, "brief");
+        t.put_blob(&key, &brief).await.unwrap();
+        for (seq, id) in (1u64..).zip(["t1", "t2", "t3"]) {
+            let e = serde_json::from_value(json!({"seq": seq, "at": "2026-12-18T14:10:00Z",
+                "kind": "plan_task", "task_id": id, "status": "done"}))
+            .unwrap();
+            t.put_event(TEAM, "RUN1", 1, &e).await.unwrap();
+        }
+        let (done, of, _) = progress_of(&state, TEAM, "RUN1", 1).await;
+        assert_eq!((done, of), (2, 2));
+    }
 
     #[test]
     fn a_check_the_runner_couldnt_make_is_a_note_not_not_ready() {

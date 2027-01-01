@@ -14,9 +14,13 @@ use std::time::{Duration, Instant};
 
 use crate::home;
 
-/// Longer than one refresh can take (the runner's calls end after 45
-/// seconds), so a slow one ahead is waited for.
-pub const WAIT: Duration = Duration::from_secs(50);
+/// How long the keychain has to answer before a refresh sends anything. A
+/// locked one asks the person, and the turn isn't theirs to keep.
+pub const KEYCHAIN: Duration = Duration::from_secs(20);
+
+/// Longer than one refresh can take ([`KEYCHAIN`], and the runner's calls
+/// end after 45 seconds), so a slow one ahead is waited for.
+pub const WAIT: Duration = Duration::from_secs(70);
 
 /// Said when the wait ran out. Never a refresh without the turn.
 pub const BUSY: &str =

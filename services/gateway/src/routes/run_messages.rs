@@ -165,7 +165,7 @@ fn attr(v: &str) -> AttributeValue {
     AttributeValue::S(v.to_string())
 }
 
-async fn read_run(state: &AppState, team: &str, run_id: &str) -> Result<Item, Refusal> {
+pub(super) async fn read_run(state: &AppState, team: &str, run_id: &str) -> Result<Item, Refusal> {
     if run_id.is_empty() || run_id.len() > 64 {
         return Err(refuse(
             StatusCode::NOT_FOUND,
@@ -307,6 +307,7 @@ pub fn conversation_of(run_id: &str, item: &Item, after: Option<&str>) -> Conver
     notes.sort_by(|a, b| a.at.cmp(&b.at));
     let mut messages = steer::of_item(item);
     messages.retain(|m| !m.is_own() && !m.is_quiet());
+    messages.iter_mut().for_each(|m| m.key.clear());
     let mut cursor = after.clone();
     for t in notes
         .iter()
@@ -353,6 +354,34 @@ pub async fn say(
     text: &str,
     source: Source,
 ) -> Result<Said, Refusal> {
+    say_once(state, claims, run_id, text, source, "").await
+}
+
+/// The longest key a sender gives a message.
+const KEY_CHARS: usize = 64;
+
+/// The answer about a message the run has already ([`steer::sent_before`]).
+fn had(run_id: String, mut message: Message) -> Said {
+    message.key.clear();
+    Said {
+        run_id,
+        route: message.route.clone(),
+        followup_run_id: message.followup_run.clone(),
+        said: "CoderHelm has this message already. It wasn't sent again.".into(),
+        message,
+    }
+}
+
+/// [`say`], with the sender's own `key` for the message: sent again with the
+/// same key and words, it is the message the run has, and nothing starts.
+pub async fn say_once(
+    state: &AppState,
+    claims: &Claims,
+    run_id: &str,
+    text: &str,
+    source: Source,
+    key: &str,
+) -> Result<Said, Refusal> {
     claims.require_role(1).map_err(|code| {
         refuse(
             code,
@@ -361,21 +390,52 @@ pub async fn say(
     })?;
     let text = steer::check_text(text).map_err(|e| refuse(StatusCode::BAD_REQUEST, &e))?;
     let mut run_id = run_id.to_string();
+    if key.len() > KEY_CHARS || !key.is_ascii() {
+        return Err(refuse(
+            StatusCode::BAD_REQUEST,
+            "A message's key is at most 64 plain letters, digits and signs.",
+        ));
+    }
     let mut item = read_run(state, &claims.team_id, &run_id).await?;
+    let mut message = Message::new(&claims.sub, "", source, &text, Route::Live);
+    message.key = key.to_string();
+    let mine = message.clone();
+    let before = |i: &Item| steer::sent_before(&steer::of_item(i), &mine).cloned();
+    let continued = |i: &Item| s(i, "status") == common::run_status::RETRIED;
     // A run another run continued: the message goes on to that run (a
     // chain is followed a few links at most).
     for _ in 0..3 {
         let next = s(&item, "continued_run_id");
-        if s(&item, "status") != common::run_status::RETRIED || next.is_empty() {
+        if !continued(&item) || next.is_empty() {
             break;
+        }
+        if let Some(m) = before(&item).filter(|m| !m.unstarted()) {
+            return Ok(had(run_id, m));
         }
         item = read_run(state, &claims.team_id, &next).await?;
         run_id = next;
     }
     let status = s(&item, "status");
     let pr_number = n(&item, "pr_number");
-    let route =
-        steer::route_for(&status, pr_number).map_err(|e| refuse(StatusCode::CONFLICT, &e))?;
+    let to = steer::route_for(&status, pr_number);
+    // Kept, but what it asked for never started, or the run ended before
+    // its agent took it: that is what sending it again is for.
+    let kept = before(&item);
+    if let Some(m) = &kept {
+        let works = matches!(to, Ok(Route::Live));
+        // Its own round may be starting, or the run works on something else.
+        if m.unstarted() && works {
+            return Err(refuse(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "The run has your message. Whether it works on it isn't known yet: send it again in a moment.",
+            ));
+        }
+        let begun = !m.unstarted() && (continued(&item) || !m.waiting());
+        if begun || works {
+            return Ok(had(run_id, m.clone()));
+        }
+    }
+    let route = to.map_err(|e| refuse(StatusCode::CONFLICT, &e))?;
     if route != Route::Live
         && super::github_webhook::check_run_budget(state, &claims.team_id)
             .await
@@ -383,22 +443,31 @@ pub async fn say(
     {
         return Err(refuse(
             StatusCode::TOO_MANY_REQUESTS,
-            "The monthly token limit is reached, so no new round can start.",
+            "The monthly token limit is reached, so no new round can start. Send it again when the limit is raised or the month is over.",
         ));
     }
 
     let profile = super::run_close::profile_name(state, claims).await;
     let person = super::run_close::closer(claims, profile.as_deref());
-    let message = Message::new(&claims.sub, &person.name, source, &text, route);
-    steer::append(
-        &state.dynamo,
-        &state.config.runs_table_name,
-        &claims.team_id,
-        &run_id,
-        &message,
-    )
-    .await
-    .map_err(|e| match e {
+    message.by_name.clone_from(&person.name);
+    message.route = route.as_str().to_string();
+    let again = kept.is_some();
+    let table = &state.config.runs_table_name;
+    let there = match kept {
+        Some(m) => {
+            let (db, run) = (
+                (&state.dynamo, table.as_str()),
+                (&*claims.team_id, &*run_id),
+            );
+            let asked = steer::ask_again(db, run, &m, route).await;
+            asked.map(|(m, begins)| {
+                message = m.clone();
+                (!begins).then_some(m)
+            })
+        }
+        None => steer::append_once(&state.dynamo, table, &claims.team_id, &run_id, &message).await,
+    };
+    let there = there.map_err(|e| match e {
         steer::AppendError::NoRun => {
             refuse(StatusCode::NOT_FOUND, "No run with this id in the team.")
         }
@@ -414,7 +483,12 @@ pub async fn say(
             )
         }
     })?;
-    audit(state, claims, &run_id, route, source).await;
+    if let Some(m) = there {
+        return Ok(had(run_id, m));
+    }
+    if !again {
+        audit(state, claims, &run_id, route, source).await;
+    }
 
     let mut followup = String::new();
     let said = match route {
@@ -453,6 +527,7 @@ pub async fn say(
         source = source.as_str(),
         "A person sent a run a message"
     );
+    message.key.clear();
     Ok(Said {
         run_id,
         route: route.as_str().to_string(),
@@ -589,20 +664,21 @@ async fn fix_round(
             "The round couldn't be started. Try again.",
         ));
     }
-    state
+    let queued = state
         .sqs
         .send_message()
         .queue_url(&state.config.feedback_queue_url)
         .message_body(&body)
         .send()
-        .await
-        .map_err(|e| {
-            error!(run_id, error = %e, "messages: could not queue the round");
-            refuse(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "The round couldn't be started. Try again.",
-            )
-        })?;
+        .await;
+    if let Err(e) = queued {
+        error!(run_id, error = %e, "messages: could not queue the round");
+        put_back(state, &claims.team_id, run_id, item, &now).await;
+        return Err(refuse(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "The round couldn't be started. Try again.",
+        ));
+    }
     steer::mark_taken(
         &state.dynamo,
         &state.config.runs_table_name,
@@ -614,6 +690,49 @@ async fn fix_round(
     )
     .await;
     Ok(())
+}
+
+/// The run is `item` again, as it was before a round marked it running at
+/// `at`: nothing works on it. Only while that mark is the last change to it,
+/// and nobody took the run over.
+pub(super) async fn put_back(state: &AppState, team: &str, run_id: &str, item: &Item, at: &str) {
+    let was = s(item, "status");
+    let (mut set, mut gone) = ("SET #s = :s, status_run_id = :sri".to_string(), Vec::new());
+    let mut q = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr(team))
+        .key("run_id", attr(run_id))
+        .condition_expression(format!(
+            "#s = :running AND updated_at = :at AND {}",
+            common::local_runs::store::NOT_TAKEN
+        ))
+        .expression_attribute_values(":taken", attr(common::local_runs::store::TAKEN))
+        .expression_attribute_names("#s", "status")
+        .expression_attribute_values(":s", attr(&was))
+        .expression_attribute_values(":sri", common::run_ending::restored_sri(&was, run_id))
+        .expression_attribute_values(":running", attr(common::run_status::RUNNING))
+        .expression_attribute_values(":at", attr(at));
+    for (n, field) in ["current_pass", "error_message", "error"]
+        .iter()
+        .enumerate()
+    {
+        q = q.expression_attribute_names(format!("#f{n}"), *field);
+        match item.get(*field) {
+            Some(v) => {
+                set.push_str(&format!(", #f{n} = :f{n}"));
+                q = q.expression_attribute_values(format!(":f{n}"), v.clone());
+            }
+            None => gone.push(format!("#f{n}")),
+        }
+    }
+    if !gone.is_empty() {
+        set.push_str(&format!(" REMOVE {}", gone.join(", ")));
+    }
+    if let Err(e) = q.update_expression(set).send().await {
+        error!(run_id, error = %common::run_fail::error_text(&e), "messages: the run wasn't put back");
+    }
 }
 
 /// Whether a message to the run `item` starts one that goes on with its plan.

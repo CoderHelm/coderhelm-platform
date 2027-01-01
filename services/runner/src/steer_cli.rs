@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use runner_api::asks::{Ask, AskAnswer, AskAnswerBody, AskList};
+use runner_api::run_now::CANCEL;
 use runner_api::steer::{Conversation, RunRow, RunRows, SayAnswer, SayPost};
 
 use crate::api::{Api, ApiError};
@@ -70,6 +71,19 @@ pub(crate) fn clean(id: &str) -> String {
         .collect()
 }
 
+/// Why CoderHelm didn't do `what`, and the exit code: 5 when it refused, 6
+/// when it isn't known whether it did it. `look` shows that.
+pub(crate) fn refusal(e: ApiError, what: &str, look: &str) -> (String, i32) {
+    match e {
+        // It may have arrived before the connection or the server went.
+        ApiError::Net(_) | ApiError::Bad(500..) | ApiError::Refused { status: 500.., .. } => (
+            format!("CoderHelm was asked to {what} and didn't say whether it did. Look before you ask again: {look}"),
+            6,
+        ),
+        e => (words(e), 5),
+    }
+}
+
 pub(crate) fn q(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
@@ -106,6 +120,7 @@ impl Talk for Remote {
                 &format!("/api/runner/runs/{}/say", clean(run)),
                 &SayPost {
                     text: text.to_string(),
+                    ..Default::default()
                 },
             )
             .map_err(words)
@@ -175,8 +190,9 @@ impl Remote {
             .map_err(words)
     }
 
-    /// Tries a run again, as the button on its page does.
-    pub fn retry(&self, run: &str, place: &str) -> Result<(), String> {
+    /// Tries a run again, as the button on its page does: what CoderHelm says
+    /// it does now, or why not, with the exit code ([`refusal`]).
+    pub fn retry(&self, run: &str, place: &str) -> Result<String, (String, i32)> {
         let post = runner_api::steer::RetryPost {
             place: place.to_string(),
         };
@@ -185,13 +201,14 @@ impl Remote {
             &format!("/api/runner/runs/{}/retry", clean(run)),
             &post,
         ) {
-            Ok(_) => Ok(()),
+            Ok(a) => Ok(a.status),
             // A server from before this command has no such route.
-            Err(ApiError::Refused { status: 404, .. } | ApiError::Bad(404)) => Err(
+            Err(ApiError::Refused { status: 404, .. } | ApiError::Bad(404)) => Err((
                 "This CoderHelm can't try a run again from here yet. Open the run's page and retry it there."
                     .into(),
-            ),
-            Err(e) => Err(words(e)),
+                5,
+            )),
+            Err(e) => Err(refusal(e, "try the run again", &format!("coderhelm show {run}"))),
         }
     }
 
@@ -235,19 +252,21 @@ impl Remote {
         }
     }
 
-    pub fn cancel(&self, run: &str) -> Result<(), String> {
+    /// Ends a run; answers as [`Remote::retry`] does.
+    pub fn cancel(&self, run: &str) -> Result<String, (String, i32)> {
         match self.api.call::<_, runner_api::steer::CancelAnswer>(
             &self.dev,
             &format!("/api/runner/runs/{}/cancel", clean(run)),
             &serde_json::json!({}),
         ) {
-            Ok(_) => Ok(()),
+            Ok(a) => Ok(a.status),
             // A server from before this key has no such route.
-            Err(ApiError::Refused { status: 404, .. } | ApiError::Bad(404)) => Err(
+            Err(ApiError::Refused { status: 404, .. } | ApiError::Bad(404)) => Err((
                 "This CoderHelm can't cancel a run from here yet. Open the run's page and cancel it there."
                     .into(),
-            ),
-            Err(e) => Err(words(e)),
+                5,
+            )),
+            Err(e) => Err(refusal(e, "cancel the run", &format!("coderhelm show {run}"))),
         }
     }
 
@@ -556,8 +575,30 @@ pub fn cmd_cancel(args: &[String]) -> i32 {
         Ok(r) => r,
         Err(c) => return c,
     };
-    let team = r.runs().unwrap_or_default();
-    let run = resolve(&team, key);
+    let asked = found(&r, key);
+    let trouble = asked.as_ref().err().cloned();
+    let team = asked.unwrap_or_default();
+    let works = |x: &RunRow| {
+        let can = x.live.as_ref().map(|l| l.can.iter().any(|c| c == CANCEL));
+        can.unwrap_or(x.status == "running") || crate::handover::mine(&x.run_id).is_some()
+    };
+    let run = match of_ticket(&team, key, works)[..] {
+        [] => resolve(&team, key),
+        [one] => one.run_id.clone(),
+        ref more => return which(key, "can be cancelled", ids_of(more)),
+    };
+    let found = team.iter().any(|x| x.run_id == run)
+        || crate::runs::list().iter().any(|e| e.run_id == run)
+        || crate::handover::mine(&run).is_some();
+    if !found {
+        return crate::talk::failed(match trouble {
+            Some(why) => (why, 3),
+            None => (
+                format!("No run {key}. coderhelm runs lists them. An older one goes by the id at the end of its page's address."),
+                4,
+            ),
+        });
+    }
     if !has("--yes") && !has("-y") {
         let now = chrono::Utc::now().timestamp();
         let row = crate::runs::rows_with(&crate::runs::learn(&team, false))
@@ -593,24 +634,11 @@ pub fn cmd_cancel(args: &[String]) -> i32 {
     let done = if theirs {
         crate::own_tickets::let_go(&r, key, &run)
     } else {
-        r.cancel(&run).map(|()| format!("Cancelling {key}."))
+        r.cancel(&run).map(|_| format!("Cancelling {key}."))
     };
-    if json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "run_id": run,
-                "cancelled": done.is_ok(),
-                "error": done.as_ref().err(),
-            })
-        );
-    } else {
-        match &done {
-            Ok(said) => println!("{said}"),
-            Err(e) => eprintln!("{e}"),
-        }
-    }
-    i32::from(done.is_err())
+    let more = serde_json::json!({"cancelled": done.is_ok()});
+    let done = done.map(|said| ("cancelled".to_string(), said));
+    went(&run, "", json, more, done)
 }
 
 /// The newest run `key` names: a run id, its start, or a ticket.
@@ -619,11 +647,38 @@ fn newest_of(rows: &[RunRow], key: &str) -> Option<RunRow> {
     rows.iter()
         .filter(|r| {
             r.ticket.to_lowercase() == k
+                || r.run_id.to_lowercase() == k
                 || (k.len() >= 6 && r.run_id.to_lowercase().starts_with(&k))
         })
         // Run ids sort by when they were made.
         .max_by(|a, b| a.run_id.cmp(&b.run_id))
         .cloned()
+}
+
+/// The runs of the ticket `key` that `fits` holds for, the newest first.
+fn of_ticket<'a>(rows: &'a [RunRow], key: &str, fits: impl Fn(&RunRow) -> bool) -> Vec<&'a RunRow> {
+    let named = |r: &&RunRow| r.ticket.eq_ignore_ascii_case(key.trim()) && fits(r);
+    let mut v: Vec<&RunRow> = rows.iter().filter(named).collect();
+    v.sort_by(|a, b| b.run_id.cmp(&a.run_id));
+    v.dedup_by(|a, b| a.run_id == b.run_id);
+    v
+}
+
+fn ids_of<'a>(rows: &[&'a RunRow]) -> Vec<(&'a str, &'a str)> {
+    let one = |r: &&'a RunRow| (r.run_id.as_str(), r.repo.as_str());
+    rows.iter().map(one).collect()
+}
+
+/// That a ticket's name isn't enough: its runs that `what`, by id and
+/// repository.
+pub(crate) fn name_one(key: &str, what: &str, runs: &[(&str, &str)]) -> String {
+    let each = runs.iter().map(|(id, repo)| format!("\n  {id}  {repo}"));
+    let why = format!("{key} has {} runs that {what}. Name one:", runs.len());
+    why + &each.collect::<String>()
+}
+
+fn which(key: &str, what: &str, runs: Vec<(&str, &str)>) -> i32 {
+    crate::talk::failed((name_one(key, what, &runs), 2))
 }
 
 /// `coderhelm retry <run> [--here|--cloud] [--json]`.
@@ -646,7 +701,7 @@ pub fn cmd_retry(args: &[String]) -> i32 {
         Ok(r) => r,
         Err(c) => return c,
     };
-    let rows = r.matching(key).map(|mut rows| {
+    let rows = found(&r, key).map(|mut rows| {
         // The runs this machine worked on, whatever the search answers.
         rows.extend(crate::runs::list().into_iter().map(|e| RunRow {
             run_id: e.run_id,
@@ -655,10 +710,16 @@ pub fn cmd_retry(args: &[String]) -> i32 {
         }));
         rows
     });
+    if let Ok(rows) = &rows {
+        // The newest one goes, unless an older one could go as well.
+        let can = of_ticket(rows, key, |x| x.can_retry);
+        let newest = newest_of(rows, key).is_some_and(|x| can.iter().any(|c| c.run_id == x.run_id));
+        if newest && can.len() > 1 {
+            return which(key, "can be tried again", ids_of(&can));
+        }
+    }
     let (run, ticket) = match rows.as_ref().map(|rows| newest_of(rows, key)) {
         Ok(Some(x)) => (x.run_id, x.ticket),
-        // An older run, by its whole id.
-        Ok(None) if key.len() == 26 => (key.clone(), key.clone()),
         Ok(None) => {
             eprintln!("No run of {key} found. An older one goes by the id at the end of its page's address.");
             return 4;
@@ -669,30 +730,54 @@ pub fn cmd_retry(args: &[String]) -> i32 {
         }
     };
     let done = r.retry(&run, place);
-    if has("--json") {
-        println!(
-            "{}",
-            serde_json::json!({
-                "version": 1,
-                "run_id": run,
-                "ticket": ticket,
-                "retried": done.is_ok(),
-                "error": done.as_ref().err(),
-            })
-        );
-    } else {
-        match &done {
-            Ok(()) => {
-                println!("Trying {ticket} again. The new run shows in a moment: coderhelm runs")
-            }
-            Err(e) => eprintln!("{ticket}: {e}"),
+    let more = serde_json::json!({"retried": done.is_ok()});
+    let said = format!("Trying {ticket} again. The new run shows in a moment: coderhelm runs");
+    let done = done.map(|status| (status, said));
+    went(&run, &ticket, has("--json"), more, done)
+}
+
+/// Prints how what was asked of one run went: its state now and the words
+/// for a person; or why it didn't, on standard error too, and the exit code.
+/// The JSON has `more` beside those.
+fn went(
+    run: &str,
+    ticket: &str,
+    json: bool,
+    more: serde_json::Value,
+    done: Result<(String, String), (String, i32)>,
+) -> i32 {
+    if json {
+        let mut v = more;
+        v["version"] = 1.into();
+        v["run_id"] = run.into();
+        crate::talk::put(&mut v, "ticket", ticket);
+        v["error"] = done.as_ref().err().map(|(why, _)| why.as_str()).into();
+        if let Ok((status, _)) = &done {
+            v["status"] = status.as_str().into();
         }
+        println!("{v}");
     }
-    if done.is_ok() {
-        0
-    } else {
-        5
+    match done {
+        Ok((_, said)) => {
+            if !json {
+                println!("{said}");
+            }
+            0
+        }
+        Err(why) => crate::talk::failed(why),
     }
+}
+
+/// [`went`] for a command on a run of this machine.
+fn went_here(
+    row: &crate::runs::Row,
+    json: bool,
+    done: Result<(&str, String), (String, i32)>,
+) -> i32 {
+    let said = done.as_ref().ok().map(|(_, said)| said.clone());
+    let more = serde_json::json!({"done": done.is_ok(), "said": said});
+    let done = done.map(|(status, said)| (status.to_string(), said));
+    went(&row.run_id, &row.ticket, json, more, done)
 }
 
 const NO_START: &str =
@@ -881,6 +966,38 @@ fn on_this_machine(
     by_id.or_else(|| standing(here.iter().filter(|r| worked.contains(&r.run_id)).cloned()))
 }
 
+/// [`named`] for a command that does something with a run on this machine:
+/// the one of a ticket's runs here that `fits`, which it `what`.
+fn one_that(
+    key: Option<&String>,
+    usage: &str,
+    what: &str,
+    fits: fn(&crate::runs::Row) -> bool,
+) -> Result<crate::runs::Row, i32> {
+    let ticket = key.map(|k| k.trim()).unwrap_or_default();
+    let mut here = crate::runs::rows_with(&crate::runs::known());
+    here.retain(|r| !ticket.is_empty() && r.ticket.eq_ignore_ascii_case(ticket) && fits(r));
+    match &here[..] {
+        [] => named(key, usage),
+        [one] => Ok(one.clone()),
+        more => {
+            let ids = more.iter().map(|r| (r.run_id.as_str(), r.repo.as_str()));
+            Err(which(ticket, what, ids.collect()))
+        }
+    }
+}
+
+/// Claude codes on it here, so it can be interrupted.
+fn codes(r: &crate::runs::Row) -> bool {
+    r.since > 0 && r.state == "running"
+}
+
+/// It waits here for the person's word to begin or go on, as `can` has it.
+fn may_go_on(r: &crate::runs::Row) -> bool {
+    r.group == crate::runs::Group::NeedsYou
+        && matches!(r.state.as_str(), "awaiting_start" | "interrupted")
+}
+
 fn one_named(key: Option<&String>, usage: &str, here_first: bool) -> Result<crate::runs::Row, i32> {
     let Some(key) = key.map(|k| k.trim()) else {
         eprintln!("Which run? {usage} (coderhelm runs lists them)");
@@ -963,11 +1080,12 @@ fn reaches(run: &str, state: &str, most: std::time::Duration) -> bool {
 /// `coderhelm interrupt <run>`: its turn ends, its work is kept, it waits.
 pub fn cmd_interrupt(args: &[String]) -> i32 {
     let (key, json) = split(args);
-    let row = match named(key, "coderhelm interrupt FERN-12") {
+    let usage = "coderhelm interrupt FERN-12";
+    let row = match one_that(key, usage, "can be interrupted", codes) {
         Ok(r) => r,
         Err(c) => return c,
     };
-    if row.since == 0 || row.state != "running" {
+    if !codes(&row) {
         let why = if row.state == "interrupted" {
             format!("{} is interrupted already.", row.ticket)
         } else if row.since > 0 {
@@ -981,46 +1099,59 @@ pub fn cmd_interrupt(args: &[String]) -> i32 {
                 row.ticket
             )
         };
-        return answer(&row, json, &Err(why), 5);
+        return went_here(&row, json, Err((why, 5)));
     }
     let done = match crate::orders::give(&row.run_id, &crate::orders::Order::Interrupt) {
-        Err(e) => Err(format!("It couldn't be interrupted: {e}")),
-        Ok(()) if reaches(&row.run_id, "interrupted", std::time::Duration::from_secs(25)) => {
-            Ok(format!(
+        Err(e) => Err((format!("It couldn't be interrupted: {e}"), 1)),
+        Ok(())
+            if reaches(
+                &row.run_id,
+                "interrupted",
+                std::time::Duration::from_secs(25),
+            ) =>
+        {
+            let said = format!(
                 "{0} is interrupted. Its work is kept.\nTell it something: coderhelm say {0} \"...\"\nLet it go on:      coderhelm continue {0}",
                 row.ticket
-            ))
+            );
+            Ok(("interrupted", said))
         }
-        Ok(()) => Err(format!(
-            "{0} hasn't stopped yet. See it: coderhelm watch {0}",
-            row.ticket
+        Ok(()) => Err((
+            format!(
+                "{0} hasn't stopped yet. It was told to. See it: coderhelm watch {0}",
+                row.ticket
+            ),
+            6,
         )),
     };
-    answer(&row, json, &done, 1)
+    went_here(&row, json, done)
 }
 
 /// `coderhelm continue <run>`: an interrupted run goes on.
 pub fn cmd_continue(args: &[String]) -> i32 {
     let (key, json) = split(args);
-    let row = match named(key, "coderhelm continue FERN-12") {
+    let usage = "coderhelm continue FERN-12";
+    let row = match one_that(key, usage, "can go on", may_go_on) {
         Ok(r) => r,
         Err(c) => return c,
     };
-    if row.state == "awaiting_start" {
-        return answer(&row, json, &Ok(crate::cli::say_yes(&row.ticket)), 1);
+    if !may_go_on(&row) {
+        let why = match row.state.as_str() {
+            // It is over, or CoderHelm took it elsewhere.
+            "awaiting_start" => format!("{} doesn't wait for your yes any more.", row.ticket),
+            _ => format!("{} isn't interrupted.", row.ticket),
+        };
+        return went_here(&row, json, Err((why, 5)));
     }
-    if row.state != "interrupted" {
-        return answer(
-            &row,
-            json,
-            &Err(format!("{} isn't interrupted.", row.ticket)),
-            5,
-        );
+    if row.state == "awaiting_start" {
+        let done = crate::cli::keep_yes(&row.ticket);
+        let done = done.map(|said| ("starting", said));
+        return went_here(&row, json, done.map_err(|why| (why, 1)));
     }
     let done = crate::orders::give(&row.run_id, &crate::orders::Order::GoOn)
-        .map(|_| format!("{} goes on.", row.ticket))
-        .map_err(|e| format!("It couldn't go on: {e}"));
-    answer(&row, json, &done, 1)
+        .map(|_| ("continuing", format!("{} goes on.", row.ticket)))
+        .map_err(|e| (format!("It couldn't go on: {e}"), 1));
+    went_here(&row, json, done)
 }
 
 /// `coderhelm diff <run>`.
@@ -1046,6 +1177,12 @@ pub fn cmd_stop(args: &[String]) -> i32 {
 
 /// `coderhelm say <run> "message"`.
 pub fn cmd_say(args: &[String]) -> i32 {
+    // After `--` everything is the message.
+    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let (all, args) = (args, &args[..end]);
+    if args.iter().any(|a| a == "--json") {
+        return crate::talk::cmd_say_json(all);
+    }
     let Some(key) = args.first().filter(|a| !a.starts_with('-')) else {
         eprintln!("Which run? coderhelm say <run> \"Use the existing helper\"");
         return 2;
@@ -1057,13 +1194,14 @@ pub fn cmd_say(args: &[String]) -> i32 {
     let text: Vec<&str> = args[1..]
         .iter()
         .filter(|a| !a.starts_with("--"))
+        .chain(all.iter().skip(end + 1))
         .map(String::as_str)
         .collect();
     let mut out = std::io::stdout();
     let rows = r.runs().unwrap_or_default();
     let run = resolve(&rows, key);
     let has = |f: &str| args.iter().any(|a| a == f);
-    if !text.is_empty() && (has("--now") || has("--json")) {
+    if !text.is_empty() && has("--now") {
         let text = text.join(" ");
         if let Err(e) = runner_api::steer::check(&text) {
             eprintln!("{e}");
@@ -1073,15 +1211,15 @@ pub fn cmd_say(args: &[String]) -> i32 {
             Ok(r) => r,
             Err(c) => return c,
         };
-        if has("--now") && row.since == 0 {
+        if row.since == 0 {
             let why = format!(
                 "{} doesn't work on this machine, so it reads a message at its next step. Send it without --now.",
                 row.ticket
             );
-            return answer(&row, has("--json"), &Err(why), 5);
+            return answer(&row, false, &Err(why), 5);
         }
-        let done = tell(&r, &row.run_id, &text, has("--now"), row.since > 0);
-        return answer(&row, has("--json"), &done, 1);
+        let done = tell(&r, &row.run_id, &text, true, true);
+        return answer(&row, false, &done, 1);
     }
     if text.is_empty() {
         let Some(mut tty) = crate::form::Tty::open() else {
@@ -1405,6 +1543,30 @@ mod tests {
             status: status.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_ticket_stands_for_the_runs_that_fit() {
+        let mut rows = vec![
+            row("01JRUNAAAAAA", "SHOP-411", "running"),
+            row("01JRUNBBBBBB", "SHOP-411", "running"),
+            row("01JRUNBBBBBB", "shop-411", "running"),
+            row("01JRUNCCCCCC", "SHOP-411", "completed"),
+            row("01JRUNDDDDDD", "SHOP-412", "running"),
+        ];
+        rows[0].repo = "larkspur/web".into();
+        let works = |r: &RunRow| r.status == "running";
+        let two = of_ticket(&rows, " shop-411", works);
+        let ids = ids_of(&two);
+        assert_eq!(ids[0].0, "01JRUNBBBBBB");
+        assert_eq!(ids[1], ("01JRUNAAAAAA", "larkspur/web"));
+        assert_eq!(ids.len(), 2);
+        let why = name_one("SHOP-411", "can be cancelled", &ids);
+        assert!(why.starts_with("SHOP-411 has 2 runs that can be cancelled. Name one:"));
+        assert!(why.ends_with("\n  01JRUNAAAAAA  larkspur/web"));
+        assert!(of_ticket(&rows, "01JRUNAAAAAA", works).is_empty());
+        let one = newest_of(&rows, "01jrunaaaaaa").unwrap();
+        assert_eq!(one.run_id, "01JRUNAAAAAA");
     }
 
     /// The person's newer run in the cloud is known here too: interrupt

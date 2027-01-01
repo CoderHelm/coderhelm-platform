@@ -302,6 +302,16 @@ impl Run {
 
     /// One round of the coder with a list of its own: the files it wrote.
     async fn rounds(&self, branch: &str, task: &str) -> Vec<String> {
+        let plans = crate::passes::write_guard::RoundFor::PlanTasks;
+        self.round_for(branch, task, plans).await
+    }
+
+    async fn round_for(
+        &self,
+        branch: &str,
+        task: &str,
+        what: crate::passes::write_guard::RoundFor,
+    ) -> Vec<String> {
         let msg = TicketMessage {
             team_id: TEAM.into(),
             ticket_id: KEY.into(),
@@ -350,11 +360,17 @@ impl Run {
             &Default::default(),
             Some(&self.id),
             None,
-            crate::passes::write_guard::RoundFor::PlanTasks,
+            what,
         )
         .await
         .unwrap();
         wrote.files_modified
+    }
+
+    /// What the run's record says of the plan's tasks.
+    fn marks(&self) -> common::run_state::TaskMarks {
+        let text = self.row()["task_marks"].as_str().unwrap_or("").to_string();
+        common::run_state::TaskMarks::from_json(&text).expect("the plan's tasks")
     }
 
     /// The repositories whose coder was started.
@@ -513,6 +529,50 @@ fn a_kept_branch_counts_what_it_does_itself() {
         r.git.lock().unwrap().shows_no_files = 0;
         assert_eq!(does("next", "gone".into()).await, Some(vec![]));
         assert_eq!(does("", branch).await, None, "its own work");
+    });
+}
+
+/// Both repositories' tasks are numbered through the plan's one list, and
+/// the last one of each ends with its coding.
+#[test]
+fn the_record_says_when_each_repositorys_tasks_ended() {
+    deep(|| async {
+        let r = Run::new().await;
+        r.step(1).await;
+        assert_eq!(r.pulls(), BOTH, "{:#}", r.row());
+        let m = r.marks();
+        assert_eq!((m.total, m.done, m.now, m.coding), (2, 2, None, false));
+        for n in [1, 2] {
+            let (from, to) = m.at[&n];
+            assert!(from > 0 && to >= from, "{m:?}");
+        }
+    });
+}
+
+/// Another kind of round isn't the plan's coding, and one that was cut short
+/// before it isn't going on.
+#[test]
+fn a_fix_before_the_pull_request_leaves_the_plans_tasks_done() {
+    deep(|| async {
+        let r = Run::new().await;
+        r.git
+            .lock()
+            .unwrap()
+            .somebody_writes("fix", "notes.md", "x\n");
+        let ticked = whole().replace("[ ]", "[x]");
+        r.save("tasks.md", ticked.clone());
+        let mut m = common::run_state::TaskMarks::coding(None, &whole(), "fernway/mail");
+        m.began(&whole(), &ticked, 100);
+        assert_eq!((m.done, m.now), (1, Some(2)));
+        let mut row = r.row();
+        row["task_marks"] = json!(m.to_json());
+        r.put("runs", row);
+        let fix = crate::passes::write_guard::RoundFor::SecurityFix;
+        r.round_for("fix", "Close the hole", fix).await;
+        let m = r.marks();
+        assert_eq!((m.done, m.now, m.coding), (2, None, false));
+        // When its coding ended isn't known.
+        assert_eq!(m.at[&2], (100, 0));
     });
 }
 

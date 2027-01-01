@@ -801,6 +801,94 @@ pub async fn attach_voyage(state: &AppState, team: &str, run: &str, v: &mut Valu
     }
 }
 
+/// Where the plan's tasks stand once `task_id` is reported, for the run's
+/// record, with what the record says of them now. `None` for a round with
+/// tasks of its own (a fix, a plan), when a number stands for two tasks, and
+/// when the record can't be read.
+async fn marks_with(
+    t: &common::local_runs::store::Tables,
+    c: &RunClaims,
+    brief: Option<&runner_api::run::Brief>,
+    task_id: &str,
+    status: StepStatus,
+) -> Option<(Option<String>, common::run_state::TaskMarks)> {
+    use common::run_state::{read_marks, Said, TaskMarks};
+    use runner_api::run::RoundKind as K;
+    let b = brief.filter(|b| matches!(b.kind, K::Initial | K::Answer | K::Continue))?;
+    let ids: Vec<&str> = b.tasks().map(|t| t.id.as_str()).collect();
+    if runner_api::run::numbers_repeat(ids.iter().copied()) {
+        return None;
+    }
+    let n = ids.iter().position(|id| *id == task_id)? + 1;
+    let ticked: Vec<bool> = b.tasks().map(|t| t.done).collect();
+    let was = read_marks(&t.dynamo, &t.runs, &c.team_id, &c.run)
+        .await
+        .map_err(|e| warn!(error = %e, "The run's tasks weren't read"))
+        .ok()?;
+    let before = was.as_deref().and_then(TaskMarks::from_json);
+    let plan = common::run_state::plan_key(b.tasks().map(|t| t.title.as_str()));
+    let said = match status {
+        StepStatus::Started => Said::Started,
+        StepStatus::Done | StepStatus::Skipped => Said::Done,
+        StepStatus::Blocked => Said::Stuck,
+    };
+    let n = u32::try_from(n).ok()?;
+    let at = super::now();
+    let marks = TaskMarks::told(before, c.round, (&plan, &ticked), n, said, at);
+    Some((was, marks))
+}
+
+/// How often a report looks at the tasks again because another one, made at
+/// the same moment, wrote them first.
+const MARK_TRIES: usize = 6;
+
+/// Keeps under the lease that a task was reported and, with it, where the
+/// plan's tasks stand now. Two reports at once each keep theirs: the second
+/// is made from what the first one wrote.
+async fn keep_step(
+    t: &common::local_runs::store::Tables,
+    c: &RunClaims,
+    brief: Option<&runner_api::run::Brief>,
+    task_id: &str,
+    status: StepStatus,
+) -> Result<common::local_runs::store::Write, String> {
+    use common::local_runs::store::Write;
+    use common::run_state::TASKS_FIELD;
+    let holder = local_holder(&c.device);
+    let step = ("local_step_at", AttributeValue::N(super::now().to_string()));
+    let mut seen = None;
+    for _ in 0..MARK_TRIES {
+        let Some((was, marks)) = marks_with(t, c, brief, task_id, status).await else {
+            break;
+        };
+        // Nobody wrote them since: it is the lease that is over.
+        if seen.as_ref() == Some(&was) {
+            break;
+        }
+        seen = Some(was.clone());
+        let sets = [
+            step.clone(),
+            (TASKS_FIELD, AttributeValue::S(marks.to_json())),
+        ];
+        let same = match was {
+            Some(was) => (
+                "task_marks = :marks",
+                vec![(":marks", AttributeValue::S(was))],
+            ),
+            None => ("attribute_not_exists(task_marks)", Vec::new()),
+        };
+        let wrote = t
+            .fenced(&c.team_id, &c.run, &holder, c.epoch, &sets, Some(same))
+            .await?;
+        if matches!(wrote, Write::Done) {
+            return Ok(wrote);
+        }
+    }
+    // The run moved on, or the tasks can't be kept: this says which.
+    t.fenced(&c.team_id, &c.run, &holder, c.epoch, &[step], None)
+        .await
+}
+
 /// A plan task's progress, as a summary under the lease.
 async fn report_step(state: &AppState, call: &RunCall, id: &Value, args: &Value) -> Response {
     let c = &call.claims;
@@ -824,8 +912,8 @@ async fn report_step(state: &AppState, call: &RunCall, id: &Value, args: &Value)
         .await
         .unwrap_or(None);
     // A plan round's one step is the plan itself (task `plan`).
-    if !brief.is_some_and(|b| {
-        b.plan.iter().any(|p| p.id == task_id)
+    if !brief.as_ref().is_some_and(|b| {
+        b.tasks().any(|p| p.id == task_id)
             || (b.kind == runner_api::run::RoundKind::Plan && task_id == "plan")
     }) {
         return text_error(id, "That task isn't in this round's plan.");
@@ -841,17 +929,7 @@ async fn report_step(state: &AppState, call: &RunCall, id: &Value, args: &Value)
             note,
         },
     };
-    match t
-        .fenced(
-            &c.team_id,
-            &c.run,
-            &local_holder(&c.device),
-            c.epoch,
-            &[("local_step_at", AttributeValue::N(super::now().to_string()))],
-            None,
-        )
-        .await
-    {
+    match keep_step(&t, c, brief.as_ref(), &task_id, status).await {
         Ok(common::local_runs::store::Write::Done) => {}
         Ok(_) => {
             return refused(
@@ -1182,6 +1260,55 @@ mod unit {
             },
             ..Default::default()
         }
+    }
+
+    /// Claude may report two tasks in one turn: the record has both.
+    #[tokio::test]
+    async fn two_tasks_reported_at_once_are_both_kept() {
+        use common::local_runs::store::Write;
+        use common::run_state::{read_marks, TaskMarks};
+        let (f, state) = super::super::tests::setup().await;
+        let c = claims();
+        f.store.put(
+            "runs",
+            &[
+                ("team_id", json!(c.team_id)),
+                ("run_id", json!(c.run)),
+                ("lease_holder", json!(local_holder(&c.device))),
+                ("lease_epoch", json!(c.epoch)),
+            ],
+        );
+        let brief: runner_api::run::Brief = serde_json::from_value(json!({
+            "run_id": c.run, "round": c.round, "kind": "initial", "ticket_key": "SHOP-1",
+            "ticket_title": "Show the total", "ticket_body": "", "repo": "larkspur/checkout",
+            "base_branch": "main", "base_sha": "a".repeat(40), "plan_summary": "",
+            "plan": [{"id": "t1", "title": "One"}, {"id": "t2", "title": "Two"},
+                {"id": "t3", "title": "Three"}],
+            "answers": [], "team_rules": [], "scope": [],
+            "limits": {"max_turns": 5, "wall_minutes": 5, "stall_minutes": 5,
+                "model": "", "commands": []},
+            "brain": {}
+        }))
+        .unwrap();
+        let t = tables(&state);
+        // Both have read the record before one of them writes it.
+        f.store.hold_calls(50);
+        let done = |id: &'static str| keep_step(&t, &c, Some(&brief), id, StepStatus::Done);
+        let (one, two) = tokio::join!(done("t1"), done("t2"));
+        assert!(matches!((one, two), (Ok(Write::Done), Ok(Write::Done))));
+        f.store.hold_calls(0);
+        let there = || async {
+            let text = read_marks(&t.dynamo, &t.runs, &c.team_id, &c.run).await;
+            TaskMarks::from_json(&text.unwrap().unwrap()).unwrap()
+        };
+        let m = there().await;
+        assert_eq!((m.done, m.total, m.at.len()), (2, 3, 2));
+        // Another holder has the run now: nothing of it is kept.
+        let mut late = claims();
+        late.epoch += 1;
+        let r = keep_step(&t, &late, Some(&brief), "t3", StepStatus::Done).await;
+        assert!(matches!(r, Ok(Write::Refused)));
+        assert_eq!(there().await, m);
     }
 
     fn dev(state: &str) -> Device {

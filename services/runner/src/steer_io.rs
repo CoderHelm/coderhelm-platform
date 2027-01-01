@@ -20,8 +20,12 @@ pub enum Heard {
     Nothing,
     /// The turn ended and nothing sent waits: close stdin.
     Close,
-    /// Claude's first words after the messages `ids`.
-    Reply(Vec<String>, String),
+    /// Claude used a tool with the messages `ids` in front of it: it read
+    /// them, and its words are still to come.
+    Read(Vec<String>),
+    /// Claude's first words after the messages `ids`, and those of them it
+    /// is only now known to have read.
+    Reply(Vec<String>, String, Vec<String>),
     /// The person's interrupt ended the turn: the session waits for them,
     /// its stdin open and its conversation whole.
     Interrupted,
@@ -34,6 +38,8 @@ pub struct Turns {
     sent: std::collections::VecDeque<Vec<String>>,
     /// Messages echoed, waiting for Claude's next words.
     awaiting: Vec<String>,
+    /// Those of them told as read ([`Heard::Read`]).
+    read: Vec<String>,
     /// Stdin is closed: nothing more can be sent.
     pub closed: bool,
     /// An interrupt was sent and its turn hasn't ended.
@@ -93,12 +99,24 @@ impl Turns {
                             .join("\n")
                     })
                     .unwrap_or_default();
+                let mut new = self.awaiting.clone();
+                new.retain(|id| !self.read.contains(id));
                 if text.trim().is_empty() {
-                    return Heard::Nothing;
+                    // Its thinking alone proves nothing.
+                    let works = v["message"]["content"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|b| b["type"] == "tool_use"));
+                    if new.is_empty() || !works {
+                        return Heard::Nothing;
+                    }
+                    self.read.extend(new.iter().cloned());
+                    return Heard::Read(new);
                 }
+                self.read.clear();
                 Heard::Reply(
                     std::mem::take(&mut self.awaiting),
                     runner_api::steer::reply_line(&text),
+                    new,
                 )
             }
             // A turn cut short, by an interrupt or by a message that was to
@@ -242,7 +260,11 @@ mod tests {
         let a = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"I'll keep the migration. Then the form."},{"type":"tool_use","id":"t","name":"Edit","input":{}}]}}"#;
         assert_eq!(
             t.on_line(a),
-            Heard::Reply(vec!["m1".into()], "I'll keep the migration.".into())
+            Heard::Reply(
+                vec!["m1".into()],
+                "I'll keep the migration.".into(),
+                vec!["m1".into()]
+            )
         );
         assert_eq!(t.on_line(a), Heard::Nothing, "one reply");
         assert_eq!(
@@ -250,6 +272,29 @@ mod tests {
             Heard::Close
         );
         assert!(t.closed);
+    }
+
+    /// Read once it works on with it, and told so once.
+    #[test]
+    fn a_message_is_read_when_claude_works_on_with_it() {
+        let says =
+            |block: &str| format!(r#"{{"type":"assistant","message":{{"content":[{block}]}}}}"#);
+        let tool = says(r#"{"type":"tool_use","id":"t","name":"Edit","input":{}}"#);
+        let thinks = says(r#"{"type":"thinking","thinking":"..."}"#);
+        let mut t = Turns::default();
+        t.prompt();
+        t.on_line(replay());
+        t.sent(vec!["m1".into()]);
+        // Sent, but Claude doesn't have it yet.
+        assert_eq!(t.on_line(&tool), Heard::Nothing);
+        t.on_line(replay());
+        assert_eq!(t.on_line(&thinks), Heard::Nothing);
+        assert_eq!(t.on_line(&tool), Heard::Read(vec!["m1".into()]));
+        assert_eq!(t.on_line(&tool), Heard::Nothing);
+        assert_eq!(
+            t.on_line(&says(r#"{"type":"text","text":"Done."}"#)),
+            Heard::Reply(vec!["m1".into()], "Done.".into(), vec![])
+        );
     }
 
     const CUT: &str = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_tools"}"#;

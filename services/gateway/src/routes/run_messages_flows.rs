@@ -140,14 +140,19 @@ async fn a_working_runs_cloud_worker_reads_the_message_at_its_next_turn_and_its_
         Duration::ZERO,
     ));
     let allowance = Arc::new(common::usage::RunAllowance::new(10.0).for_run(RUN));
+    let said_of = || async {
+        let c = super::run_messages::conversation(&w.state, TEAM, RUN, None);
+        c.await.unwrap().messages.remove(0)
+    };
     let note = common::usage::with_run_allowance(allowance, async {
         steer::with_watch(watch, async {
-            let note = steer::check().await;
-            assert!(steer::check().await.is_none(), "read once");
-            steer::replied(
-                "I'll leave the migration alone and use parse_postcode. Next, the form.",
-            )
-            .await;
+            let mut given = steer::Given::default();
+            let note = given.check().await;
+            // In front of its agent, which hasn't answered yet.
+            assert!(!said_of().await.was_read());
+            assert!(given.check().await.is_none(), "read once");
+            let words = "I'll leave the migration alone and use parse_postcode. Next, the form.";
+            given.replied(words, true).await;
             note
         })
         .await
@@ -159,7 +164,7 @@ async fn a_working_runs_cloud_worker_reads_the_message_at_its_next_turn_and_its_
 
     let m = &w.messages(RUN).await[0];
     assert_eq!(m.picked_by, "cloud");
-    assert!(!m.picked_at.is_empty());
+    assert!(!m.picked_at.is_empty() && !m.read_at.is_empty());
     assert_eq!(
         m.reply,
         "I'll leave the migration alone and use parse_postcode."
@@ -192,6 +197,207 @@ async fn a_working_runs_cloud_worker_reads_the_message_at_its_next_turn_and_its_
         .unwrap();
     assert!(c.working);
     assert_eq!(c.messages[0].reply, m.reply);
+}
+
+/// The run's last loop took the message and its call failed: the message
+/// waits on the run again, and what an agent read stays read.
+#[tokio::test]
+async fn a_message_the_last_loop_took_and_never_read_waits_again() {
+    let w = World::with_run(&[("status", json!("running"))]).await;
+    let looks = |words: &'static str| {
+        let watch = Arc::new(steer::Watch::every(
+            Arc::new(steer::RunInbox {
+                dynamo: w.state.dynamo.clone(),
+                table: w.state.config.runs_table_name.clone(),
+                team: TEAM.to_string(),
+            }),
+            Duration::ZERO,
+        ));
+        let allowance = Arc::new(common::usage::RunAllowance::new(10.0).for_run(RUN));
+        common::usage::with_run_allowance(
+            allowance,
+            steer::with_watch(watch, async move {
+                let mut given = steer::Given::default();
+                let note = given.check().await;
+                given.replied(words, false).await;
+                note.is_some()
+            }),
+        )
+    };
+    w.say("member", SAID).await.unwrap();
+    // No turn came after it.
+    assert!(looks("").await);
+    let m = &w.messages(RUN).await[0];
+    assert!(m.waiting() && m.picked_by.is_empty(), "{m:?}");
+    // The next work of the run gets it, and reads it.
+    assert!(looks("I'll use the helper.").await);
+    let m = &w.messages(RUN).await[0];
+    assert_eq!(m.picked_by, "cloud");
+    assert!(m.was_read() && !m.picked_at.is_empty(), "{m:?}");
+    // One that was read isn't given back.
+    let table = &w.state.config.runs_table_name;
+    let ids = [m.id.clone()];
+    steer::give_back(&w.state.dynamo, table, TEAM, RUN, &ids).await;
+    assert!(!w.messages(RUN).await[0].waiting());
+}
+
+/// The message is on the run, its round isn't known to have begun, and the
+/// run works: the sender hears that, keeps its key, and nothing starts.
+#[tokio::test]
+async fn a_message_that_never_began_isnt_called_had_while_the_run_works() {
+    for route in [steer::Route::FixRound, steer::Route::Retry] {
+        let w = World::with_run(&[
+            ("status", json!("running")),
+            ("pr_number", json!(318)),
+            ("updated_at", json!(chrono::Utc::now().to_rfc3339())),
+        ])
+        .await;
+        let c = w.claims_as("member");
+        let mut m = steer::Message::new(&c.sub, "", Source::Cli, SAID, route);
+        m.key = "k1".into();
+        let table = &w.state.config.runs_table_name;
+        let kept = steer::append(&w.state.dynamo, table, TEAM, RUN, &m).await;
+        kept.unwrap_or_else(|_| panic!("not kept"));
+        let again = super::run_messages::say_once(&w.state, &c, RUN, SAID, Source::Cli, "k1");
+        let refused = again.await.err().map(|(s, _)| s);
+        assert_eq!(refused, Some(StatusCode::SERVICE_UNAVAILABLE));
+        let all = w.messages(RUN).await;
+        assert_eq!((all.len(), all[0].route.as_str()), (1, route.as_str()));
+        assert!(all[0].unstarted() && w.sent().is_empty());
+    }
+}
+
+/// Nobody's run is put back while a person has it.
+#[tokio::test]
+async fn a_run_a_person_took_meanwhile_isnt_put_back() {
+    let at = "2026-12-27T15:00:00Z";
+    for (local, status) in [("taken_over", "running"), ("", "failed")] {
+        let w = World::with_run(&[
+            ("status", json!("running")),
+            ("updated_at", json!(at)),
+            ("local_state", json!(local)),
+        ])
+        .await;
+        let was = [("status", "failed"), ("current_pass", "implement")];
+        let was = was.map(|(k, v)| (k.to_string(), AttributeValue::S(v.into())));
+        super::run_messages::put_back(&w.state, TEAM, RUN, &was.into(), at).await;
+        assert_eq!(w.field(RUN, "status").await, status, "{local}");
+    }
+}
+
+/// A program that heard nothing sends it again with the same key.
+#[tokio::test]
+async fn a_message_sent_again_is_kept_once_and_starts_one_round() {
+    use super::run_messages::say_once;
+    let w = World::with_run(&[
+        ("status", json!("completed")),
+        ("pr_number", json!(318)),
+        ("repo", json!("larkspur/checkout")),
+        ("installation_id", json!(7)),
+    ])
+    .await;
+    let c = w.claims_as("member");
+    let say = |text: &'static str, key: &'static str| {
+        let (w, c) = (&w, &c);
+        async move {
+            say_once(&w.state, c, RUN, text, Source::Cli, key)
+                .await
+                .unwrap_or_else(|(s, v)| panic!("{s} {}", v.0))
+        }
+    };
+    let first = say(SAID, "k1").await;
+    let again = say(SAID, "k1").await;
+    assert_eq!(first.message.id, again.message.id);
+    assert!(again.said.contains("already"), "{}", again.said);
+    assert!(first.message.key.is_empty() && again.message.key.is_empty());
+    assert_eq!((w.messages(RUN).await.len(), w.sent().len()), (1, 1));
+    // The same words with another key, or without one, are a new message.
+    say(SAID, "k2").await;
+    say(SAID, "").await;
+    say(SAID, "").await;
+    say("Something else", "k1").await;
+    assert_eq!(w.messages(RUN).await.len(), 5);
+}
+
+/// The run has it, but its round never started: sent again, it starts, with
+/// the message that is there.
+#[tokio::test]
+async fn a_message_kept_without_its_round_starts_it_when_sent_again() {
+    let w = World::with_run(&[
+        ("status", json!("completed")),
+        ("pr_number", json!(318)),
+        ("repo", json!("larkspur/checkout")),
+        ("installation_id", json!(7)),
+    ])
+    .await;
+    let c = w.claims_as("member");
+    let mut m = steer::Message::new(&c.sub, "", Source::Cli, SAID, steer::Route::FixRound);
+    m.key = "k1".into();
+    let table = &w.state.config.runs_table_name;
+    let kept = steer::append(&w.state.dynamo, table, TEAM, RUN, &m).await;
+    kept.unwrap_or_else(|_| panic!("not kept"));
+    let said = super::run_messages::say_once(&w.state, &c, RUN, SAID, Source::Cli, "k1").await;
+    let said = said.unwrap_or_else(|(s, v)| panic!("{s} {}", v.0));
+    assert_eq!(said.message.id, m.id);
+    assert!(said.said.contains("starts a round"), "{}", said.said);
+    assert_eq!((w.messages(RUN).await.len(), w.sent().len()), (1, 1));
+}
+
+/// The run ended before its agent took the message: sent again, it starts
+/// one round, and once more nothing.
+#[tokio::test]
+async fn a_message_nobody_took_before_the_run_ended_starts_one_round_when_sent_again() {
+    for (pr, route) in [(318, "fix_round"), (0, "retry")] {
+        let w = World::with_run(&[
+            ("status", json!("failed")),
+            ("pr_number", json!(pr)),
+            ("installation_id", json!(7)),
+        ])
+        .await;
+        let c = w.claims_as("member");
+        let mut m = steer::Message::new(&c.sub, "", Source::Cli, SAID, steer::Route::Live);
+        m.key = "k1".into();
+        let table = &w.state.config.runs_table_name;
+        let kept = steer::append(&w.state.dynamo, table, TEAM, RUN, &m).await;
+        kept.unwrap_or_else(|_| panic!("not kept"));
+        for n in 0..3 {
+            let said =
+                super::run_messages::say_once(&w.state, &c, RUN, SAID, Source::Cli, "k1").await;
+            let said = said.unwrap_or_else(|(s, v)| panic!("{s} {}", v.0));
+            assert_eq!((&said.message.id, said.route.as_str()), (&m.id, route));
+            assert_eq!(said.said.contains("already"), n > 0, "{}", said.said);
+            assert_eq!((w.messages(RUN).await.len(), w.sent().len()), (1, 1));
+        }
+        assert_eq!(w.messages(RUN).await[0].route, route);
+    }
+}
+
+/// A round the queue refused leaves the run as it was, so that the next try
+/// starts it.
+#[tokio::test]
+async fn a_round_that_was_not_queued_leaves_the_run_as_it_was() {
+    let w = World::with_run(&[
+        ("status", json!("failed")),
+        ("pr_number", json!(318)),
+        ("installation_id", json!(7)),
+        ("error_message", json!("The build broke.")),
+    ])
+    .await;
+    let c = w.claims_as("member");
+    let say = || super::run_messages::say_once(&w.state, &c, RUN, SAID, Source::Cli, "k1");
+    w.f.store.fail_sends();
+    let refused = say().await.err().map(|(s, _)| s);
+    assert_eq!(refused, Some(StatusCode::INTERNAL_SERVER_ERROR));
+    assert_eq!(w.field(RUN, "status").await, "failed");
+    assert_eq!(w.field(RUN, "current_pass").await, "implement");
+    assert_eq!(w.field(RUN, "error_message").await, "The build broke.");
+    let listed = w.field(RUN, "status_run_id").await;
+    let as_it_was = common::run_ending::restored_sri("failed", RUN);
+    assert_eq!(Ok(&listed), as_it_was.as_s());
+    w.f.store.works_again();
+    let said = say().await.unwrap_or_else(|(s, v)| panic!("{s} {}", v.0));
+    assert!(said.said.contains("starts a round"), "{}", said.said);
+    assert_eq!((w.messages(RUN).await.len(), w.sent().len()), (1, 1));
 }
 
 #[tokio::test]

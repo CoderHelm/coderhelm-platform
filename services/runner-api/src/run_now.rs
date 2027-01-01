@@ -22,6 +22,8 @@ pub const CANCEL: &str = "cancel";
 /// Only on the machine that works on the run.
 pub const INTERRUPT: &str = "interrupt";
 pub const CONTINUE: &str = "continue";
+/// Claude waits there for a yes or a no to a permission.
+pub const ALLOW: &str = "allow";
 
 /// Tokens the agent that works now holds in its context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -90,7 +92,8 @@ pub struct RunNow {
     #[cfg_attr(feature = "openapi", schema(example = 7))]
     pub tasks_total: Option<u32>,
     /// What the person who asks may do with it now: `say`, `answer`,
-    /// `retry`, `cancel`. What isn't here would be refused.
+    /// `retry`, `cancel`. What isn't here would be refused. A machine's own
+    /// runs also have `interrupt`, `continue` and `allow` in its commands.
     #[cfg_attr(feature = "openapi", schema(example = json!(["say", "cancel"])))]
     pub can: Vec<String>,
 }
