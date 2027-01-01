@@ -253,17 +253,17 @@ async fn pushed(
     repo: &str,
     base_sha: &str,
     branch: &str,
-) -> (Vec<run_round::Pushed>, Vec<String>) {
+) -> Option<(Vec<run_round::Pushed>, Vec<String>)> {
     if base_sha.is_empty() {
-        return (Vec::new(), Vec::new());
+        return None;
     }
     match github.get_diff(owner, repo, base_sha, branch).await {
-        Ok(compare) => run_round::pushed_from_compare(&compare),
+        Ok(compare) => Some(run_round::pushed_from_compare(&compare)),
         // No WIP branch: the round saved nothing.
-        Err(e) if crate::clients::github::is_not_found(&*e) => (Vec::new(), Vec::new()),
+        Err(e) if crate::clients::github::is_not_found(&*e) => Some(Default::default()),
         Err(e) => {
             warn!(error = %e, "Could not read what the round pushed");
-            (Vec::new(), Vec::new())
+            None
         }
     }
 }
@@ -298,20 +298,21 @@ pub(crate) async fn finish_incomplete(
     } else {
         round.wip_branch.as_str()
     };
-    let (commits, files) = pushed(pr.github, pr.owner, pr.repo, &round.base_sha, wip).await;
-    inc.pushed = commits;
-    inc.files = files;
+    let saved = pushed(pr.github, pr.owner, pr.repo, &round.base_sha, wip).await;
+    let unread = saved.is_none();
+    (inc.pushed, inc.files) = saved.unwrap_or_default();
+    let note = if unread {
+        format!("What it saved is kept on branch `{wip}`.")
+    } else {
+        run_round::pushed_note(&inc.pushed, &inc.files, wip)
+    };
     // The caller completes the run (with its usage) and says so.
     write_incomplete(state, team_id, run_id, &inc).await;
     super::add_progress_note(
         state,
         team_id,
         run_id,
-        &format!(
-            "{} {}",
-            inc.status_line(),
-            run_round::pushed_note(&inc.pushed, &inc.files, wip)
-        ),
+        &format!("{} {note}", inc.status_line()),
     )
     .await;
     warn!(
@@ -353,10 +354,8 @@ pub(crate) async fn stop_landing(
             // Nothing is left on a WIP branch: the work is on the pull
             // request.
             inc.wip_branch = String::new();
-            let (commits, changed) =
-                pushed(pr.github, pr.owner, pr.repo, &round.base_sha, pr.branch).await;
-            inc.pushed = commits;
-            inc.files = changed;
+            let landed = pushed(pr.github, pr.owner, pr.repo, &round.base_sha, pr.branch).await;
+            (inc.pushed, inc.files) = landed.unwrap_or_default();
             write_incomplete(state, team_id, run_id, &inc).await;
             super::add_progress_note(
                 state,
@@ -743,10 +742,77 @@ pub(crate) async fn open_wip(
     let wip = run_round::wip_branch(pr.branch);
     // A leftover WIP branch has no pull request, so this resets it to the
     // pull request's head. One with a machine's work goes first: it has its
-    // person's commits, and such a branch is never reset.
+    // person's commits, and such a branch is never reset. Other work that
+    // isn't on the pull request gets a branch of its own before.
     make_room(pr, &wip, &[]).await?;
+    let mut kept = leftover_aside(pr, &wip).await;
+    for secs in super::local_run::land::TRY_AGAIN_SECS {
+        if kept.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(secs)).await;
+        kept = leftover_aside(pr, &wip).await;
+    }
+    kept.map_err(|e| format!("{NO_ROOM}`{wip}` ({e})"))?;
     github.create_branch(owner, repo, &wip, pr.branch).await?;
     Ok(wip)
+}
+
+/// Work of an earlier round on `wip` that isn't on the pull request gets a
+/// branch of its own, and the run names it. `Err`: that can't be told or done
+/// now, and `wip` has to stay.
+async fn leftover_aside(
+    pr: &Pr<'_>,
+    wip: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (github, owner, repo) = (pr.github, pr.owner, pr.repo);
+    if !github.ref_exists(owner, repo, wip).await? {
+        return Ok(());
+    }
+    let head = github.get_ref(owner, repo, wip).await?;
+    let compare = github.get_diff(owner, repo, pr.branch, &head).await?;
+    if !adds_work(&compare) || is_there(pr, &head, &compare).await {
+        return Ok(());
+    }
+    let aside = format!("{wip}-kept-{}", head.get(..7).unwrap_or(&head));
+    // One of that name is there from an earlier try.
+    if !github.new_branch_at(owner, repo, &aside, &head).await?
+        && github.get_ref(owner, repo, &aside).await? != head
+    {
+        return Err(format!("`{aside}` has something else").into());
+    }
+    let line = format!(
+        "An earlier round left work that isn't on the pull request. It is on branch `{aside}` now, as another round begins."
+    );
+    super::add_progress_note(pr.state, pr.run.0, pr.run.1, &line).await;
+    Ok(())
+}
+
+/// Whether every file that `compare` names is on the pull request as it is at
+/// `head`: the work landed, and only its branch was left. When that can't be
+/// read, or GitHub may not have named all of them, it isn't.
+async fn is_there(pr: &Pr<'_>, head: &str, compare: &serde_json::Value) -> bool {
+    let changed = changed_from_compare(compare);
+    if changed.len() >= crate::clients::github::COMPARE_FILES_PAGE {
+        return false;
+    }
+    let (ours, theirs) = (
+        blobs(pr.github, pr.owner, pr.repo, head).await,
+        blobs(pr.github, pr.owner, pr.repo, pr.branch).await,
+    );
+    let (Ok(ours), Ok(theirs)) = (ours, theirs) else {
+        return false;
+    };
+    let at = |files: &[(String, String)], path: &str| {
+        files
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, sha)| sha.clone())
+    };
+    changed
+        .iter()
+        .flat_map(|c| std::iter::once(&c.path).chain(c.previous.iter()))
+        .all(|p| at(&ours, p) == at(&theirs, p))
 }
 
 /// Deletes the round's work branch `wip`: the only way one goes. Work of a
@@ -795,14 +861,20 @@ pub(crate) fn a_fix_goes_first(
     parked && goes_on
 }
 
-/// Whether `wip` has commits that the pull request doesn't. One that can't be
+/// Whether a compare with the pull request has commits that change something.
+fn adds_work(compare: &serde_json::Value) -> bool {
+    let files = compare["files"].as_array();
+    compare["ahead_by"].as_u64() != Some(0) && files.is_none_or(|f| !f.is_empty())
+}
+
+/// Whether `wip` has changes that the pull request doesn't. One that can't be
 /// read may have.
 pub(crate) async fn has_work(pr: &Pr<'_>, wip: &str) -> bool {
     if wip.is_empty() || wip == pr.branch {
         return false;
     }
     match pr.github.get_diff(pr.owner, pr.repo, pr.branch, wip).await {
-        Ok(c) => c["ahead_by"].as_u64() != Some(0),
+        Ok(c) => adds_work(&c),
         Err(e) => !crate::clients::github::is_not_found(&*e),
     }
 }

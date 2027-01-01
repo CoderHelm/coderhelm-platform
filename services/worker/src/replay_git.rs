@@ -445,6 +445,15 @@ impl Git {
         self.refs.insert(name, sha);
     }
 
+    /// What `from` holds comes on `branch` as one commit, and `from` stays.
+    pub fn lands(&mut self, from: &str, branch: &str) {
+        let name = format!("heads/{branch}");
+        let files = self.files(from).cloned().unwrap_or_default();
+        let on = vec![self.refs[&name].clone()];
+        let sha = self.commit_files(files, on, "SHOP-42: Landed", "coderhelm[bot]");
+        self.refs.insert(name, sha);
+    }
+
     /// Who made each commit.
     pub fn authors(&self) -> HashMap<String, (Value, Value)> {
         let of =

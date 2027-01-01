@@ -10362,6 +10362,209 @@ fn a_comment_written_after_the_coder_stays_open() {
     });
 }
 
+impl Replay {
+    /// A comment's round whose first step wrote `file` and ran out of time: its
+    /// next step, whose coder writes nothing.
+    async fn a_step_after(&self, file: (&str, &str)) -> common::messages::FeedbackMessage {
+        use common::run_round::{wip_branch, Kind, Round};
+        let cloud = [("local_follow_choice", text("cloud"))];
+        self.tables()
+            .set_run(TEAM, &self.run, &cloud)
+            .await
+            .unwrap();
+        let branch = self.row()["branch"].as_str().unwrap().to_string();
+        let wip = wip_branch(&branch);
+        let head = at(self, &branch);
+        {
+            let mut g = self.git.lock().unwrap();
+            g.refs.insert(format!("heads/{wip}"), head.clone());
+            g.coderhelm_writes(&wip, file, "SHOP-42: The first step");
+        }
+        let now = chrono::Utc::now();
+        let mut round = Round::start(Kind::Feedback, 1, &head, "Say it shorter.", false, now);
+        round.wip_branch = wip;
+        crate::passes::round::record(&self.state, TEAM, &self.run, &round).await;
+        let mut next = comment_on(self, 2);
+        next.round_attempt = 1;
+        next
+    }
+
+    /// Whether a model read the round's hunks against its comments.
+    fn judged_its_hunks(&self, from: usize) -> bool {
+        let calls = self.calls.lock().unwrap();
+        calls[from..].iter().any(|c| c.asked.contains("[hunk 1]"))
+    }
+}
+
+/// What a comment's round wrote is checked and lands, also when its last step
+/// changes no file.
+#[test]
+fn what_an_earlier_step_wrote_lands() {
+    deep(|| async {
+        let r = Replay::first_round_landed().await;
+        r.has_a_pull_request().await;
+        let path = "src/cart/summary.ts";
+        let next = r.a_step_after((path, SHORTER)).await;
+        let branch = r.row()["branch"].as_str().unwrap().to_string();
+        let wip = common::run_round::wip_branch(&branch);
+        let from = r.called();
+        crate::passes::feedback::run(&r.state, next).await.unwrap();
+        let (row, story) = (r.row(), r.whole_story());
+        assert!(r.judged_its_hunks(from), "{story}");
+        assert_eq!(r.holds(&branch, path).as_deref(), Some(SHORTER), "{story}");
+        assert_eq!(r.holds(&wip, path), None, "{story}");
+        assert_eq!(row["status"], json!("awaiting_ci"), "{story}");
+    });
+}
+
+/// Checks that don't pass hold it: it stays on the round's branch, and the run
+/// says so.
+#[test]
+fn what_an_earlier_step_wrote_is_held_by_its_checks() {
+    deep(|| async {
+        let r = Replay::first_round_landed().await;
+        r.has_a_pull_request().await;
+        let path = "src/cart/total.ts";
+        // Its level changes, and no test says so.
+        let (quiet, loud) = (
+            "console.info(\"The total was rounded up\");\n",
+            "console.error(\"The total was rounded up\");\n",
+        );
+        let branch = r.row()["branch"].as_str().unwrap().to_string();
+        let wip = common::run_round::wip_branch(&branch);
+        r.git
+            .lock()
+            .unwrap()
+            .coderhelm_writes(&branch, (path, quiet), "SHOP-42: Total");
+        let next = r.a_step_after((path, loud)).await;
+        crate::passes::feedback::run(&r.state, next).await.unwrap();
+        let (row, story) = (r.row(), r.whole_story());
+        assert_eq!(r.holds(&branch, path).as_deref(), Some(quiet), "{story}");
+        assert_eq!(r.holds(&wip, path).as_deref(), Some(loud), "{story}");
+        let left = &row["round_incomplete"];
+        assert_eq!(left["held"], json!(true), "{row:#}");
+        assert_eq!(left["wip_branch"], json!(wip), "{row:#}");
+        let why = left["reason"].to_string();
+        assert!(why.contains("no test asserting"), "{why}");
+    });
+}
+
+/// The same of planned work that the comment took up: it lands, and nothing of
+/// it is left on a branch. Work that is still on the round's branch is the
+/// person's to go on with first, and the round for the planned work waits.
+#[test]
+fn planned_work_waits_for_the_work_of_an_earlier_step() {
+    use crate::passes::{proof, round, token_room};
+    use common::run_round::{Round, TookUp, Tried};
+    deep(|| async {
+        for lands in [true, false] {
+            let r = Replay::on_its_pull_request().await;
+            let (path, half) = ("src/cart/half.ts", "export const half = 1;\n");
+            let next = r.a_step_after((path, half)).await;
+            let branch = r.row()["branch"].as_str().unwrap().to_string();
+            let wip = common::run_round::wip_branch(&branch);
+            let item = token_room::run_item(&r.state, TEAM, &r.run).await.unwrap();
+            let mut first = Round::from_item(&item).unwrap();
+            first.took_up = TookUp {
+                planned: Some(Tried {
+                    number: 2,
+                    stalled: 0,
+                }),
+                ..Default::default()
+            };
+            if !lands {
+                // It was there before the round began.
+                first.base_sha = at(&r, &wip);
+            }
+            round::record(&r.state, TEAM, &r.run, &first).await;
+            Box::pin(crate::passes::feedback::run(&r.state, next))
+                .await
+                .unwrap();
+            let (row, story) = (r.row(), r.whole_story());
+            let on = if lands { &branch } else { &wip };
+            assert_eq!(r.holds(on, path).as_deref(), Some(half), "{story}");
+            let status = if lands { "awaiting_ci" } else { "completed" };
+            assert_eq!(row["status"], json!(status), "{story}");
+            let owed = proof::is_owed(&r.state, TEAM, &r.run).await;
+            assert_eq!(owed, !lands, "{row:#}");
+            let left = r.branches().len();
+            assert_eq!(left, if lands { 1 } else { 2 }, "{:?}", r.branches());
+        }
+    });
+}
+
+/// Another round begins on the branch an earlier one left. Its work gets a
+/// branch of its own, unless it is on the pull request already. While that
+/// branch can't be made, nothing begins.
+#[test]
+fn work_an_earlier_round_left_gets_its_own_branch() {
+    use crate::passes::round;
+    deep(|| async {
+        for way in ["left", "landed", "refused"] {
+            let r = Replay::on_its_pull_request().await;
+            let file = ("src/cart/half.ts", "export const half = 1;\n");
+            r.a_step_after(file).await;
+            let branch = r.row()["branch"].as_str().unwrap().to_string();
+            let wip = common::run_round::wip_branch(&branch);
+            let left = at(&r, &wip);
+            {
+                let mut g = r.git.lock().unwrap();
+                match way {
+                    "landed" => g.lands(&wip, &branch),
+                    "refused" => g.refuses = Some("/git/refs"),
+                    _ => {}
+                }
+            }
+            let github = r.github();
+            let pr = r.on_the_pull(&github, &branch);
+            let on = round::open_wip(&pr, "").await.map_err(|e| e.to_string());
+            r.git.lock().unwrap().refuses = None;
+            let story = r.whole_story();
+            if way == "refused" {
+                assert!(on.is_err(), "{story}");
+                assert_eq!(at(&r, &wip), left, "{story}");
+                continue;
+            }
+            assert_eq!(on, Ok(wip.clone()), "{story}");
+            assert_eq!(at(&r, &wip), at(&r, &branch), "{way}: {story}");
+            let aside = format!("{wip}-kept-{}", &left[..7]);
+            let kept = way == "left";
+            let there = r.holds(&aside, file.0);
+            assert_eq!(there.as_deref(), kept.then_some(file.1), "{way}: {story}");
+            assert_eq!(story.contains(&aside), kept, "{way}: {story}");
+        }
+    });
+}
+
+/// A round whose branch can't be read isn't done: the run says that it is
+/// unfinished, and on which branch its work is.
+#[test]
+fn a_round_that_cannot_be_read_is_unfinished() {
+    deep(|| async {
+        let r = Replay::first_round_landed().await;
+        r.has_a_pull_request().await;
+        let path = "src/cart/summary.ts";
+        let next = r.a_step_after((path, SHORTER)).await;
+        let branch = r.row()["branch"].as_str().unwrap().to_string();
+        let wip = common::run_round::wip_branch(&branch);
+        let compared: &'static str = format!("...{wip}").leak();
+        r.git.lock().unwrap().refuses = Some(compared);
+        crate::passes::feedback::run(&r.state, next).await.unwrap();
+        r.git.lock().unwrap().refuses = None;
+        let (row, story) = (r.row(), r.whole_story());
+        assert_ne!(r.holds(&branch, path).as_deref(), Some(SHORTER), "{story}");
+        assert_eq!(r.holds(&wip, path).as_deref(), Some(SHORTER), "{story}");
+        let left = &row["round_incomplete"];
+        assert_eq!(left["wip_branch"], json!(wip), "{row:#}");
+        let why = left["reason"].to_string();
+        assert!(why.contains("couldn't be read from GitHub"), "{why}");
+        let notes = row["progress_notes"].to_string();
+        let kept = format!("What it saved is kept on branch `{wip}`");
+        assert!(notes.contains(&kept), "{notes}");
+        assert!(!notes.contains("It saved no work"), "{notes}");
+    });
+}
+
 /// When the run's messages can't be read, nobody can say whether a text quotes
 /// one: GitHub gets CoderHelm's own sentence.
 #[test]

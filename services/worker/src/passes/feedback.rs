@@ -1519,9 +1519,25 @@ Rules:
     let mut evidence_lines: Vec<String> = Vec::new();
     let mut dismissed: Vec<String> = Vec::new();
     let mut commit_subject = String::new();
+    let load = || {
+        super::review_fix::load_wip(
+            &github,
+            &msg.repo_owner,
+            &msg.repo_name,
+            &feedback_round.base_sha,
+            &feedback_round.wip_branch,
+        )
+    };
+    // A later step of the round answers for what the steps before it wrote,
+    // also when it changes no file itself.
     let mut wrote = *executor.files_modified.lock().unwrap();
-    if checks_only {
-        wrote |= super::round::has_work(&land_pr, &feedback_round.wip_branch).await;
+    let mut on_its_branch = super::review_fix::staged::Staged::new();
+    if wrote || held_work.is_some() || msg.round_attempt > 0 {
+        on_its_branch = match load().await {
+            Ok(staged) => staged,
+            Err(why) => return left_unread(state, &msg, &land_pr, &feedback_round, &why).await,
+        };
+        wrote |= !on_its_branch.is_empty();
     }
     // A round that changed nothing because AWS refused a read it needs (the
     // stop judge says so; an answered comment needs none) says on the run
@@ -1553,16 +1569,7 @@ Rules:
     }
     // Resumed work is checked and landed even when nothing was missing.
     if wrote || held_work.is_some() {
-        let load = || {
-            super::review_fix::load_wip(
-                &github,
-                &msg.repo_owner,
-                &msg.repo_name,
-                &feedback_round.base_sha,
-                &feedback_round.wip_branch,
-            )
-        };
-        let staged = load().await;
+        let staged = on_its_branch;
         let loaded = staged.changes();
         let first = super::review_fix::check(&checks_round, &staged, &mut usage, false).await;
         super::review_fix::write_back(
@@ -1625,7 +1632,12 @@ Rules:
                         .filter(|l| l.starts_with("Scope: took out"))
                         .cloned(),
                 );
-                let staged = load().await;
+                let staged = match load().await {
+                    Ok(staged) => staged,
+                    Err(why) => {
+                        return left_unread(state, &msg, &land_pr, &feedback_round, &why).await
+                    }
+                };
                 let loaded = staged.changes();
                 let last = super::review_fix::check(&checks_round, &staged, &mut usage, true).await;
                 super::review_fix::write_back(
@@ -2232,9 +2244,12 @@ Rules:
         }
     }
     // So does a run that still owes a round for planned work: the resume starts
-    // it. Changes that are held wait for the person, and it for them.
+    // it. Changes that are held wait for the person, and it for them. So does
+    // other work that is still on the round's branch.
     let goes_on = code_pushed
-        || (held.is_empty() && super::proof::is_owed(state, &msg.team_id, &msg.run_id).await);
+        || (held.is_empty()
+            && super::proof::is_owed(state, &msg.team_id, &msg.run_id).await
+            && !super::round::has_work(&land_pr, &feedback_round.wip_branch).await);
     let final_status = if goes_on { "awaiting_ci" } else { "completed" };
 
     // A terminal completion must leave the PR ready for review. Every other
@@ -5387,6 +5402,25 @@ const CUT_ACCOUNT: &str = "The changes for these comments are in the commit push
 pub(crate) const PLAIN_ACCOUNT: &str =
     "This round is over. Anything it changed is in the commits of this \
                              pull request.";
+
+/// What the round wrote can't be read, so nothing of it is checked or landed:
+/// it ends unfinished, and its branch keeps the work.
+async fn left_unread(
+    state: &WorkerState,
+    msg: &FeedbackMessage,
+    pr: &super::round::Pr<'_>,
+    round: &common::run_round::Round,
+    why: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (team, run_id) = (&msg.team_id, &msg.run_id);
+    let why = format!(
+        "its changes on branch `{}` couldn't be read from GitHub ({why})",
+        round.wip_branch
+    );
+    super::round::finish_incomplete(state, team, run_id, pr, round, &why).await;
+    super::webhooks::emit_run(state, team, run_id, "completed").await;
+    Ok(())
+}
 
 /// A comment addressed to the person who asked, when one did.
 /// Work an earlier round left held or unfinished on the run's pull request
