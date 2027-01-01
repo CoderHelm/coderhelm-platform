@@ -1607,7 +1607,7 @@ mod explore_guard;
 pub mod feature;
 pub mod feedback;
 pub mod file_claims;
-mod finish_planned;
+pub(crate) mod finish_planned;
 pub mod fix_location;
 pub(crate) mod flaky;
 pub mod followup_dedupe;
@@ -1808,7 +1808,7 @@ pub mod run_notice;
 pub mod run_stop;
 pub mod run_wake;
 pub(crate) mod scope_ledger;
-mod security;
+pub(crate) mod security;
 pub mod security_fixes;
 #[cfg(test)]
 mod selfhost_links;

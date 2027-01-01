@@ -148,6 +148,8 @@ const UNREAD: &str = "(can't be read)";
 const CHANGE: &str = "(a change)";
 /// In a change the model's stand-in judges as lacking planned work.
 const LACKS: &str = "(the note is left out)";
+/// In what a coder is asked; after it the security check finds nothing more.
+const MENDED: &str = "(and it is mended)";
 /// In a message the model's stand-in reads as saying only how to build it.
 const HOW: &str = "(only how)";
 
@@ -188,6 +190,15 @@ async fn model(key: &str) -> (Arc<Mutex<Vec<Call>>>, Arc<Mutex<String>>, Coder) 
             }
             "proof" if req["messages"].to_string().contains(LACKS) => {
                 json!({"findings": [not_built()]}).to_string()
+            }
+            _ if req["system"].to_string().contains("security audit agent")
+                && kept
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c.asked.contains(MENDED)) =>
+            {
+                "SECURITY_PASS".to_string()
             }
             // A model that answers nothing anyone can read.
             _ if req["messages"].to_string().contains(UNREAD) => "nothing".to_string(),
@@ -9665,6 +9676,100 @@ fn a_comment_takes_up_a_round_that_wrote_nothing() {
                 .any(|c| asks.iter().all(|a| c.asked.contains(a)));
             assert!(all, "{kind:?}: {story}");
         }
+    });
+}
+
+impl Replay {
+    /// The run ended with `first` unfinished and nothing written; the cloud
+    /// has its rounds.
+    async fn left_unfinished(&self, first: &common::run_round::Round) {
+        let inc = common::run_round::Incomplete::of(first, "its time was over", "");
+        let sets = [
+            ("local_follow_choice", text("cloud")),
+            ("status", text("completed")),
+            ("round_incomplete", inc.to_attr()),
+        ];
+        let t = self.tables();
+        t.set_run(TEAM, &self.run, &sets).await.unwrap();
+    }
+}
+
+/// A comment's round that took a security fix up ends with the security
+/// check, and the security items go once it passes.
+#[test]
+fn a_security_fix_a_comment_took_up_is_checked() {
+    use crate::passes::{feedback, proof, security};
+    use common::run_round::{Kind, Round};
+    deep(|| async {
+        for kind in [Kind::SecurityFix, Kind::ReviewFix] {
+            let r = Replay::on_its_pull_request().await;
+            let found = security::Verdict::Findings("### HIGH: The note isn't escaped".into());
+            {
+                let mut g = r.git.lock().unwrap();
+                let pull = g.pull.as_mut().unwrap();
+                let items = security::open_items(&found, true);
+                pull.body = proof::with_security_items(&pull.body, &items).unwrap();
+                pull.draft = true;
+            }
+            assert!(proof::holds_security_items(&r.description()));
+            let ask = format!("Escape the note {MENDED}.");
+            r.left_unfinished(&Round::start(kind, 1, "", &ask, true, chrono::Utc::now()))
+                .await;
+            let from = r.called();
+            let comment = comment_on(&r, 2);
+            Box::pin(feedback::run(&r.state, comment)).await.unwrap();
+            let story = r.whole_story();
+            assert!(r.was_asked(from, MENDED), "{story}");
+            let checked = kind == Kind::SecurityFix;
+            let asked = r.was_asked(from, "Review the diff for security vulnerabilities");
+            assert_eq!(asked, checked, "{kind:?}: {story}");
+            let open = proof::holds_security_items(&r.description());
+            assert_eq!(open, !checked, "{kind:?}: {}", r.description());
+        }
+    });
+}
+
+/// Planned work that a comment's round took up without a push gets its round
+/// again, which counts on from the last one: one more that writes nothing
+/// stops the work.
+#[test]
+fn planned_work_a_comment_took_up_is_owed_again() {
+    use crate::passes::{feedback, finish_planned, proof};
+    use common::run_round::{Kind, Round};
+    deep(|| async {
+        let r = Replay::on_its_pull_request().await;
+        let head = r.git.lock().unwrap().head();
+        r.lists_planned_work(&head).await;
+        let verdict = proof::PlannedVerdict {
+            head: head.clone(),
+            repo: "fernway/shop".into(),
+            left: vec![not_built()],
+        };
+        proof::save_planned(&r.state, TEAM, &r.run, &verdict).await;
+        let items = vec![not_built().detail];
+        let ask = finish_planned::round_feedback(&items);
+        let mut first = Round::start(Kind::PlannedWork, 2, "", &ask, false, chrono::Utc::now());
+        first.stalled = 1;
+        r.left_unfinished(&first).await;
+        let from = r.called();
+        let comment = comment_on(&r, 2);
+        Box::pin(feedback::run(&r.state, comment)).await.unwrap();
+        let (row, story) = (r.row(), r.whole_story());
+        assert!(r.was_asked(from, "is not built."), "{story}");
+        assert_eq!(row["status"], json!("awaiting_ci"), "{story}");
+        assert_eq!(row["planned_owed"], json!("listed"), "{row:#}");
+        r.looks_again().await;
+        let row = r.row();
+        let round = &row["round"];
+        assert_eq!(round["kind"], json!("planned_work"), "{row:#}");
+        assert_eq!(round["number"], json!(3), "{row:#}");
+        assert_eq!(round["stalled"], json!(1), "{row:#}");
+        assert!(row["planned_owed"].is_null(), "{row:#}");
+        assert!(row["planned_tried"].is_null(), "{row:#}");
+        (first.number, first.stalled) = (3, 1);
+        let ran = finish_planned::Ran::Finished { files: 0 };
+        let next = finish_planned::next(&items, None, &ran, &[], &first);
+        assert!(matches!(next, finish_planned::Next::Stop(_)), "{next:?}");
     });
 }
 

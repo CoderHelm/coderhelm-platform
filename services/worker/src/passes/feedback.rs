@@ -208,6 +208,8 @@ pub async fn run(
 
     // When the unfinished round ended whose request this one takes up.
     let mut takes_up_unfinished = None;
+    // What the rounds were for that this one takes up.
+    let mut took_up = common::run_round::TookUp::default();
     // Work an earlier round left held or unfinished on this pull request
     // comes first (common::held_work): this round continues on its WIP
     // branch, checks it again with the current setup and lands it. What it
@@ -223,12 +225,14 @@ pub async fn run(
         info!(run_id = %msg.run_id, wip_branch = %w.wip_branch, held = w.held, "Resuming the round's outstanding work first");
         msg.review_body = w.round_body(&msg.review_body);
         also_asked(&mut msg.asked, &w.asked);
+        took_up = w.took_up;
         super::local_run::sent_work::taken_up(state, &msg.team_id, &msg.run_id, &w.wip_branch)
             .await;
     } else if let Some(left) = ask_left_on_the_run(state, &msg).await {
         // This round takes its place on the run.
         msg.review_body = still_to_do(&left.ask, &msg.review_body);
         also_asked(&mut msg.asked, &left.asked);
+        took_up = left.took_up;
         takes_up_unfinished = left.unfinished_at;
     }
 
@@ -1206,7 +1210,9 @@ Rules:
         if let Some(p) = prior.as_ref() {
             r.last_head = p.last_head.clone();
             r.idle = p.idle;
+            took_up = p.took_up;
         }
+        r.took_up = took_up;
         r
     };
     // A fresh round may run on the assignee's machine
@@ -2206,6 +2212,24 @@ Rules:
             super::CiOutcome::FixCommitted,
         )
         .await;
+    }
+    // What it took up ends as the round it was asked of would have. Held
+    // changes keep it on the record with them.
+    if held.is_empty() {
+        let (team, run_id) = (&msg.team_id, &msg.run_id);
+        if took_up.security {
+            let installation = msg.installation_id;
+            Box::pin(super::resume::check_security_again(
+                state,
+                team,
+                run_id,
+                installation,
+            ))
+            .await;
+        }
+        if let Some(tried) = took_up.planned.filter(|_| !fix_pushed) {
+            super::proof::owe_again(state, team, run_id, &tried).await;
+        }
     }
     // So does a run that still owes a round for planned work: the resume starts
     // it. Changes that are held wait for the person, and it for them.
@@ -5228,6 +5252,8 @@ struct Left {
     asked: Vec<String>,
     /// When the round ended that didn't finish; None for one on the record.
     unfinished_at: Option<String>,
+    /// What the round that takes it up has to see to.
+    took_up: common::run_round::TookUp,
 }
 
 /// What a round without work of its own (`outstanding_work`) was asked: the one
@@ -5253,6 +5279,7 @@ async fn ask_left_on_the_run(state: &WorkerState, msg: &FeedbackMessage) -> Opti
             return None;
         }
         Left {
+            took_up: round.hands_on(),
             ask: round.feedback,
             asked: round.asked,
             unfinished_at: None,
@@ -5263,6 +5290,7 @@ async fn ask_left_on_the_run(state: &WorkerState, msg: &FeedbackMessage) -> Opti
             return None;
         }
         Left {
+            took_up: inc.hands_on(),
             ask: inc.feedback,
             asked: inc.asked,
             unfinished_at: Some(inc.at),

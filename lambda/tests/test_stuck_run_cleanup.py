@@ -212,6 +212,8 @@ class Rounds(unittest.TestCase):
             "base_sha": "abc",
             "held": True,
             "asked": ["m2"],
+            "stalled": 1,
+            "took_up": '{"security":true,"planned":null}',
         }
         run = {"pr_number": 4, "current_pass": "feedback", "round_incomplete": left}
         rec = sweep.incomplete_record(run, "feedback", "2026-10-26T15:00:00+00:00")
@@ -384,6 +386,20 @@ class Landing(unittest.TestCase):
         import time
 
         return int(time.time()) - minutes * 60
+
+    def test_a_refused_upload_is_named_when_its_run_ends(self):
+        said = "CoderHelm refused the work its machine sent"
+        for more in ({"pr_number": 7}, {}):
+            self.sweep_one(local_state="refused", local_landing="", **more)
+            (ended,) = self.updates
+            values = ended["ExpressionAttributeValues"]
+            why = values[":inc"]["reason"] if more else values[":err"]
+            self.assertIn(said, why)
+            self.assertNotIn("time limit", why)
+        # Its round went to the cloud since.
+        self.sweep_one(executor="cloud", local_state="refused", local_landing="", pr_number=7)
+        (ended,) = self.updates
+        self.assertIn("time limit", ended["ExpressionAttributeValues"][":inc"]["reason"])
 
     def test_only_a_run_that_didnt_move_since_it_was_read_is_ended(self):
         self.sweep_one(executor="cloud", local_state="", local_landing="", pr_number=7)

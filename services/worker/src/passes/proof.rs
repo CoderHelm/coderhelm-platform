@@ -1013,6 +1013,9 @@ pub async fn save_unjudged(state: &WorkerState, team_id: &str, run_id: &str, u: 
 pub const OWED_FIELD: &str = "planned_owed";
 pub const OWED_LOOK: &str = "look";
 pub const OWED_LISTED: &str = "listed";
+/// How far the rounds for planned work had come when a comment's round took
+/// the last one up ([`owe_again`]): the owed round goes on counting from it.
+pub const TRIED_FIELD: &str = "planned_tried";
 
 /// Whether the run owes a round for planned work ([`OWED_FIELD`]). Not known
 /// is no: the mark stays for whoever looks next.
@@ -1050,11 +1053,53 @@ pub async fn save_owed(state: &WorkerState, team_id: &str, run_id: &str, owed: O
         Some(o) => write
             .update_expression("SET #o = :o")
             .expression_attribute_values(":o", super::attr_s(o)),
-        None => write.update_expression("REMOVE #o"),
+        None => write
+            .update_expression("REMOVE #o, #t")
+            .expression_attribute_names("#t", TRIED_FIELD),
     };
     if let Err(e) = write.send().await {
         tracing::warn!(run_id, error = %e, "Could not note whether a planned-work round is owed");
     }
+}
+
+/// A comment's round took up the round for the planned work the description
+/// lists, and pushed nothing: the run owes that round again, with its count.
+pub async fn owe_again(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    tried: &common::run_round::Tried,
+) {
+    let write = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", super::attr_s(team_id))
+        .key("run_id", super::attr_s(run_id))
+        .update_expression("SET #o = :o, #t = :t")
+        .expression_attribute_names("#o", OWED_FIELD)
+        .expression_attribute_names("#t", TRIED_FIELD)
+        .expression_attribute_values(":o", super::attr_s(OWED_LISTED))
+        .expression_attribute_values(
+            ":t",
+            super::attr_s(&serde_json::to_string(tried).unwrap_or_default()),
+        )
+        .send()
+        .await;
+    if let Err(e) = write {
+        tracing::warn!(run_id, error = %e, "Could not note that a planned-work round is owed again");
+    }
+}
+
+/// What [`owe_again`] kept on the run, if anything.
+pub async fn tried(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+) -> Option<common::run_round::Tried> {
+    let item = super::token_room::run_item(state, team_id, run_id).await;
+    let item = item.ok()?;
+    serde_json::from_str(item.get(TRIED_FIELD)?.as_s().ok()?).ok()
 }
 
 /// The planned work left on `head`, when a check already judged it there.

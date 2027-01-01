@@ -189,9 +189,9 @@ async fn write_round(
     // A round for planned work is the one a look owed.
     let pays = round.kind == Kind::PlannedWork;
     let expr = match (first, pays) {
-        (true, true) => "SET #round = :r, updated_at = :t REMOVE #inc, #owed",
+        (true, true) => "SET #round = :r, updated_at = :t REMOVE #inc, #owed, #tried",
         (true, false) => "SET #round = :r, updated_at = :t REMOVE #inc",
-        (false, true) => "SET #round = :r, updated_at = :t REMOVE #owed",
+        (false, true) => "SET #round = :r, updated_at = :t REMOVE #owed, #tried",
         (false, false) => "SET #round = :r, updated_at = :t",
     };
     let not_ended = common::run_status::not_ended("#s");
@@ -217,7 +217,9 @@ async fn write_round(
         req = req.expression_attribute_names("#inc", run_round::INCOMPLETE_FIELD);
     }
     if pays {
-        req = req.expression_attribute_names("#owed", super::proof::OWED_FIELD);
+        req = req
+            .expression_attribute_names("#owed", super::proof::OWED_FIELD)
+            .expression_attribute_names("#tried", super::proof::TRIED_FIELD);
     }
     match req.send().await {
         Ok(_) => true,
@@ -572,6 +574,7 @@ fn left_by(
             had => format!("{had}\n\n{ask}"),
         };
         // A person's comments are what Resume goes on with.
+        inc.took_up = inc.hands_on();
         inc.kind = Some(Kind::Feedback);
         inc.scoped = false;
     }

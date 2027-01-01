@@ -8035,9 +8035,14 @@ async fn start_planned_work(
     }
     let (build, _) =
         super::change_wait::split_planned(state, &ctx.ticket_msg, &msg.run_id, &sorted.build).await;
-    let Some(round) = super::finish_planned::first_round_of(&build, chrono::Utc::now()) else {
+    let Some(mut round) = super::finish_planned::first_round_of(&build, chrono::Utc::now()) else {
         return Ok(Planned::Nothing);
     };
+    // A comment's round took the last one up and pushed nothing: this one is
+    // the next, under the same limits.
+    if let Some(t) = super::proof::tried(state, &msg.team_id, &msg.run_id).await {
+        (round.number, round.stalled) = (t.number.saturating_add(1), t.stalled);
+    }
     if where_none {
         if !super::round::record_where_none(state, &msg.team_id, &msg.run_id, &round).await {
             return Ok(Planned::RoundThere);
@@ -8906,6 +8911,67 @@ async fn after_planned_round(
         }
     }
     Ok(())
+}
+
+/// [`recheck_security`] for a comment's round on the run's pull request that
+/// took a security fix up. Without an answer the items stay, and so does the
+/// draft.
+pub(crate) async fn check_security_again(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    installation_id: u64,
+) {
+    let msg = ResumeMessage {
+        team_id: team_id.to_string(),
+        run_id: run_id.to_string(),
+        installation_id,
+        ..Default::default()
+    };
+    let record = match fresh_run_record(state, &msg).await {
+        Ok(r) => r,
+        Err(e) => {
+            warn!(run_id, error = %e, "The run wasn't read; its security items stay");
+            return;
+        }
+    };
+    let text = |k: &str| {
+        let v = record.get(k).and_then(|v| v.as_s().ok());
+        v.cloned().unwrap_or_default()
+    };
+    let num = |k: &str| {
+        let v = record.get(k).and_then(|v| v.as_n().ok());
+        v.and_then(|n| n.parse::<u64>().ok()).unwrap_or(0)
+    };
+    let (repo_full, branch, url) = (text("repo"), text("branch"), text("pr_url"));
+    let Some((owner, repo)) = repo_full.split_once('/') else {
+        return;
+    };
+    let pr = PrRef {
+        owner,
+        repo,
+        branch: &branch,
+        number: num("pr_number"),
+        url: &url,
+    };
+    let base_branch = Some(text("base_branch")).filter(|b| !b.is_empty());
+    let target = FixTarget {
+        owner,
+        repo,
+        base_branch: base_branch.as_deref().unwrap_or("main"),
+        ticket_id: &text("ticket_id"),
+        title: &text("title"),
+        issue_number: num("issue_number"),
+    };
+    match fix_context(state, &msg, &record, &target).await {
+        Ok(mut ctx) => {
+            recheck_security(state, &msg, &mut ctx, &pr).await;
+            record_usage(state, team_id, run_id, &ctx.usage).await;
+        }
+        Err(e) => {
+            warn!(run_id, error = %e, "The security check couldn't begin; the pull request's security items stay");
+        }
+    }
 }
 
 async fn recheck_security(
