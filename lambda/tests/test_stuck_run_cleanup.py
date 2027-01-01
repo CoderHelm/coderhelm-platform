@@ -385,6 +385,20 @@ class Landing(unittest.TestCase):
 
         return int(time.time()) - minutes * 60
 
+    def test_only_a_run_that_didnt_move_since_it_was_read_is_ended(self):
+        self.sweep_one(executor="cloud", local_state="", local_landing="", pr_number=7)
+        (ended,) = self.updates
+        was = ended["ExpressionAttributeValues"][":was"]
+        self.assertIn("updated_at = :was", ended["ConditionExpression"])
+        self.assertTrue(was)
+        # A run that never said when it moved is ended as one that still doesn't.
+        created = "2026-10-26T10:00:00+00:00"
+        self.sweep_one(
+            executor="cloud", local_state="", local_landing="", updated_at=None, created_at=created
+        )
+        for u in self.updates:
+            self.assertIn("attribute_not_exists(updated_at)", u["ConditionExpression"])
+
     def test_a_move_to_the_cloud_with_work_goes_on(self):
         sent, _ = self.sweep_one(
             executor="cloud", local_state="moved_to_cloud", local_round=2

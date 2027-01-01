@@ -506,8 +506,9 @@ pub(crate) async fn stopped(
 }
 
 /// The unfinished round's request went on with a round that keeps it: the run
-/// no longer says that it waits.
-pub(crate) async fn taken_up(state: &WorkerState, team_id: &str, run_id: &str) {
+/// no longer says that it waits. Only the one that ended `at`: another may
+/// have ended since.
+pub(crate) async fn taken_up(state: &WorkerState, team_id: &str, run_id: &str, at: &str) {
     let gone = state
         .dynamo
         .update_item()
@@ -515,11 +516,16 @@ pub(crate) async fn taken_up(state: &WorkerState, team_id: &str, run_id: &str) {
         .key("team_id", attr_s(team_id))
         .key("run_id", attr_s(run_id))
         .update_expression("REMOVE #inc")
+        .condition_expression("#inc.#at = :at")
         .expression_attribute_names("#inc", run_round::INCOMPLETE_FIELD)
+        .expression_attribute_names("#at", "at")
+        .expression_attribute_values(":at", attr_s(at))
         .send()
         .await;
-    if let Err(e) = gone {
-        warn!(run_id, error = %e, "The unfinished round is still on the run");
+    match gone {
+        Ok(_) => {}
+        Err(e) if common::run_fail::is_condition_failed(&e) => {}
+        Err(e) => warn!(run_id, error = %e, "The unfinished round is still on the run"),
     }
 }
 

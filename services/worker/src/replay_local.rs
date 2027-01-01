@@ -9557,9 +9557,143 @@ fn a_resume_with_nothing_to_do_puts_the_run_back() {
     });
 }
 
-/// Comments that can't be read aren't taken for answered ones.
+/// A machine has a round of the run, or is to get one, or its person has it:
+/// a second Resume with nothing to do leaves it there.
+#[test]
+fn a_second_resume_leaves_a_machines_round_alone() {
+    use crate::passes::{feedback, proof, resume::goes_on_to_planned_work};
+    deep(|| async {
+        for has_it in ["queued", "running", "interrupted", "taken_over"] {
+            let r = Replay::on_its_pull_request().await;
+            let sets = [("executor", text("local")), ("local_state", text(has_it))];
+            r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+            press_resume(&r, "feedback").await.unwrap();
+            let left = |r: &Replay| {
+                let (row, story) = (r.row(), r.whole_story());
+                assert_eq!(row["status"], json!("running"), "{has_it}: {story}");
+                assert_eq!(row["local_state"], json!(has_it), "{story}");
+                assert!(!story.contains("waits for an answer"), "{has_it}: {story}");
+            };
+            left(&r);
+            // The same when the machine came after the run was read.
+            assert!(!feedback::finish_without_change(&r.state, &comment_on(&r, 0)).await);
+            left(&r);
+            proof::save_owed(&r.state, TEAM, &r.run, Some(proof::OWED_LISTED)).await;
+            assert!(!goes_on_to_planned_work(&r.state, TEAM, &r.run, 7).await);
+            left(&r);
+        }
+    });
+}
+
+/// A round that stopped before its first commit goes on with the next comment,
+/// also when that comment's own round stops. One for red checks doesn't, and
+/// nobody is told that it is picked up.
+#[test]
+fn a_comment_takes_up_a_round_that_wrote_nothing() {
+    use crate::passes::{feedback, proof, round};
+    use common::run_round::{wip_branch, Incomplete, Kind, Round};
+    const FIRST: &str = "Escape the note before it is shown.";
+    deep(|| async {
+        for kind in [
+            Kind::SecurityFix,
+            Kind::PlannedWork,
+            Kind::ReviewFix,
+            Kind::Conflict,
+            Kind::CiFix,
+        ] {
+            let r = Replay::on_its_pull_request().await;
+            let (branch, yesterday) = (
+                r.branch_of_its_pull(),
+                chrono::Utc::now() - chrono::Duration::days(1),
+            );
+            let (head, wip) = (at(&r, &branch), wip_branch(&branch));
+            let refs = format!("heads/{wip}");
+            r.git.lock().unwrap().refs.insert(refs, head.clone());
+            let mut first = Round::start(kind, 1, &head, FIRST, true, yesterday);
+            first.wip_branch = wip;
+            let inc = Incomplete::of(&first, "its time was over", "2030-01-02T00:00:00Z");
+            let sets = [
+                ("local_follow_choice", text("cloud")),
+                ("status", text("completed")),
+                ("round_incomplete", inc.to_attr()),
+            ];
+            r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+            if kind == Kind::PlannedWork {
+                proof::save_owed(&r.state, TEAM, &r.run, Some(proof::OWED_LISTED)).await;
+            }
+            let from = r.called();
+            if kind == Kind::CiFix {
+                let mut bare = comment_on(&r, 0);
+                bare.review_body = "@coderhelm".into();
+                Box::pin(feedback::run(&r.state, bare)).await.unwrap();
+                let story = r.whole_story();
+                assert!(!r.was_asked(from, FIRST), "{story}");
+                assert!(!story.contains("Picking up"), "{story}");
+                continue;
+            }
+            let comment = comment_on(&r, 2);
+            r.git.lock().unwrap().refuses = Some("/git/refs");
+            let failed = Box::pin(feedback::run(&r.state, comment.clone())).await;
+            let why = failed.expect_err("no branch for its work").to_string();
+            let (run, left) = (&r.run, Some(&comment));
+            assert!(round::end_unfinished(&r.state, TEAM, run, Kind::Feedback, &why, left).await);
+            r.git.lock().unwrap().refuses = None;
+            let kept = r.row()["round_incomplete"]["feedback"].to_string();
+            assert!(
+                kept.contains(FIRST) && kept.contains("Say it shorter."),
+                "{kept}"
+            );
+            // A round with both that stopped while it worked, and never came again.
+            let left = r.row()["round_incomplete"].clone();
+            let both = left["feedback"].as_str().unwrap();
+            let stopped = Round::start(Kind::Feedback, 0, &head, both, false, yesterday);
+            assert!(round::record(&r.state, TEAM, run, &stopped).await);
+            assert!(r.row()["round_incomplete"].is_null());
+            let from = r.called();
+            let mut next = comment_on(&r, 3);
+            next.review_body = "Name the constant after the cart.".into();
+            Box::pin(feedback::run(&r.state, next)).await.unwrap();
+            let story = r.whole_story();
+            let calls = r.calls.lock().unwrap();
+            let asks = [
+                FIRST,
+                "Say it shorter.",
+                "Name the constant after the cart.",
+            ];
+            let all = calls[from..]
+                .iter()
+                .any(|c| asks.iter().all(|a| c.asked.contains(a)));
+            assert!(all, "{kind:?}: {story}");
+        }
+    });
+}
+
+/// Comments that can't be read aren't taken for answered ones, also when the
+/// round has something else to answer.
 #[test]
 fn a_resume_that_cant_read_the_comments_says_so() {
+    deep(|| async {
+        let r = Replay::on_its_pull_request().await;
+        let sets = [
+            ("local_follow_choice", text("cloud")),
+            (
+                "round_incomplete",
+                common::run_round::Incomplete::of(
+                    &comments_round("", chrono::Utc::now()),
+                    "its time was over",
+                    "",
+                )
+                .to_attr(),
+            ),
+        ];
+        r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+        r.git.lock().unwrap().refuses = Some("/pulls/1/comments?per_page=100&page=1");
+        let from = r.called();
+        press_resume(&r, "feedback").await.unwrap();
+        let story = r.whole_story();
+        assert!(r.was_asked(from, "Say it shorter."), "{story}");
+        assert!(story.contains("pull request couldn't be read"), "{story}");
+    });
     deep(|| async {
         let r = Replay::on_its_pull_request().await;
         r.git.lock().unwrap().refuses = Some("/pulls/1/comments?per_page=100&page=1");

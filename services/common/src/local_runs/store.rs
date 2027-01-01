@@ -86,6 +86,19 @@ fn err(e: impl std::fmt::Display) -> String {
 /// The condition of a write that never moves a run its person took over
 /// (`:taken` is [`TAKEN`]).
 pub const NOT_TAKEN: &str = "(attribute_not_exists(local_state) OR local_state <> :taken)";
+/// The condition of a write that never ends a run while a machine has a round
+/// of it, or is to get one (the values are [`no_machine_values`]). The same as
+/// [`RunRecord::is_with_a_machine`].
+pub const NO_MACHINE: &str = "(attribute_not_exists(executor) OR executor <> :local OR attribute_not_exists(local_state) OR local_state IN (:none, :pushed, :moved))";
+/// The values of [`NO_MACHINE`].
+pub fn no_machine_values() -> [(&'static str, AttributeValue); 4] {
+    [
+        (":local", s(executor_str(Executor::Local))),
+        (":none", s("")),
+        (":pushed", s(state_str(LocalState::Pushed))),
+        (":moved", s(state_str(LocalState::MovedToCloud))),
+    ]
+}
 /// The condition of a write that offers a round: no finished work of the
 /// machine that has the run is on its way to the branch ([`super::landing`]).
 const NOTHING_LANDS: &str = "(attribute_not_exists(local_landing) OR local_landing = :none OR attribute_not_exists(local_landing_epoch) OR local_landing_epoch <> lease_epoch)";
@@ -2596,6 +2609,13 @@ fn run_repo(i: &Item) -> String {
 }
 
 impl RunRecord {
+    /// Whether a round of the run is queued for a machine or a machine has it.
+    pub fn is_with_a_machine(&self) -> bool {
+        use LocalState::{MovedToCloud, Pushed};
+        self.executor == Executor::Local
+            && !matches!(self.state, None | Some(Pushed | MovedToCloud))
+    }
+
     pub fn from_item(i: &Item) -> Self {
         RunRecord {
             run_id: gs(i, "run_id"),

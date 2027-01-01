@@ -8535,8 +8535,14 @@ pub(crate) async fn goes_on_to_planned_work(
         )
         .condition_expression(format!(
             "#s IN (:completed, :running) AND attribute_exists(#owed) \
-             AND attribute_not_exists(#round) AND attribute_not_exists(#inc) AND {}",
-            common::local_runs::store::NOT_TAKEN
+             AND attribute_not_exists(#round) AND attribute_not_exists(#inc) AND {} AND {}",
+            common::local_runs::store::NOT_TAKEN,
+            common::local_runs::store::NO_MACHINE
+        ))
+        .set_expression_attribute_values(Some(
+            common::local_runs::store::no_machine_values()
+                .map(|(k, v)| (k.to_string(), v))
+                .into(),
         ))
         .expression_attribute_names("#s", "status")
         .expression_attribute_names("#round", run_round::FIELD)

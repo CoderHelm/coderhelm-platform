@@ -152,6 +152,11 @@ pub async fn comment_waits(
     if let Some(r) = round {
         // Its work so far is on its branch: the next step goes on from it.
         kept.round_attempt = r.attempt.max(1);
+        // What it took up from an earlier round is on the record alone, and
+        // that step writes over it.
+        if super::feedback::took_up(&r.feedback) {
+            kept.review_body = r.feedback;
+        }
     }
     let again = WorkerMessage::Feedback(kept);
     use super::local_run::fix_route;

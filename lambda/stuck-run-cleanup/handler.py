@@ -1367,7 +1367,12 @@ def handler(event, context):
         # Only while it is as it was read: it may have finished, or its person
         # or a machine may have gone on with it since.
         still = ["#s = :orig"]
-        for field, name in (("local_state", ":was_state"), ("lease_epoch", ":was_epoch")):
+        # A round that has just begun, or any other step, moves `updated_at`.
+        for field, name in (
+            ("local_state", ":was_state"),
+            ("lease_epoch", ":was_epoch"),
+            ("updated_at", ":was"),
+        ):
             if run.get(field) is None:
                 still.append(f"attribute_not_exists({field})")
             else:
