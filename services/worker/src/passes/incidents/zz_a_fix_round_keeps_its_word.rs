@@ -391,12 +391,13 @@ fn a_mended_fix_whose_landing_failed_is_not_held_on_its_old_red() {
         let wip = run_round::wip_branch(BRANCH);
         let on = r.git.lock().unwrap().read(&wip, CART);
         assert_eq!(on.as_deref(), Some(MENDED), "{}", r.story());
-        let row = row(&r);
-        let said = row[run_round::INCOMPLETE_FIELD].to_string();
-        assert!(said.contains("couldn't land"), "{said}\n{}", r.story());
+        // The run goes on, so what stopped the round is in its notes.
+        let said = r.story();
+        assert!(said.contains("couldn't land on the pull request"), "{said}");
         assert!(!said.contains("`npm test` failed on it"), "{said}");
-        assert_eq!(row["red_redrives"], json!(1), "{}", r.story());
-        assert_eq!(row["status"], "awaiting_ci", "{}", r.story());
+        let row = row(&r);
+        assert_eq!(row["red_redrives"], json!(1), "{said}");
+        assert_eq!(row["status"], "awaiting_ci", "{said}");
         // GitHub takes it again: that one try lands what was kept.
         r.git.lock().unwrap().refuses = None;
         r.go_on(8).await;
