@@ -113,6 +113,9 @@ pub(crate) struct Git {
     /// The person who opened the pull request and wrote its commits.
     pub opened_by: Option<&'static str>,
     pub fails_reading_the_pulls_commits: bool,
+    /// So many more comparisons show no file, as of a branch GitHub can't
+    /// show yet.
+    pub shows_no_files: u32,
     pub unknown: Vec<String>,
     /// GitHub answers every request for a path that ends so with an error.
     pub refuses: Option<&'static str>,
@@ -121,6 +124,9 @@ pub(crate) struct Git {
     /// Done once, before the next change to a path that ends so, or the next
     /// read of one given as `GET <end>`.
     pub meanwhile: Option<(String, Box<dyn FnOnce() + Send>)>,
+    /// A sandbox build gets the repository's files, for a test that runs
+    /// builds.
+    pub gives_source: bool,
     /// Somebody's push right before the next change to a path that ends so:
     /// the path's end, the branch and its new commit.
     pub pushed_before: Option<(&'static str, String, String)>,
@@ -172,10 +178,12 @@ impl Git {
             objects: None,
             opened_by: None,
             fails_reading_the_pulls_commits: false,
+            shows_no_files: 0,
             unknown: vec![],
             refuses: None,
             refuses_once: None,
             meanwhile: None,
+            gives_source: false,
             pushed_before: None,
             at_commit: None,
             at_queue: None,
@@ -431,12 +439,36 @@ impl Git {
 
     /// CoderHelm commits one file on `branch`.
     pub fn coderhelm_writes(&mut self, branch: &str, (path, text): (&str, &str), said: &str) {
+        self.coderhelm_puts(branch, (path, text.as_bytes()), said);
+    }
+
+    /// The same, with a file that may not be text.
+    pub fn coderhelm_puts(&mut self, branch: &str, (path, bytes): (&str, &[u8]), said: &str) {
         let name = format!("heads/{branch}");
         let at = self.refs.get(&name).unwrap_or(&self.refs["heads/main"]);
         let at = at.clone();
         let mut files = self.files(&at).cloned().unwrap_or_default();
-        let blob = self.blob(text.as_bytes().to_vec());
+        let blob = self.blob(bytes.to_vec());
         files.insert(path.into(), (crate::clients::git_mode::FILE.into(), blob));
+        let sha = self.commit_files(files, vec![at], said, "coderhelm[bot]");
+        self.refs.insert(name, sha);
+    }
+
+    /// What `from` holds comes on `branch` as one commit, and `from` stays.
+    pub fn lands(&mut self, from: &str, branch: &str) {
+        let name = format!("heads/{branch}");
+        let files = self.files(from).cloned().unwrap_or_default();
+        let on = vec![self.refs[&name].clone()];
+        let sha = self.commit_files(files, on, "SHOP-42: Landed", "coderhelm[bot]");
+        self.refs.insert(name, sha);
+    }
+
+    /// CoderHelm takes one file out on `branch`.
+    pub fn coderhelm_removes(&mut self, branch: &str, path: &str, said: &str) {
+        let name = format!("heads/{branch}");
+        let at = self.refs[&name].clone();
+        let mut files = self.files(&at).cloned().unwrap_or_default();
+        files.remove(path);
         let sha = self.commit_files(files, vec![at], said, "coderhelm[bot]");
         self.refs.insert(name, sha);
     }
@@ -565,6 +597,22 @@ impl Git {
         })
     }
 
+    /// The files of `at` as GitHub packs them, in base64 (`replay_local::
+    /// github` sends the bytes).
+    fn packed(&self, at: &str) -> String {
+        let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut tar = tar::Builder::new(gz);
+        for (path, (_, blob)) in self.files(at).into_iter().flatten() {
+            let bytes = self.blobs.get(blob).map_or(&[][..], |b| b);
+            let mut h = tar::Header::new_gnu();
+            h.set_size(bytes.len() as u64);
+            h.set_mode(0o644);
+            tar.append_data(&mut h, format!("fernway-shop/{path}"), bytes)
+                .unwrap();
+        }
+        b64(&tar.into_inner().unwrap().finish().unwrap())
+    }
+
     /// Every version of a file any commit holds.
     pub fn every_text(&self, path: &str) -> Vec<String> {
         self.commits
@@ -610,7 +658,11 @@ impl Git {
     fn known(&mut self, method: &str, p: &str, query: &str, sent: &Value) -> Option<(u16, Value)> {
         // The source a sandbox build is handed; no build runs here.
         if method == "GET" && p.contains("/tarball/") {
-            return Some((200, json!("source")));
+            let source = match self.gives_source {
+                true => json!(self.packed(p.rsplit('/').next().unwrap_or_default())),
+                false => json!("source"),
+            };
+            return Some((200, source));
         }
         let s = |k: &str| sent[k].as_str().unwrap_or("").to_string();
         if p.ends_with("/access_tokens") {
@@ -919,7 +971,12 @@ impl Git {
             ("GET", ["compare", span @ ..]) => {
                 let span = span.join("/");
                 let (a, b) = span.split_once("...")?;
-                Some(self.compare(a, b))
+                let (status, mut shown) = self.compare(a, b);
+                if self.shows_no_files > 0 {
+                    self.shows_no_files -= 1;
+                    shown["files"] = json!([]);
+                }
+                Some((status, shown))
             }
             ("GET", ["branches"]) => Some((200, json!([]))),
             // Merges need the `tests` check, as the repository's rule says.
@@ -1027,6 +1084,7 @@ impl Git {
                 self.said.push(s("body"));
                 Some((201, json!({"id": self.said.len(), "body": s("body")})))
             }
+            ("GET", ["pulls", "1", "comments"]) => Some((200, json!([]))),
             ("GET", ["issues", "7", "comments"]) => {
                 let list = self.said.iter().enumerate().map(|(i, body)| {
                     json!({"id": i + 1, "body": body, "created_at": "2026-12-01T10:00:00Z",

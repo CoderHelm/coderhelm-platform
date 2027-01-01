@@ -85,7 +85,7 @@ fn lang_for_path(path: &str) -> Lang {
     }
 }
 
-fn is_data_file(path: &str) -> bool {
+pub(crate) fn is_data_file(path: &str) -> bool {
     matches!(lang_for_path(path), Lang::Json | Lang::Yaml | Lang::Toml)
 }
 

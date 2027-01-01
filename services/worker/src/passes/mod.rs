@@ -1572,7 +1572,7 @@ pub mod code_graph;
 /// to the planner and the coder (`common::code_map`).
 pub(crate) mod code_map;
 pub(crate) mod comes_back;
-mod completeness;
+pub(crate) mod completeness;
 pub mod conventions;
 pub mod conversation;
 /// Navigator: what each sprint item's plan and pull request add and use.
@@ -1607,7 +1607,7 @@ mod explore_guard;
 pub mod feature;
 pub mod feedback;
 pub mod file_claims;
-mod finish_planned;
+pub(crate) mod finish_planned;
 pub mod fix_location;
 pub(crate) mod flaky;
 pub mod followup_dedupe;
@@ -1694,7 +1694,7 @@ mod plan_whole;
 pub mod planned_cases;
 /// Plugin runs, publishing, source sync and results.
 pub mod plugins;
-mod pr;
+pub(crate) mod pr;
 pub mod pr_care;
 pub(crate) mod pr_holder;
 pub mod pr_notify;
@@ -1704,7 +1704,7 @@ pub mod pr_rest_fill;
 mod pr_risk;
 pub mod pr_watch;
 pub mod preview;
-mod proof;
+pub(crate) mod proof;
 pub(crate) mod proof_routes;
 pub(crate) mod pull_ended;
 mod push_checks;
@@ -1809,7 +1809,7 @@ pub mod run_notice;
 pub mod run_stop;
 pub mod run_wake;
 pub(crate) mod scope_ledger;
-mod security;
+pub(crate) mod security;
 pub mod security_fixes;
 #[cfg(test)]
 mod selfhost_links;
@@ -7348,6 +7348,33 @@ false,
                 asked.push(AskedPr { pr: other, judged });
             }
 
+            // Ticks that aren't of the branch a repository is built on (an
+            // earlier attempt's) go before anything counts them: the run
+            // guard's first count is where its progress starts.
+            for (rt, branch) in plan_result.repo_tasks.iter_mut().zip(&repo_branches) {
+                let full = format!("{}/{}", rt.owner, rt.name);
+                let Some(part) = plan_repos.part_mut(&full) else {
+                    continue;
+                };
+                if part.done == 0 || part.pr > 0 || !part.held.is_empty() {
+                    continue;
+                }
+                let does = first_start_does(state, &msg.team_id, run_id, &github, rt, branch);
+                let Some(cov) = does.await else {
+                    continue;
+                };
+                rt.tasks = plan_whole::ticked_as(&rt.tasks, &cov);
+                part.done = common::plan_repos::count_tasks(&rt.tasks).0;
+                plan_result.tasks = plan_whole::with_since(&plan_result.tasks, &full, &rt.tasks);
+                let mut of_repo = msg.clone();
+                of_repo.repo_owner = rt.owner.clone();
+                of_repo.repo_name = rt.name.clone();
+                plan_whole::rewrite_part(state, &of_repo, run_id, |l| {
+                    plan_whole::ticked_as(l, &cov)
+                })
+                .await;
+            }
+
             // Known before any repository is coded: a step that is cut short
             // leaves a run that still owes them.
             let known = plan_repos
@@ -7509,7 +7536,7 @@ false,
                 // the pipeline ended with: the plan's record and the run
                 // guard read real progress, so a step that built tasks is
                 // never counted as a step that built nothing.
-                if let Some(done) = repo_tasks_done(
+                if let Some(cov) = repo_tasks_done(
                     &github,
                     &repo_task.owner,
                     &repo_task.name,
@@ -7520,7 +7547,16 @@ false,
                 .await
                 {
                     if let Some(part) = plan_repos.part_mut(&full) {
-                        part.done = part.done.max(done);
+                        part.done = part.done.max(cov.done.len() as u32);
+                    }
+                    // The plan's one list says the same of this repository.
+                    // A branch that shows nothing done may not be shown yet:
+                    // it unticks nothing.
+                    if !cov.done.is_empty() {
+                        plan_whole::rewrite_part(state, &repo_msg, run_id, |l| {
+                            plan_coverage::checked_tasks_md(l, &cov)
+                        })
+                        .await;
                     }
                     // The whole plan's count, across its repositories: one
                     // number, so one repository's smaller count never reads
@@ -10401,7 +10437,7 @@ pub(crate) fn repos_with_planned_files(
     (kept, dropped)
 }
 
-/// How many of a repository's planned tasks its branch does, by the plan
+/// Which of a repository's planned tasks its branch does, by the plan
 /// check's measure. `None` when the plan has no file tasks or GitHub
 /// couldn't show the branch.
 async fn repo_tasks_done(
@@ -10411,13 +10447,50 @@ async fn repo_tasks_done(
     base: &str,
     branch: &str,
     tasks_md: &str,
-) -> Option<u32> {
+) -> Option<plan_coverage::Coverage> {
     let tasks = plan_coverage::tasks_for(github, owner, repo, branch, tasks_md).await;
     if tasks.is_empty() {
         return None;
     }
     let changes = plan_coverage::plan_changes(github, owner, repo, base, branch).await?;
-    Some(changes.coverage(&tasks).done.len() as u32)
+    Some(changes.coverage(&tasks))
+}
+
+/// What `branch` does of a repository's tasks when this run starts on it:
+/// nothing on a branch that starts over, and what its commits show on one
+/// kept for its open pull request. `None` for a branch the run works on
+/// already, whose ticks are its own, or when GitHub couldn't say or shows
+/// nothing done on a kept one.
+pub(crate) async fn first_start_does(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    github: &GitHubClient,
+    rt: &plan::RepoTasks,
+    branch: &str,
+) -> Option<plan_coverage::Coverage> {
+    let (owner, repo) = (rt.owner.as_str(), rt.name.as_str());
+    let own = load_repo_checkpoint(state, team_id, run_id, owner, repo).await;
+    if own.is_some_and(|(_, b, _)| b == branch)
+        && !recover::branch_missing(github, owner, repo, branch).await
+    {
+        return None;
+    }
+    match github.find_open_pr_for_branch(owner, repo, branch).await {
+        Ok(None) => Some(Default::default()),
+        Ok(Some(_)) => {
+            let base = github.get_default_branch(owner, repo).await.ok()?;
+            // A branch that shows nothing done may not be shown yet: it
+            // unticks nothing.
+            repo_tasks_done(github, owner, repo, &base, branch, &rt.tasks)
+                .await
+                .filter(|c| !c.done.is_empty())
+        }
+        Err(e) => {
+            warn!(run_id, owner, repo, branch, error = %e, "Couldn't tell whether the branch starts over");
+            None
+        }
+    }
 }
 
 /// A compare of `<run branch>...<WIP branch>` says the WIP branch has
@@ -10813,6 +10886,7 @@ async fn run_repo_pipeline(
 ) -> Result<RepoPrResult, Box<dyn std::error::Error + Send + Sync>> {
     let repo_owner = &msg.repo_owner;
     let repo_name = &msg.repo_name;
+    let mut repo_tasks = repo_tasks.to_string();
 
     // This repository's own checkpoint (never the run's: that one is the
     // run repository's). A repository whose pull request is open already is
@@ -10900,6 +10974,12 @@ async fn run_repo_pipeline(
             ),
         )
         .await;
+        // Nothing of an earlier attempt is on it: its ticks go, or the
+        // coder would skip those tasks.
+        if started != crate::clients::github::BranchStart::KeptOpenPr {
+            repo_tasks = plan_whole::unticked(&repo_tasks);
+            plan_whole::rewrite_part(state, msg, run_id, plan_whole::unticked).await;
+        }
         // From here the branch is this run's: a step that runs out of time
         // while building keeps it (see above), never resets it.
         save_repo_checkpoint(
@@ -10931,7 +11011,7 @@ async fn run_repo_pipeline(
     let mut repo_plan = plan::PlanResult {
         proposal: plan_result.proposal.clone(),
         design: plan_result.design.clone(),
-        tasks: repo_tasks.to_string(),
+        tasks: repo_tasks,
         spec: plan_result.spec.clone(),
         repo_tasks: vec![],
         fix: plan_result.fix.clone(),
@@ -11692,7 +11772,12 @@ async fn run_repo_pipeline(
                 (*s, rec)
             }
         };
-        let (gaps, settled) = (s.open.clone(), settle::settled_section(&s, &rec));
+        let (mut gaps, settled) = (s.open.clone(), settle::settled_section(&s, &rec));
+        // Nothing looks at this repository's change again, so its pull
+        // request says that it wasn't judged, beside a list it kept too.
+        if ledger.update(|l| l.proof_unjudged) {
+            gaps.push(proof::not_judged());
+        }
         let items_head = work.head().await;
         pr::apply_checks(
             state,

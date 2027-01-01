@@ -769,6 +769,22 @@ fn the_persons_local_files_never_leave() {
     assert!(w.branch().is_empty());
 }
 
+/// What a repository the run made left out goes nowhere, and the person hears
+/// that it is only here.
+#[test]
+fn what_the_run_left_out_is_named_and_stays() {
+    let mut w = world("give-left-out");
+    w.h.left_out = vec!["app/.env".into(), "app/notes/".into()];
+    std::fs::create_dir_all(w.wt.join("app/notes")).unwrap();
+    put(&w.wt, "app/.env", "KEY=x\n");
+    put(&w.wt, "app/notes/a.txt", "x\n");
+    put(&w.wt, "total.txt", MINE);
+    let l = look(&w.h);
+    assert_eq!(l.files, 1);
+    let says = |n: &String| n.contains("is in no commit") && n.contains("app/.env");
+    assert!(l.notes.iter().any(says), "{:?}", l.notes);
+}
+
 #[test]
 fn what_isnt_finished_stays_with_the_person() {
     let mut w = world("give-unfinished");

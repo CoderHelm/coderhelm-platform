@@ -35,6 +35,13 @@ pub struct Staged {
     files: Mutex<BTreeMap<String, Change>>,
     /// The commit messages the agent gave, in order, for the one commit.
     messages: Mutex<Vec<String>>,
+    /// Files the round changed in a way no text shows: their mode, or bytes
+    /// that aren't text. The checks can't judge them; the landing reads them.
+    /// What happened to each that isn't text; empty for the others.
+    beyond_text: Mutex<BTreeMap<String, &'static str>>,
+    /// The files the round moved, by their new path, with the text each had
+    /// where it was.
+    moved: Mutex<BTreeMap<String, String>>,
 }
 
 impl Staged {
@@ -59,6 +66,35 @@ impl Staged {
                     current: content,
                 });
         }
+    }
+
+    /// The round changed `path`, and not its text. `what` happened to a file
+    /// that isn't text; empty for one that is.
+    pub fn note_beyond_text(&self, path: &str, what: &'static str) {
+        if let Ok(mut b) = self.beyond_text.lock() {
+            b.insert(path.to_string(), what);
+        }
+    }
+
+    /// `path` is where a file with the text `was` went.
+    pub fn note_moved(&self, path: &str, was: &str) {
+        if let Ok(mut m) = self.moved.lock() {
+            m.insert(path.to_string(), was.to_string());
+        }
+    }
+
+    /// The text of a moved file where it was.
+    pub fn moved_from(&self, path: &str) -> Option<String> {
+        self.moved.lock().ok()?.get(path).cloned()
+    }
+
+    /// The files the round changed that aren't text, and what happened to each.
+    pub fn not_text(&self) -> Vec<(String, &'static str)> {
+        let Ok(b) = self.beyond_text.lock() else {
+            return Vec::new();
+        };
+        let named = b.iter().filter(|(_, what)| !what.is_empty());
+        named.map(|(path, what)| (path.clone(), *what)).collect()
     }
 
     /// Records a commit message the agent gave.
@@ -91,8 +127,10 @@ impl Staged {
             .unwrap_or_default()
     }
 
+    /// Whether the round changes nothing.
     pub fn is_empty(&self) -> bool {
-        self.changes().is_empty()
+        let beyond = self.beyond_text.lock().is_ok_and(|b| !b.is_empty());
+        self.changes().is_empty() && !beyond
     }
 
     /// Every hunk of the round, numbered from 1 in path order.

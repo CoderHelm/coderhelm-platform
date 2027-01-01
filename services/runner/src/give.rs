@@ -477,7 +477,7 @@ fn zlist(out: &[u8]) -> Vec<String> {
 /// leave the machine.
 fn is_brought(h: &Handed, path: &str) -> bool {
     format!("/{path}").ends_with(&format!("/{CLAUDE_LOCAL}"))
-        || h.brought.iter().any(|b| {
+        || h.brought.iter().chain(&h.left_out).any(|b| {
             path.strip_prefix(b.trim_end_matches('/'))
                 .is_some_and(|r| r.is_empty() || r.starts_with('/'))
         })
@@ -654,6 +654,7 @@ fn look_at(h: &Handed) -> Result<Look, Stuck> {
             ),
             Only::Ignored => format!("Git ignores {}, so it stays here.", names(&files)),
             Only::Local => format!("Your local {} changed. It stays here.", names(&files)),
+            Only::LeftOut => format!("{} is in no commit. It stays here.", names(&files)),
         });
     }
     if l.files > 0 && has_hooks(wt) {
@@ -680,6 +681,8 @@ enum Only {
     Nested,
     /// Git ignores it.
     Ignored,
+    /// A repository the run made left it out of the change.
+    LeftOut,
     /// One of the person's local files, changed here.
     Local,
 }
@@ -779,10 +782,15 @@ fn only_here(h: &Handed) -> Result<Vec<(Only, Vec<String>)>, Stuck> {
         .filter(|b| std::fs::symlink_metadata(wt.join(b)).is_ok())
         .filter(|b| newer(&wt.join(b), since, &mut left))
         .collect::<Vec<_>>();
+    // Nobody else has these, however old they are.
+    let left_out = h.left_out.iter().map(|b| b.trim_end_matches('/'));
+    let left_out = left_out.filter(|b| std::fs::symlink_metadata(wt.join(b)).is_ok());
+    let left_out: Vec<String> = left_out.map(str::to_string).collect();
     Ok([
         (Only::Nested, nested),
         (Only::Ignored, ignored),
         (Only::Local, local),
+        (Only::LeftOut, left_out),
     ]
     .into_iter()
     .filter(|(_, v)| !v.is_empty())
@@ -979,7 +987,8 @@ fn checked(h: &Handed, tip: &str) -> Result<(), Stuck> {
 fn adding(h: &Handed) -> Result<Vec<String>, Stuck> {
     let nested = untracked(h)?;
     let nested = nested.iter().filter_map(|p| p.strip_suffix('/'));
-    let left = nested.chain(h.brought.iter().map(|b| b.trim_end_matches('/')));
+    let local = h.brought.iter().chain(&h.left_out);
+    let left = nested.chain(local.map(|b| b.trim_end_matches('/')));
     Ok(["add", "-A", "--", ":(top)"]
         .into_iter()
         .map(str::to_string)

@@ -1350,6 +1350,9 @@ pub struct RoundView {
     pub state: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub started_at: String,
+    /// It only checks what the round before it wrote.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checks: bool,
 }
 
 /// `GET /api/runs/{run_id}/local`: a run's local side, for the run page.

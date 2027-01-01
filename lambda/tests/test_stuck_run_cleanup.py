@@ -203,6 +203,27 @@ class Rounds(unittest.TestCase):
         self.assertTrue(line.startswith("Pull request open; the last fix round didn't finish:"))
         self.assertNotIn("failed", line.lower())
 
+    def test_a_stuck_resume_keeps_what_the_unfinished_round_was_asked(self):
+        left = {
+            "kind": "feedback",
+            "feedback": "Say it shorter",
+            "scoped": False,
+            "wip_branch": "coderhelm-wip/feature/x",
+            "base_sha": "abc",
+            "held": True,
+            "asked": ["m2"],
+            "stalled": 1,
+            "took_up": '{"security":true,"planned":null}',
+        }
+        run = {"pr_number": 4, "current_pass": "feedback", "round_incomplete": left}
+        rec = sweep.incomplete_record(run, "feedback", "2026-10-26T15:00:00+00:00")
+        self.assertEqual({k: rec[k] for k in left}, left)
+        # A round of its own on the run is the one that stopped.
+        run["round"] = {"kind": "review_fix", "feedback": "Add the button"}
+        rec = sweep.incomplete_record(run, "feedback", "2026-10-26T15:00:00+00:00")
+        self.assertEqual((rec["kind"], rec["feedback"]), ("review_fix", "Add the button"))
+        self.assertFalse(rec["held"])
+
     def test_the_round_kind_falls_back_to_the_pass(self):
         self.assertEqual(sweep.round_kind({}, "ci_fix:2"), "ci_fix")
         self.assertEqual(sweep.round_kind({}, "feedback"), "feedback")
@@ -365,6 +386,34 @@ class Landing(unittest.TestCase):
         import time
 
         return int(time.time()) - minutes * 60
+
+    def test_a_refused_upload_is_named_when_its_run_ends(self):
+        said = "CoderHelm refused the work its machine sent"
+        for more in ({"pr_number": 7}, {}):
+            self.sweep_one(local_state="refused", local_landing="", **more)
+            (ended,) = self.updates
+            values = ended["ExpressionAttributeValues"]
+            why = values[":inc"]["reason"] if more else values[":err"]
+            self.assertIn(said, why)
+            self.assertNotIn("time limit", why)
+        # Its round went to the cloud since.
+        self.sweep_one(executor="cloud", local_state="refused", local_landing="", pr_number=7)
+        (ended,) = self.updates
+        self.assertIn("time limit", ended["ExpressionAttributeValues"][":inc"]["reason"])
+
+    def test_only_a_run_that_didnt_move_since_it_was_read_is_ended(self):
+        self.sweep_one(executor="cloud", local_state="", local_landing="", pr_number=7)
+        (ended,) = self.updates
+        was = ended["ExpressionAttributeValues"][":was"]
+        self.assertIn("updated_at = :was", ended["ConditionExpression"])
+        self.assertTrue(was)
+        # A run that never said when it moved is ended as one that still doesn't.
+        created = "2026-10-26T10:00:00+00:00"
+        self.sweep_one(
+            executor="cloud", local_state="", local_landing="", updated_at=None, created_at=created
+        )
+        for u in self.updates:
+            self.assertIn("attribute_not_exists(updated_at)", u["ConditionExpression"])
 
     def test_a_move_to_the_cloud_with_work_goes_on(self):
         sent, _ = self.sweep_one(

@@ -476,16 +476,7 @@ async fn after_plan(
         Some(m) => devices
             .iter()
             .filter(|d| d.person_id == m.sub)
-            .map(|d| {
-                let busy = works
-                    .iter()
-                    .filter(|w| {
-                        (w.state == "claimed" && w.device == d.device_id)
-                            || (w.state == "offered" && w.offer_device == d.device_id)
-                    })
-                    .count() as u32;
-                d.for_route(busy)
-            })
+            .map(|d| d.for_route(d.to_come(&works, super::now())))
             .collect(),
         None => Vec::new(),
     };
@@ -621,16 +612,9 @@ async fn after_plan(
                     }),
                     None => Default::default(),
                 };
-                let machine = dev.as_ref().map(|x| {
-                    let busy = works
-                        .iter()
-                        .filter(|w| {
-                            (w.state == "claimed" && w.device == x.device_id)
-                                || (w.state == "offered" && w.offer_device == x.device_id)
-                        })
-                        .count() as u32;
-                    x.for_route(busy)
-                });
+                let machine = dev
+                    .as_ref()
+                    .map(|x| x.for_route(x.to_come(&works, super::now())));
                 // A preview: the owner's access is checked again at the
                 // hand-off.
                 d = team_route::decide(&team_route::TeamInput {

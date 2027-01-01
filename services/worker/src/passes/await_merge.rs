@@ -1966,12 +1966,20 @@ async fn evaluate(
         decision = decide_gate(&view);
     }
 
+    // A follow-up working on (or waiting for) the person's machine: the
+    // status says so, and nothing merges before its round lands. Asked first:
+    // whose work it is takes reading every run of the team.
+    let follow_up = || {
+        let (team, number) = (&msg.team_id, msg.pr_number);
+        super::local_run::fix_route::merge_status_line(state, team, owner, repo, number)
+    };
+    let mut on_a_machine = follow_up().await?;
     // Work written on a person's machine is the person's: it merges only
     // with someone else's approval, their write access and no gate flag
     // (`local_run::merge_rule`).
     let mut writers = Vec::new();
     let ci_passed = quarantined.is_some() || view.ci.as_ref().is_some_and(|c| c.passed > 0);
-    if decision.action == Action::Merge {
+    if decision.action == Action::Merge && on_a_machine.is_none() {
         let (said, why) = a_machines_work(state, github, msg, ci_passed).await?;
         writers = said.writers;
         if let Some(line) = said.waits {
@@ -1980,19 +1988,11 @@ async fn evaluate(
             let lines = why.into_iter().chain([line]);
             decision.lines.extend(lines.map(|l| (Mark::Waiting, l)));
         }
+        // One may have begun while the runs were read.
+        on_a_machine = follow_up().await?;
     }
     let mut people = false;
-    // A follow-up working on (or waiting for) the person's machine: the
-    // status says so, and nothing merges before its round lands.
-    if let Some(line) = super::local_run::fix_route::merge_status_line(
-        state,
-        &msg.team_id,
-        owner,
-        repo,
-        msg.pr_number,
-    )
-    .await?
-    {
+    if let Some(line) = on_a_machine {
         if decision.action == Action::Merge {
             decision.action = Action::WaitForPeople;
         }

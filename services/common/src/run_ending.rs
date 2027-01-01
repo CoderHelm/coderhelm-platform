@@ -1695,6 +1695,10 @@ mod tests {
             if arg.contains("store::NOT_TAKEN") {
                 w.condition.push(crate::local_runs::store::NOT_TAKEN.into());
             }
+            if arg.contains("store::NO_MACHINE") {
+                w.condition
+                    .push(crate::local_runs::store::NO_MACHINE.into());
+            }
         }
         for (needle, sigil, into) in [
             (".expression_attribute_names(", '#', 0),
@@ -1743,6 +1747,11 @@ mod tests {
             &mut w.values,
         );
         gives(text.contains(".run_status("), &[":sri"], &mut w.values);
+        gives(
+            text.contains("no_machine_values("),
+            &crate::local_runs::store::no_machine_values().map(|(k, _)| k),
+            &mut w.values,
+        );
         w
     }
 

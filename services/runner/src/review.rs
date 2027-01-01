@@ -442,10 +442,14 @@ pub fn run(
         return ReviewEnd::Skipped("R-REVIEW-DISK");
     }
     // What the change is, before the review: it must be the same after.
-    let _ = crate::git::commit_all(
-        rc.worktree,
-        &format!("{}: work before the local review", rc.brief.ticket_key),
-    );
+    // Undoing one that wrote goes back to this commit, so without it there is
+    // no review.
+    let message = format!("{}: work before the local review", rc.brief.ticket_key);
+    if crate::git::commit_all(rc.worktree, &message).is_err() {
+        let line = "No review here: the work before it couldn't be committed in the run's copy.";
+        crate::runlog::write(rc.run_id, "review", line);
+        return ReviewEnd::Skipped("R-REVIEW-NOT-SAVED");
+    }
     let before = tree_state(rc.worktree);
 
     // 1. The review, read-only.
@@ -514,8 +518,7 @@ pub fn run(
         // A read-only session must change nothing; if it did, undo it and
         // keep no findings from it.
         let head = before.lines().next().unwrap_or("").to_string();
-        let _ = crate::git::out(rc.worktree, &["reset", "--hard", &head]);
-        let _ = crate::git::out(rc.worktree, &["clean", "-fd"]);
+        let _ = crate::git::put_back(rc.worktree, &head);
         return ReviewEnd::Skipped("R-REVIEW-CHANGED-TREE");
     }
     let mut found = findings.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -674,6 +677,67 @@ mod tests {
         assert!(p.contains("CLAUDE.md, REVIEW.md"));
         assert!(p.contains(&format!("git diff {}", b.base_sha)));
         assert!(p.contains("never approve or block"));
+    }
+
+    /// The work before the review can't be committed: undoing a review that
+    /// wrote would take that work with it, so there is none.
+    #[test]
+    fn no_review_when_the_work_before_it_is_not_saved() {
+        use std::os::unix::fs::PermissionsExt;
+        let _h = home::testenv::home("review-unsaved");
+        home::ensure().unwrap();
+        let clone = home::clone_dir("fernway/shop");
+        std::fs::create_dir_all(&clone).unwrap();
+        let git = |args: &[&str]| {
+            let who = ["-c", "user.name=t", "-c", "user.email=t@t.test"];
+            crate::git::out(&clone, &[&who[..], args].concat()).unwrap()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(clone.join("cart.ts"), "one\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "base"]);
+        let base = git(&["rev-parse", "HEAD"]).trim().to_string();
+        let copy = home::work_dir().join("run_1");
+        crate::git::add_worktree(&clone, &copy, "coderhelm/run_1", &base).unwrap();
+        std::fs::write(copy.join("cart.ts"), "two\n").unwrap();
+        // Another git command left its lock.
+        let own = crate::copies::of(&copy).unwrap().own;
+        std::fs::write(own.join("index.lock"), "").unwrap();
+
+        let asked = home::root().join("asked");
+        let claude = home::root().join("claude-that-says-so");
+        let does = format!("#!/bin/sh\ntouch '{}'\n", asked.display());
+        std::fs::write(&claude, does).unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let answer = json!({"result": {"isError": false, "structuredContent":
+            {"data": {"repo": "fernway/shop", "rules": "Read the cart once.", "lessons": ""}}}});
+        let (program, prof, brief) = ([claude], prof(), crate::prompt::tests_brief());
+        let rc = ReviewCtx {
+            claude: &program,
+            runner_bin: Path::new("/bin/false"),
+            run_id: "run_1",
+            worktree: &copy,
+            run_dir: &home::run_dir().join("run_1"),
+            prof: &prof,
+            settings_file: Path::new("/none"),
+            env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+            brief: &brief,
+            stop: &|| false,
+            low_priority: false,
+        };
+        let end = run(&rc, rules_of(&answer), &mut |_| {});
+        assert!(!asked.exists(), "a review began");
+        assert!(
+            matches!(end, ReviewEnd::Skipped("R-REVIEW-NOT-SAVED")),
+            "{end:?}"
+        );
+        let there = std::fs::read_to_string(copy.join("cart.ts")).unwrap();
+        assert_eq!(there, "two\n");
+        let (log, _) = crate::runlog::read_from("run_1", 0);
+        assert!(
+            log.iter().any(|l| l.text.contains("No review here")),
+            "{log:?}"
+        );
     }
 
     #[test]

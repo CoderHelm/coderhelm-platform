@@ -2829,7 +2829,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/RunLocal"
+                  "$ref": "#/components/schemas/RunLocalAnswer"
                 }
               }
             }
@@ -11514,6 +11514,10 @@
           },
           "started_at": {
             "type": "string"
+          },
+          "checks": {
+            "type": "boolean",
+            "description": "It only checks what the round before it wrote."
           }
         }
       },

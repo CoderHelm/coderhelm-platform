@@ -86,6 +86,19 @@ fn err(e: impl std::fmt::Display) -> String {
 /// The condition of a write that never moves a run its person took over
 /// (`:taken` is [`TAKEN`]).
 pub const NOT_TAKEN: &str = "(attribute_not_exists(local_state) OR local_state <> :taken)";
+/// The condition of a write that never ends a run while a machine has a round
+/// of it, or is to get one (the values are [`no_machine_values`]). The same as
+/// [`RunRecord::is_with_a_machine`].
+pub const NO_MACHINE: &str = "(attribute_not_exists(executor) OR executor <> :local OR attribute_not_exists(local_state) OR local_state IN (:none, :pushed, :moved))";
+/// The values of [`NO_MACHINE`].
+pub fn no_machine_values() -> [(&'static str, AttributeValue); 4] {
+    [
+        (":local", s(executor_str(Executor::Local))),
+        (":none", s("")),
+        (":pushed", s(state_str(LocalState::Pushed))),
+        (":moved", s(state_str(LocalState::MovedToCloud))),
+    ]
+}
 /// The condition of a write that offers a round: no finished work of the
 /// machine that has the run is on its way to the branch ([`super::landing`]).
 const NOTHING_LANDS: &str = "(attribute_not_exists(local_landing) OR local_landing = :none OR attribute_not_exists(local_landing_epoch) OR local_landing_epoch <> lease_epoch)";
@@ -394,7 +407,26 @@ impl Device {
         Some(d)
     }
 
-    /// As the router sees it.
+    /// The rounds coming to this machine that its last beat doesn't count
+    /// yet: offers open for it, and rounds it took since. The free places it
+    /// reports are without every round it holds already.
+    pub fn to_come(&self, works: &[Work], now: i64) -> u32 {
+        let held = self.beat.as_ref().map_or(&[][..], |b| &b.held);
+        let comes = |w: &&Work| match w.state.as_str() {
+            "claimed" => {
+                w.device == self.device_id
+                    && !held
+                        .iter()
+                        .any(|h| h.run_id == w.run_id && h.round == w.round)
+            }
+            "offered" => w.offer_device == self.device_id && w.offer_until >= now,
+            _ => false,
+        };
+        works.iter().filter(comes).count() as u32
+    }
+
+    /// As the router sees it, with `busy` rounds to come
+    /// ([`Device::to_come`]).
     pub fn for_route(&self, busy: u32) -> super::route::Machine {
         let beat = self.beat.clone().unwrap_or_default();
         super::route::Machine {
@@ -420,8 +452,15 @@ impl Device {
             runner_version: beat.runner_version.clone(),
             auth: beat.claude.auth,
             busy,
+            working: working(&beat),
         }
     }
+}
+
+/// The rounds a machine works on, by its beat. One its person interrupted
+/// waits for them and takes no place.
+pub fn working(beat: &PollRequest) -> u32 {
+    beat.held.iter().filter(|h| !h.interrupted).count() as u32
 }
 
 impl Tables {
@@ -1559,6 +1598,29 @@ impl Tables {
         now: i64,
         extra: &[(&str, AttributeValue)],
     ) -> Result<Option<Lease>, String> {
+        self.claim_over(team, run, holder, round, kind, now, extra, None)
+            .await
+    }
+
+    /// The same. With `read`, only while the run's list of rounds is still
+    /// that text (`RunRecord::rounds_read`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn claim_over(
+        &self,
+        team: &str,
+        run: &str,
+        holder: &str,
+        round: u32,
+        kind: RoundKind,
+        now: i64,
+        extra: &[(&str, AttributeValue)],
+        read: Option<&str>,
+    ) -> Result<Option<Lease>, String> {
+        let same = match read {
+            None => "",
+            Some("") => " AND (attribute_not_exists(local_rounds) OR local_rounds = :read)",
+            Some(_) => " AND local_rounds = :read",
+        };
         let expr = "SET lease_holder = :h, lease_until = :u, local_round = :rd, local_round_kind = :rk, local_seq = :zero, local_diff_hash = :empty, local_end_code = :empty ADD lease_epoch :one";
         let (more, names, values) = set_parts(extra);
         let expr = joined(expr, &more);
@@ -1569,8 +1631,11 @@ impl Tables {
             .key("team_id", s(team))
             .key("run_id", s(run))
             .update_expression(expr)
-            .condition_expression(
-                "attribute_exists(run_id) AND (attribute_not_exists(lease_holder) OR lease_holder = :empty OR lease_until < :now)",
+            .condition_expression(format!(
+                "attribute_exists(run_id) AND (attribute_not_exists(lease_holder) OR lease_holder = :empty OR lease_until < :now){same}"
+            ))
+            .set_expression_attribute_values(
+                read.map(|r| HashMap::from([(":read".to_string(), s(r))])),
             )
             .expression_attribute_values(":h", s(holder))
             .expression_attribute_values(":u", n(now + runner_api::LEASE_SECS))
@@ -2432,6 +2497,8 @@ pub struct RunRecord {
     pub trust: String,
     pub gate: Vec<runner_api::upload::GateNote>,
     pub rounds: Vec<runner_api::machines::RoundView>,
+    /// The list as it was read, which a write in its place is held against.
+    pub rounds_read: String,
     pub repo: String,
     pub ticket_key: String,
     pub assignee_id: String,
@@ -2622,6 +2689,13 @@ fn run_repo(i: &Item) -> String {
 }
 
 impl RunRecord {
+    /// Whether a round of the run is queued for a machine or a machine has it.
+    pub fn is_with_a_machine(&self) -> bool {
+        use LocalState::{MovedToCloud, Pushed};
+        self.executor == Executor::Local
+            && !matches!(self.state, None | Some(Pushed | MovedToCloud))
+    }
+
     pub fn from_item(i: &Item) -> Self {
         RunRecord {
             run_id: gs(i, "run_id"),
@@ -2657,7 +2731,8 @@ impl RunRecord {
             end_code: gs(i, "local_end_code"),
             trust: gs(i, "local_trust"),
             gate: serde_json::from_str(&gs(i, "local_gate")).unwrap_or_default(),
-            rounds: serde_json::from_str(&gs(i, "local_rounds")).unwrap_or_default(),
+            rounds: serde_json::from_str(&gs(i, super::rounds::FIELD)).unwrap_or_default(),
+            rounds_read: gs(i, super::rounds::FIELD),
             repo: run_repo(i),
             repos: gs(i, "local_repos")
                 .split(',')

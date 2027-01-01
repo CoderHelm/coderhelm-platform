@@ -29,7 +29,8 @@ Repos
   coderhelm project link <repo> <folder>   use this clone of the repo
   coderhelm project use <repo> [--clone DIR | --own-copy] [--bring FILE]... [--setup CMD | --no-setup]
                        [--check CMD]... [--workdir DIR] [--shell login|runner] [--port-var NAME | --no-port]
-  coderhelm project clean       remove run copies no run holds
+  coderhelm project clean [folder]   remove run copies no run holds, and list those that stay for their work;
+                       with a folder: remove that one too, with its work
 
 Settings
   coderhelm settings [--json] [--plain]   how runs use this machine; on a terminal, change them with the arrow keys

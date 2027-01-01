@@ -126,15 +126,15 @@ pub(crate) async fn for_machine(
 ) -> MachineRoute {
     let t = tables(state);
     let policy = super::team_policy(state, team).await;
-    let devices = t.devices(team).await.unwrap_or_default();
-    let works = t.team_works(team).await.unwrap_or_default();
+    let devices = super::read_again!(t.devices(team)).unwrap_or_default();
+    let works = super::read_again!(t.team_works(team)).unwrap_or_default();
     let dev = devices.iter().find(|d| d.device_id == device);
     let member = match dev {
         Some(d) => super::member(state, team, &d.person_id).await,
         None => None,
     };
     let settings = match &member {
-        Some(m) => t.settings_of(team, &m.user_id).await.unwrap_or_default(),
+        Some(m) => super::read_again!(t.settings_of(team, &m.user_id)).unwrap_or_default(),
         None => Default::default(),
     };
     let who = match &member {
