@@ -1447,6 +1447,11 @@ async fn take_as_read(
     if let Err(e) = waits {
         tracing::warn!(run_id, error = %e, "A taken-over run's wait wasn't written");
     }
+    let ticket = gs("ticket_id");
+    Box::pin(crate::routes::chat_apps::run_moved(
+        state, &team, &ticket, &run_id,
+    ))
+    .await;
     if settled {
         let line = "The machine had settled the conflict with the base branch, and that wasn't on the pull request yet. Only the copy on that machine has it: a copy made anywhere else starts from the pull request.";
         crate::routes::ticket_comments::note(state, &team, &run_id, line).await;

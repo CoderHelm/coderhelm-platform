@@ -86,10 +86,7 @@ fn s(item: &Item, key: &str) -> String {
 /// page; `None` when nobody has it. An answer, a Retry or a comment would
 /// start another run beside them.
 pub fn person_has(item: &Item) -> Option<String> {
-    let who = common::local_runs::store::person_of(item)?;
-    Some(format!(
-        "{who} took this run over and works on it now. It goes on when they give it back."
-    ))
+    common::local_runs::store::person_has(item)
 }
 
 /// Why a run can't take answers now, in words for a person; `None` when it

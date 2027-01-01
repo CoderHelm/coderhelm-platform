@@ -78,6 +78,9 @@ pub enum Source {
     Api,
     /// A comment on the run's pull request that mentions CoderHelm.
     PrComment,
+    /// A reply in the run's thread (`chat_apps`).
+    Slack,
+    Teams,
     /// A request in a review of the run's pull request, or a comment there
     /// that didn't mention CoderHelm: a round does it, and it isn't part of
     /// the conversation people read.
@@ -98,6 +101,8 @@ impl Source {
             Source::Mcp => "mcp",
             Source::Api => "api",
             Source::PrComment => "pr_comment",
+            Source::Slack => "slack",
+            Source::Teams => "teams",
             Source::Review => "pr_review",
             Source::Ticket => "ticket",
             Source::Voyage => "voyage",
@@ -105,7 +110,8 @@ impl Source {
         }
     }
 
-    /// The sources a caller may name (a PR comment is only the webhook's).
+    /// The sources a caller may name (a PR comment is only the webhook's, a
+    /// chat reply only the chat's).
     pub fn parse(s: &str) -> Option<Source> {
         match s {
             "page" => Some(Source::Page),
@@ -124,6 +130,8 @@ impl Source {
             "mcp" => "from their editor",
             "api" => "through the API",
             "pr_comment" | "pr_review" => "on the pull request",
+            "slack" => "in Slack",
+            "teams" => "in Microsoft Teams",
             "ticket" => "on the ticket",
             "voyage" => "on the voyage",
             _ => "",
@@ -175,8 +183,8 @@ pub struct Message {
     #[serde(default)]
     #[schema(example = "Dana Ortiz")]
     pub by_name: String,
-    /// `page`, `cli`, `mcp`, `api`, `pr_comment`, `pr_review`, `ticket` or
-    /// `voyage`.
+    /// `page`, `cli`, `mcp`, `api`, `pr_comment`, `slack`, `teams`,
+    /// `pr_review`, `ticket` or `voyage`.
     #[schema(example = "page")]
     pub source: String,
     /// The person's words.

@@ -5416,7 +5416,7 @@
             "type": "string"
           },
           "source": {
-            "description": "`page`, `cli`, `mcp`, `api`, `pr_comment`, `pr_review`, `ticket` or\n`voyage`.",
+            "description": "`page`, `cli`, `mcp`, `api`, `pr_comment`, `slack`, `teams`,\n`pr_review`, `ticket` or `voyage`.",
             "examples": [
               "page"
             ],

@@ -1735,6 +1735,11 @@ pub async fn call(
             message: e.to_string(),
         })?;
     req.extensions_mut().insert(caller.clone());
+    answer_of(api, req).await
+}
+
+/// The router's answer to a request the gateway makes itself.
+pub(crate) async fn answer_of(api: &McpApi, req: Request<Body>) -> Result<Value, CallError> {
     let res = match api.0.clone().oneshot(req).await {
         Ok(r) => r,
         Err(e) => match e {},
@@ -3359,6 +3364,28 @@ pub(crate) async fn member_claims(
     email: &str,
     iat: u64,
 ) -> Result<Option<Claims>, String> {
+    read_member(state, team_id, user_id, email, iat, false).await
+}
+
+/// [`member_claims`] from a consistent read, for what can't be undone.
+pub(crate) async fn member_claims_now(
+    state: &AppState,
+    team_id: &str,
+    user_id: &str,
+    email: &str,
+    iat: u64,
+) -> Result<Option<Claims>, String> {
+    read_member(state, team_id, user_id, email, iat, true).await
+}
+
+async fn read_member(
+    state: &AppState,
+    team_id: &str,
+    user_id: &str,
+    email: &str,
+    iat: u64,
+    consistent: bool,
+) -> Result<Option<Claims>, String> {
     use aws_sdk_dynamodb::types::AttributeValue;
     let r = state
         .dynamo
@@ -3366,6 +3393,7 @@ pub(crate) async fn member_claims(
         .table_name(&state.config.users_table_name)
         .key("pk", AttributeValue::S(team_id.to_string()))
         .key("sk", AttributeValue::S(user_id.to_string()))
+        .consistent_read(consistent)
         .send()
         .await
         .map_err(|e| format!("{}", aws_sdk_dynamodb::error::DisplayErrorContext(&e)))?;

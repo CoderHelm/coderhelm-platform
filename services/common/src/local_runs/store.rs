@@ -292,6 +292,15 @@ pub fn person_of(item: &HashMap<String, AttributeValue>) -> Option<String> {
     })
 }
 
+/// Why nothing goes on with a run its person took over, in words for the
+/// page and the chats; `None` when nobody has it.
+pub fn person_has(item: &HashMap<String, AttributeValue>) -> Option<String> {
+    let who = person_of(item)?;
+    Some(format!(
+        "{who} took this run over and works on it now. It goes on when they give it back."
+    ))
+}
+
 fn failed_condition<E: std::fmt::Debug>(e: &aws_sdk_dynamodb::error::SdkError<E>) -> bool {
     format!("{e:?}").contains("ConditionalCheckFailed")
 }

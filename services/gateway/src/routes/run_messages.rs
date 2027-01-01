@@ -219,6 +219,7 @@ pub(super) async fn read_run(state: &AppState, team: &str, run_id: &str) -> Resu
 pub async fn post_message(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
+    chat: Option<Extension<super::chat_apps::caller::ChatCaller>>,
     Path(run_id): Path<String>,
     Json(body): Json<Say>,
 ) -> Result<Json<Said>, Refusal> {
@@ -234,7 +235,12 @@ pub async fn post_message(
         .as_deref()
         .and_then(Source::parse)
         .unwrap_or(Source::Api);
-    say(&state, &claims, &run_id, &body.text, source)
+    // A chat's own key comes with the gateway's request, never from a body.
+    let (source, key) = match chat {
+        Some(Extension(c)) => (c.source, c.key),
+        None => (source, String::new()),
+    };
+    say_once(&state, &claims, &run_id, &body.text, source, &key)
         .await
         .map(Json)
 }
@@ -345,18 +351,6 @@ pub fn conversation_of(run_id: &str, item: &Item, after: Option<&str>) -> Conver
     }
 }
 
-/// The handler's work, for every surface: the run page, the runner's
-/// routes and the MCP tools.
-pub async fn say(
-    state: &AppState,
-    claims: &Claims,
-    run_id: &str,
-    text: &str,
-    source: Source,
-) -> Result<Said, Refusal> {
-    say_once(state, claims, run_id, text, source, "").await
-}
-
 /// The longest key a sender gives a message.
 const KEY_CHARS: usize = 64;
 
@@ -372,8 +366,10 @@ fn had(run_id: String, mut message: Message) -> Said {
     }
 }
 
-/// [`say`], with the sender's own `key` for the message: sent again with the
-/// same key and words, it is the message the run has, and nothing starts.
+/// The handler's work, for every surface: the run page, the runner's
+/// routes, the MCP tools and the chats. `key` is the sender's own for the
+/// message, or empty: sent again with the same key and words, it is the
+/// message the run has, and nothing starts.
 pub async fn say_once(
     state: &AppState,
     claims: &Claims,

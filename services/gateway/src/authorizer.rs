@@ -86,6 +86,14 @@ pub enum Signature {
     /// `webhook-id`, `webhook-timestamp` in seconds, and `webhook-signature`
     /// with a `v1,<base64 of 32 bytes>` entry.
     Task,
+    /// `X-Slack-Signature: v0=<64 hex>` and its timestamp.
+    Slack,
+    /// `Authorization: Bearer <JWT>`, the Bot Framework's token for a team's
+    /// bot in Microsoft Teams.
+    BotFramework,
+    /// `X-CoderHelm-Chat-Signature: t=<unix>,v1=<64 hex>`, from this
+    /// install's own worker.
+    Chat,
 }
 
 /// One route of the HTTP API.
@@ -97,7 +105,8 @@ pub struct Route {
     #[serde(default)]
     pub signature: Option<Signature>,
     /// The signature route's identity source: API Gateway itself answers 401
-    /// when it is missing, without calling the authorizer.
+    /// when it is missing, without calling the authorizer. A route without one
+    /// is refused here instead.
     // Read by infra/lib/api-routes.ts and the tests, not at run time.
     #[serde(default)]
     #[cfg_attr(not(test), allow(dead_code))]
@@ -311,6 +320,28 @@ pub fn signature_well_formed(sig: Signature, ask: &Ask) -> bool {
                     && p.iter().any(|(k, v)| *k == "d" && !v.is_empty())
                     && p.iter()
                         .any(|(k, v)| (*k == "v1" || *k == "v2") && hex64(v))
+            }),
+        Signature::Slack => {
+            ask.header("x-slack-signature")
+                .and_then(|h| h.strip_prefix("v0="))
+                .is_some_and(hex64)
+                && ask.header("x-slack-request-timestamp").is_some_and(digits)
+        }
+        Signature::BotFramework => ask.bearer().is_some_and(|t| {
+            let parts: Vec<&str> = t.split('.').collect();
+            parts.len() == 3
+                && parts.iter().all(|p| {
+                    !p.is_empty()
+                        && p.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                })
+        }),
+        Signature::Chat => ask
+            .header(common::chat_apps::turn::SIGNATURE_HEADER)
+            .and_then(pairs)
+            .is_some_and(|p| {
+                p.iter().any(|(k, v)| *k == "t" && digits(v))
+                    && p.iter().any(|(k, v)| *k == "v1" && hex64(v))
             }),
         Signature::Sns => {
             let kind_ok = ask.header("x-amz-sns-message-type").is_some_and(|t| {

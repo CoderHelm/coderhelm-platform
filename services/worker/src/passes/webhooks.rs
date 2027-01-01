@@ -114,6 +114,8 @@ pub async fn emit_run(state: &WorkerState, team_id: &str, run_id: &str, status: 
 async fn emit_event(state: &WorkerState, team_id: &str, run_id: &str, status: &str) {
     // The run's plan task follows its status (`common::plan_state`).
     super::plan_sync::on_run(state, team_id, run_id).await;
+    // So does the thread it was asked for in.
+    super::chat_turn::on_run(state, team_id, run_id).await;
     if run_event_for(status).is_none() {
         return;
     };

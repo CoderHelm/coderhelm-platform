@@ -35,7 +35,7 @@ pub struct Steer {
     /// The person's name.
     #[serde(default)]
     pub by_name: String,
-    /// `page`, `cli`, `mcp`, `api` or `pr_comment`.
+    /// `page`, `cli`, `mcp`, `api`, `pr_comment`, `slack` or `teams`.
     #[serde(default)]
     pub source: String,
     pub text: String,

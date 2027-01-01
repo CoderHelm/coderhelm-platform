@@ -65,9 +65,16 @@ impl World {
     }
 
     async fn say(&self, role: &str, text: &str) -> Result<super::run_messages::Said, StatusCode> {
-        super::run_messages::say(&self.state, &self.claims_as(role), RUN, text, Source::Page)
-            .await
-            .map_err(|(c, _)| c)
+        super::run_messages::say_once(
+            &self.state,
+            &self.claims_as(role),
+            RUN,
+            text,
+            Source::Page,
+            "",
+        )
+        .await
+        .map_err(|(c, _)| c)
     }
 
     async fn messages(&self, run: &str) -> Vec<steer::Message> {

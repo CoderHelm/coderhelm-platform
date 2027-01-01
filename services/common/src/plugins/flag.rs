@@ -169,6 +169,12 @@ async fn chat_owner(kv: &dyn Kv, key: &str) -> Result<Option<(String, u64)>, Ref
 /// True when `team`'s own settings still name `key` (the index is only a
 /// pointer; the team's settings are the truth).
 async fn still_names(kv: &dyn Kv, team: &str, key: &str) -> bool {
+    // A chat app's workspace: named by the team's own connection.
+    if key.starts_with(crate::chat_apps::store::INDEX_PREFIX) {
+        return crate::chat_apps::store::names(kv, team, key)
+            .await
+            .unwrap_or(true);
+    }
     match settings(kv, team).await {
         Ok(s) => {
             (!s.slack_team_id.is_empty() && slack_key(&s.slack_team_id) == key)
@@ -261,6 +267,10 @@ pub async fn link_teams(kv: &dyn Kv, team: &str, s: &mut TeamSettings) -> Result
 /// that team's settings still name the key.
 pub async fn chat_team(kv: &dyn Kv, key: &str) -> Option<String> {
     let (team, _) = chat_owner(kv, key).await.ok().flatten()?;
+    if key.starts_with(crate::chat_apps::store::INDEX_PREFIX) {
+        let named = crate::chat_apps::store::names(kv, &team, key).await;
+        return named.unwrap_or(false).then_some(team);
+    }
     let s = settings(kv, &team).await.ok()?;
     let named = (!s.slack_team_id.is_empty() && slack_key(&s.slack_team_id) == key)
         || (!s.teams_token.is_empty() && teams_key(&s.teams_token) == key);
