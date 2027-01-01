@@ -140,9 +140,20 @@ fn asking_for_help_never_runs_the_command() {
     let r = coderhelm(&h, &["watch", "--help"]);
     assert_eq!(r.code, Some(0), "{}", r.out);
     assert!(r.out.contains("coderhelm uninstall"), "{}", r.out);
-    // After `--` it is a word of the message, and the command runs.
-    let r = coderhelm(&h, &["say", "FERN-1", "--", "--help"]);
-    assert_ne!(r.code, Some(0), "{}", r.out);
+    // Beside a message, or after `--` as a word of it, nothing was sent, so
+    // it never ends well.
+    for args in [
+        &["say", "FERN-1", "--help"][..],
+        &["say", "FERN-1", "--", "--help"][..],
+        &["answer", "FERN-1", "--help"][..],
+    ] {
+        let r = coderhelm(&h, args);
+        assert_ne!(r.code, Some(0), "{args:?}: {}", r.out);
+    }
+    for cmd in ["say", "answer"] {
+        let r = coderhelm(&h, &[cmd, "--help"]);
+        assert_eq!(r.code, Some(0), "{cmd}: {}", r.out);
+    }
     // Asking changed nothing here.
     assert!(!h.join(".coderhelm/bin").exists());
 }

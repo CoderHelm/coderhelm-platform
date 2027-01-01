@@ -90,7 +90,13 @@ pub fn help_asked(cmd: &str, args: &[String]) -> Option<String> {
         let of = args.iter().find(|a| !asks(a)).map_or("", String::as_str);
         return Some(help_of(of).unwrap_or_else(|| HELP.to_string()));
     }
-    if OWN.contains(&cmd) || !args.iter().take_while(|a| *a != "--").any(|a| asks(&a)) {
+    // These send words: one that didn't go never ends as if it had.
+    let room = match cmd {
+        "say" | "answer" => 1,
+        _ => args.len(),
+    };
+    let mut words = args.iter().take(room).take_while(|a| *a != "--");
+    if OWN.contains(&cmd) || !words.any(|a| asks(&a)) {
         return None;
     }
     Some(help_of(cmd).unwrap_or_else(|| HELP.to_string()))
