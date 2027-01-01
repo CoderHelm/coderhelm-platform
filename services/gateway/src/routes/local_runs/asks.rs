@@ -104,15 +104,10 @@ fn not_found(m: &str) -> Response {
 pub fn can_always(kind: AskKind, subject: &str) -> bool {
     match kind {
         AskKind::Command => {
-            // A rule is only for what was read whole.
+            // A rule is only for what was read whole, and only one that the
+            // runner takes holds.
             runner_api::asks::shown_whole(subject)
-                && runner_api::commands::denied_first_word(subject).is_none()
-                && !subject.contains(['|', ';', '&', '>', '<', '`', '$', '(', ')'])
-                && !subject
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .contains('=')
+                && runner_api::commands::hard_denied(subject).is_none()
         }
         AskKind::Domain => domain_can_always(subject),
         // A tool of the person's own MCP server: "Always" lets runs of this
@@ -587,10 +582,17 @@ async fn answer(
             None => Ok(Did::Nothing(())),
         }
     });
-    match mended.await {
-        Err(r) => r,
-        Ok(()) if a.learned => no,
-        Ok(()) => ok(a),
+    if mended.await.is_err() {
+        // The run reads "always" and goes on; the person hears what holds.
+        tracing::warn!(
+            run_id,
+            ask_id,
+            "An answer's rule wasn't saved, and neither was the note about it"
+        );
+    }
+    match a.learned {
+        true => no,
+        false => ok(a),
     }
 }
 
@@ -802,6 +804,17 @@ mod tests {
         assert!(!can_always(AskKind::Command, "curl https://x.example"));
         assert!(!can_always(AskKind::Command, "FOO=1 npm test"));
         assert!(!can_always(AskKind::Command, "npm test | tee out"));
+        // The runner would drop these.
+        for c in [
+            "bash -lc ls",
+            "node -pe x",
+            "./gradlew test",
+            "npm run 'a b'",
+            "sh -c 'docker ps'",
+            "bash <<'EOF' [new line] docker ps [new line] EOF",
+        ] {
+            assert!(!can_always(AskKind::Command, c), "{c}");
+        }
         // Only a command that was read whole becomes a rule.
         let two = runner_api::asks::subject("npm test # quick\nnode clean.js");
         assert!(!can_always(AskKind::Command, &two));

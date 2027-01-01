@@ -43,8 +43,8 @@ pub const EGRESS: &[&str] = &[
     "cdn.playwright.dev",
 ];
 
-/// Bash rules every run denies.
-pub const DENY_BASH: &[&str] = &[
+/// The git commands every run denies.
+const DENY_GIT: &[&str] = &[
     "Bash(git push)",
     "Bash(git push *)",
     "Bash(git remote *)",
@@ -52,27 +52,18 @@ pub const DENY_BASH: &[&str] = &[
     "Bash(git credential *)",
     "Bash(git submodule *)",
     "Bash(git -c *)",
-    "Bash(curl)",
-    "Bash(curl *)",
-    "Bash(wget)",
-    "Bash(wget *)",
-    "Bash(gh)",
-    "Bash(gh *)",
-    "Bash(sudo *)",
-    "Bash(su *)",
-    "Bash(ssh *)",
-    "Bash(scp *)",
-    "Bash(sftp *)",
-    "Bash(rsync *)",
-    "Bash(nc *)",
-    "Bash(ncat *)",
-    "Bash(telnet *)",
-    "Bash(security *)",
-    "Bash(osascript *)",
-    "Bash(launchctl *)",
-    "Bash(systemctl *)",
-    "Bash(crontab *)",
 ];
+
+/// Bash rules every run denies: [`DENY_GIT`], and each program that reaches
+/// out of the run's copy, alone and with arguments.
+pub fn deny_bash() -> Vec<String> {
+    let mut out: Vec<String> = DENY_GIT.iter().map(|r| r.to_string()).collect();
+    for w in runner_api::commands::NEVER_PROGRAMS {
+        out.push(format!("Bash({w})"));
+        out.push(format!("Bash({w} *)"));
+    }
+    out
+}
 
 /// Shell readers that would show a brought-along `.env` file's values to
 /// Claude: the file is the app's (its commands load it inside the sandbox),
@@ -116,84 +107,9 @@ pub const DENY_READ_HOME: &[&str] = &[
     "~/.gnupg/**",
 ];
 
-// The first words a server command may never start with (shared with the
-// server, which refuses them in the team policy and person settings).
-use runner_api::commands::HARD_DENY_FIRST_WORDS as HARD_DENY_WORDS;
-
-/// Interpreters and runners that take arbitrary code: allowed only with a
-/// fixed subcommand, never alone.
-const NEEDS_SUBCOMMAND: &[&str] = &[
-    "node", "python", "python3", "ruby", "perl", "bash", "sh", "zsh", "fish", "deno", "bun", "npx",
-    "pnpx", "uv", "uvx", "pipx", "php", "java", "dotnet",
-];
-
-/// git subcommands a run may never be allowed.
-const GIT_DENY: &[&str] = &[
-    "push",
-    "remote",
-    "config",
-    "credential",
-    "submodule",
-    "fetch",
-    "pull",
-    "clone",
-    "daemon",
-    "send-email",
-    "filter-branch",
-    "-c",
-    "-C",
-    "--git-dir",
-    "--work-tree",
-    "--exec-path",
-];
-
-/// Why a server command was dropped, or `None` when it may become a rule.
-pub fn hard_denied(cmd: &str) -> Option<&'static str> {
-    let c = cmd.trim();
-    if c.is_empty() || c.len() > 200 {
-        return Some("empty or too long");
-    }
-    if c.chars().any(|ch| ch.is_control()) {
-        return Some("control characters");
-    }
-    // One plain command: no chaining, pipes, redirects, substitution,
-    // globbing, variables, quoting tricks or paths into home.
-    for bad in [
-        ";", "&", "|", "`", "$", ">", "<", "(", ")", "{", "}", "*", "?", "[", "]", "\\", "\"", "'",
-        "~", "!", "#",
-    ] {
-        if c.contains(bad) {
-            return Some("shell syntax");
-        }
-    }
-    let words: Vec<&str> = c.split_whitespace().collect();
-    let first = words[0];
-    if first.contains('/') || first.contains('=') {
-        return Some("a path or an assignment as the program");
-    }
-    let lower = first.to_ascii_lowercase();
-    if HARD_DENY_WORDS.contains(&lower.as_str()) {
-        return Some("a denied program");
-    }
-    if NEEDS_SUBCOMMAND.contains(&lower.as_str()) && words.len() < 2 {
-        return Some("an interpreter without a fixed subcommand");
-    }
-    if NEEDS_SUBCOMMAND.contains(&lower.as_str())
-        && matches!(words[1], "-c" | "-e" | "--eval" | "-p" | "--print" | "-r")
-    {
-        return Some("an interpreter running inline code");
-    }
-    if lower == "git" && words.get(1).is_none_or(|w| GIT_DENY.contains(w)) {
-        return Some("a git command only CoderHelm runs");
-    }
-    if words.iter().any(|w| {
-        let w = w.to_ascii_lowercase();
-        w.contains(".env") || w.contains(".ssh") || w.contains(".aws") || w.starts_with('/')
-    }) {
-        return Some("a credential or absolute path");
-    }
-    None
-}
+// Which commands may become a rule (shared with the server, which offers
+// "always" and saves a rule only for those).
+pub use runner_api::commands::hard_denied;
 
 /// The `Bash(...)` allow rules for the server's commands: each one that
 /// passes [`hard_denied`], exactly and with arguments.
@@ -235,7 +151,7 @@ pub const GIT_ALLOW: &[&str] = &[
 /// The standard build, test, lint and format commands of the common
 /// languages, allowed in every run without a rule of the team's. They run
 /// in the sandbox (writes stay in the worktree, the network on [`EGRESS`]),
-/// and [`DENY_BASH`] and the read denials still win. Every entry passes
+/// and [`deny_bash`] and the read denials still win. Every entry passes
 /// [`hard_denied`] except the `./gradlew` wrapper. No shell readers (`cat`,
 /// `head`, `grep`, `ls`...) and no runner of arbitrary code (`npx`, `npm
 /// exec`, `uv run`): those could read the person's home folder, which the
@@ -332,6 +248,7 @@ impl RunProfile {
     /// loaded: `--setting-sources user` points at the CoderHelm folder,
     /// whose own settings.json is this same template without run rules).
     pub fn settings(&self) -> Value {
+        // The round took out and told what can't be a rule before this.
         let (cmd_rules, _) = command_rules(&self.limits.commands);
         let mut allow: Vec<String> = vec![
             abs_rule("Read", &self.worktree, "/**"),
@@ -342,7 +259,7 @@ impl RunProfile {
         allow.extend(common_dev_rules());
         allow.extend(cmd_rules);
 
-        let mut deny: Vec<String> = DENY_BASH.iter().map(|s| s.to_string()).collect();
+        let mut deny: Vec<String> = deny_bash();
         deny.extend(env_read_denials());
         deny.push("WebFetch".into());
         deny.push("WebSearch".into());
@@ -1155,10 +1072,18 @@ mod tests {
             true
         );
         let deny = strings(&s["permissions"]["deny"]);
-        for r in DENY_BASH {
-            assert!(deny.contains(&r.to_string()), "missing {r}");
+        for r in deny_bash() {
+            assert!(deny.contains(&r), "missing {r}");
         }
         for r in [
+            "Bash(git push *)",
+            "Bash(curl *)",
+            "Bash(docker)",
+            "Bash(docker *)",
+            "Bash(kubectl *)",
+            "Bash(aws *)",
+            "Bash(open *)",
+            "Bash(coderhelm *)",
             "Read(**/.env*)",
             "Read(~/.ssh/**)",
             "Read(~/.aws/**)",
@@ -1169,6 +1094,17 @@ mod tests {
             "Bash(env)",
         ] {
             assert!(deny.contains(&r.to_string()), "missing deny {r}");
+        }
+    }
+
+    /// What reads and moves files in the copy is asked about, not denied.
+    #[test]
+    fn ordinary_file_work_is_not_denied() {
+        let deny = deny_bash();
+        for w in [
+            "rm", "cp", "mv", "cat", "export", "find", "chmod", "npm", "make",
+        ] {
+            assert!(!deny.contains(&format!("Bash({w} *)")), "{w}");
         }
     }
 
@@ -1188,7 +1124,7 @@ mod tests {
         ] {
             assert!(allow.contains(&r.to_string()), "missing allow {r}");
         }
-        let denied_prefixes: Vec<String> = DENY_BASH
+        let denied_prefixes: Vec<String> = deny_bash()
             .iter()
             .map(|r| {
                 r.trim_start_matches("Bash(")
