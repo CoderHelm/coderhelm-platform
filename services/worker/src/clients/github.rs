@@ -7307,8 +7307,22 @@ impl GitHubClient {
         Ok(out)
     }
 
-    /// List check runs for a git ref (branch name or SHA).
+    /// List check runs for a git ref (branch name or SHA), but for
+    /// CoderHelm's own UI proof while it waits for them
+    /// (`common::ui_proof::without_waiting`).
     pub async fn list_check_runs_for_ref(
+        &self,
+        owner: &str,
+        repo: &str,
+        git_ref: &str,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        let all = self.list_every_check_run(owner, repo, git_ref).await?;
+        Ok(common::ui_proof::without_waiting(all))
+    }
+
+    /// The same with CoderHelm's own UI proof while it waits, for the merge
+    /// gate: a proof the repository requires is waited for.
+    pub async fn list_every_check_run(
         &self,
         owner: &str,
         repo: &str,
@@ -7331,6 +7345,21 @@ impl GitHubClient {
             }
         }
         Ok(all)
+    }
+
+    /// The check runs named `name` on commit `head`.
+    pub async fn list_named_checks(
+        &self,
+        owner: &str,
+        repo: &str,
+        head: &str,
+        name: &str,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        let name = urlencoding::encode(name);
+        self.get(&format!(
+            "{API_BASE}/repos/{owner}/{repo}/commits/{head}/check-runs?check_name={name}&per_page=100"
+        ))
+        .await
     }
 
     /// Create a check run on `head_sha` (needs the app's checks:write

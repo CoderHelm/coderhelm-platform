@@ -102,6 +102,20 @@ async fn read_item(state: &AppState, team_id: &str, repo: &str) -> Result<Option
         .map_err(|e| internal("Failed to read the simulator proof", e.to_string()))
 }
 
+/// The label that asks for a simulator's proof, when the repository's proofs
+/// run on one.
+pub(super) async fn label_of(
+    state: &AppState,
+    team_id: &str,
+    repo: &str,
+) -> Result<Option<String>, Fail> {
+    let item = read_item(state, team_id, repo).await?;
+    Ok(item
+        .and_then(|i| ExpoProof::from_item(&i))
+        .filter(|e| e.when != expo::When::Off)
+        .map(|e| e.label.trim().to_string()))
+}
+
 async fn secrets_of(
     state: &AppState,
     team_id: &str,
@@ -249,7 +263,9 @@ pub(super) async fn on_pull_request(
     };
     person.installation_id = installation_id;
     let wanted = match read_item(state, team_id, &person.repo).await {
-        Ok(Some(item)) => ExpoProof::from_item(&item).is_some_and(|e| e.wants_from_person(&labels)),
+        Ok(Some(item)) => {
+            ExpoProof::from_item(&item).is_some_and(|e| e.wants_from_person(&labels).is_some())
+        }
         _ => false,
     };
     if !wanted {

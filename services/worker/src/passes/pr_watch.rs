@@ -40,7 +40,7 @@ use crate::clients::github::GitHubClient;
 use crate::WorkerState;
 
 /// Finished runs are watched this long after they last changed.
-pub const WATCH_DAYS: i64 = 14;
+pub const WATCH_DAYS: i64 = common::ui_proof::FOLLOW_DAYS;
 /// Pull requests one sweep reads from GitHub; the least recently looked at
 /// go first, so every one is reached.
 pub const SWEEP_MAX_LOOKS: usize = 40;
@@ -347,18 +347,31 @@ pub fn preview_due(stored: &str, head: &str, fresh: bool, now: &str) -> bool {
 }
 
 /// Whether the head's UI proof is still to be made: its preview reading is
-/// settled on this head with a visible surface, and no UI proof of this
-/// head is kept (`common::ui_proof::due`).
-pub fn ui_proof_due(stored: &str, preview: &str, head: &str) -> bool {
+/// settled on this head, and no UI proof of this head is kept, or a person
+/// asked for a video (`common::ui_proof::due`). `simulator`: the
+/// repository's proofs run on one, where `ui_proof_expo` queues them.
+pub fn ui_proof_due(stored: &str, preview: &str, head: &str, asked: bool, simulator: bool) -> bool {
     let Some(pv) = common::preview::State::from_json(preview).filter(|p| p.head == head) else {
         return false;
     };
-    common::ui_proof::due(
-        stored,
-        head,
-        !pv.pending(),
-        pv.stage != common::preview::Stage::NotNeeded,
-    )
+    common::ui_proof::due(stored, head, !pv.pending(), asked, simulator)
+}
+
+/// Whether the head's proof only waits for the head's other checks, as it
+/// did on the last look (`wait`, `common::ui_proof::Wait`): nothing is due
+/// then, and the rest of the watch goes on. `fresh`: this look read
+/// something new. `says`: the head's check is to say it.
+pub fn ui_proof_rests(wait: &str, head: &str, fresh: bool, now: i64, says: bool) -> bool {
+    common::ui_proof::Wait::from_json(wait).is_some_and(|w| w.rests(head, fresh, now, says))
+}
+
+/// The act left once the preview was looked at: a look for the UI proof
+/// alone that moved nothing was no act, and nothing waits behind it.
+pub fn after_preview(act: Act, performed: Performed, preview_due: bool) -> Act {
+    if act == Act::Preview && performed == Performed::NotStarted && !preview_due {
+        return Act::Nothing;
+    }
+    act
 }
 
 /// Whether the proof the run's own review asks for is owed on the head: the
@@ -438,6 +451,16 @@ pub struct Candidate {
     pub preview: String,
     /// The head's UI proof as last recorded (`ui_proof`), "" when none.
     pub ui_proof: String,
+    /// A person asked for a video of it (`common::ui_proof::Ask`).
+    pub video_asked: bool,
+    /// What it waits for (`common::ui_proof::Wait`), "" when nothing.
+    pub ui_wait: String,
+    /// The newest head a UI proof was written down for
+    /// (`common::ui_proof::HEAD_FIELD`), "" when none.
+    pub ui_head: String,
+    /// The head whose UI proof check doesn't say yet what the run keeps
+    /// (`common::ui_proof::UNSAID_FIELD`).
+    pub ui_unsaid: String,
     /// The run ended failed on red checks and its only pull request is
     /// recorded as merged: nothing failed ([`settle_merged`]).
     pub merged_red: bool,
@@ -521,6 +544,10 @@ pub fn candidate_of(item: &HashMap<String, AttributeValue>) -> Option<Candidate>
         updated_at: s("updated_at"),
         preview: s(common::preview::FIELD),
         ui_proof: s(common::ui_proof::FIELD),
+        video_asked: item.contains_key(common::ui_proof::ASK_FIELD),
+        ui_wait: s(common::ui_proof::WAIT_FIELD),
+        ui_head: s(common::ui_proof::HEAD_FIELD),
+        ui_unsaid: s(common::ui_proof::UNSAID_FIELD),
         merged_red: s("status") == common::run_status::FAILED
             && s("error_kind") == RED_CI
             && s("pr_outcome") == "merged"
@@ -1103,31 +1130,24 @@ async fn preview(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> P
     }
     // The UI proof of the head (`ui_proof`), once its preview reading is
     // settled: scenarios per criterion on the head and the base, its check
-    // on the head, and what fails on the head back to the coder with the
-    // head's frames.
+    // on the head, and what fails on the head back to the coder.
     if !st.pending() && !UI_PROVING.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        let (ui, fresh) = super::ui_proof::prove(state, github, p, &st, &pr).await;
+        let made = super::ui_proof::prove(state, github, p, &st, &pr).await;
         UI_PROVING.store(false, std::sync::atomic::Ordering::SeqCst);
-        if let (Some(ui), true) = (ui, fresh) {
+        if let (Some(ui), true) = (made.st, made.fresh) {
             proved = true;
             super::description::rebuild_run(
                 state, github, &c.team_id, &c.run_id, &c.owner, &c.repo, c.pr,
             )
             .await;
-            let app = common::public_urls::app_url(&state.config.stage);
-            let run_url = if app.is_empty() {
-                String::new()
-            } else {
-                format!("{app}/runs/detail?id={}", c.run_id)
-            };
-            super::ui_proof::check(github, &c.owner, &c.repo, &ui, &run_url).await;
+            super::ui_proof::say_kept(state, github, &p, &ui.head).await;
             let items = common::ui_proof::present::coder_items(&ui);
             if !items.is_empty() {
                 let queued = super::resume::queue_own_review_round(
                     state, github, &c.team_id, &c.run_id, &ui.head, &items,
                 )
                 .await;
-                info!(run_id = %c.run_id, pr = c.pr, items = items.len(), queued = ?matches!(queued, super::resume::OwnRound::Fixing), "PR watch: the UI proof sent work back to the coder with the head's frames");
+                info!(run_id = %c.run_id, pr = c.pr, items = items.len(), queued = ?matches!(queued, super::resume::OwnRound::Fixing), "PR watch: the UI proof sent work back to the coder");
             }
         }
     }
@@ -1153,7 +1173,11 @@ async fn preview(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> P
         )
         .await;
     }
-    Performed::Settled
+    if moved {
+        Performed::Settled
+    } else {
+        Performed::NotStarted
+    }
 }
 
 /// Runs one process's owed proofs one at a time: a sandbox route runs a
@@ -1501,7 +1525,7 @@ pub async fn look(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> 
         }
     };
     let mut seen = seen;
-    seen.preview_due = seen.open
+    let preview_itself = seen.open
         && (preview_due(
             &c.preview,
             &seen.head,
@@ -1509,15 +1533,57 @@ pub async fn look(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> 
             &chrono::Utc::now().to_rfc3339(),
         ) || common::preview::State::from_json(&c.preview).is_some_and(|st| {
             st.head == seen.head && super::preview::unread_failure(&st, &seen.failing)
-        }) || ui_proof_due(&c.ui_proof, &c.preview, &seen.head));
+        }));
+    // How the repository's UI proofs are set now: a check that holds follows
+    // it on this look. Not read, it is asked again on the next.
+    let ui_setting = if seen.open && !seen.head.is_empty() {
+        super::ui_proof::setting(state, &c.team_id, &format!("{}/{}", c.owner, c.repo))
+            .await
+            .ok()
+    } else {
+        None
+    };
+    let mut ui_proof = c.ui_proof.clone();
+    if let Some(set) = ui_setting {
+        if let Some(now) = super::ui_proof::follow(state, github, c, &seen.head, set.required).await
+        {
+            ui_proof = now;
+        }
+    }
+    seen.preview_due = preview_itself
+        || ui_setting.is_some_and(|set| {
+            let stands = common::ui_proof::State::from_json(&ui_proof)
+                .is_some_and(|s| s.finished(&seen.head));
+            ui_proof_due(
+                &ui_proof,
+                &c.preview,
+                &seen.head,
+                c.video_asked,
+                set.simulator,
+            ) && !ui_proof_rests(
+                &c.ui_wait,
+                &seen.head,
+                kept.is_none(),
+                chrono::Utc::now().timestamp(),
+                set.required && !stands,
+            )
+        });
     let mut act = resume_after_limit(&c.status, &seen, &c.marks, &c.limit_ended)
         .unwrap_or_else(|| decide_all(&c.status, &seen, &c.marks));
+    let mut performed = Performed::NotStarted;
+    let mut stands_now = false;
+    if act == Act::Preview {
+        performed = perform(state, github, c, &seen, &act).await;
+        act = after_preview(act, performed, preview_itself);
+    }
+    // After the look for the UI proof, which may have moved nothing: a proof
+    // the review asks for waits behind none of it.
     if act == Act::Nothing && proof_due(&c.status, &seen, &c.marks, &c.owed_proofs, &c.proof_plan) {
         act = Act::ProveOwed;
     }
-    let mut performed = Performed::NotStarted;
-    let mut stands_now = false;
-    if matches!(act, Act::Preview | Act::ProveOwed) {
+    if act == Act::Preview {
+        // Done above.
+    } else if act == Act::ProveOwed {
         performed = perform(state, github, c, &seen, &act).await;
     } else if let Some((field, value)) = act.claim(&seen) {
         if !claim(state, c, field, &value).await {
@@ -1602,11 +1668,11 @@ pub async fn look(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> 
             )
         }
     };
+    if open && ui_setting.is_some_and(|set| set.simulator) {
+        super::ui_proof_expo::queue_due(state, c, &ui_proof, &head).await;
+    }
     // The description's top line says what the pull request waits on:
     // rebuilt when that changed.
-    if open {
-        super::ui_proof_expo::queue_due(state, c, &head).await;
-    }
     let was = c.waiting_line(Standing::from_json(&c.standing).as_ref());
     let now = c.waiting_line(Some(&s));
     record_look(state, c, Some(&s), probe.as_deref()).await;

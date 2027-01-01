@@ -3,20 +3,22 @@
 //! gets back.
 //!
 //! - The block is rebuilt from the run's [`State`] on every push: a line on
-//!   what ran where, then per criterion its verdict, the base's and the
-//!   head's decisive frames, cut to what the assertion is about so they read
-//!   on a phone too (images on CoderHelm's private screenshots ref, shown
-//!   only to people who can read the repository, the whole page one click
-//!   away), and one GIF of the deciding moment, cut the same way; the video,
-//!   the trace and every frame are on the run page.
+//!   what ran where, the link to the video when there is one, then what was
+//!   checked, each with its result. No picture or video a browser took is
+//!   ever put on GitHub: whoever can read a repository isn't always allowed to
+//!   see the run, and a file GitHub was given can't be taken back for sure.
+//!   They are on the run page. A simulator's frames ([`super::expo`]) are
+//!   kept on the repository and shown here, before and after the change.
 //! - The check is neutral unless the repository requires the proof, then
-//!   green only when every criterion passes on the head. Its text always
-//!   says what wasn't verified and why ([`State::unverified`]); "nothing"
-//!   only when everything was.
+//!   green only when every criterion passes on the head, or the change
+//!   touches no screen. Until then it holds: no wait, no limit and no ask
+//!   lets a merge through, and it always says why it holds and how to go on
+//!   ([`on_head`]). Its text also says what wasn't verified and why
+//!   ([`State::unverified`]); "nothing" only when everything was.
 
 use serde_json::{json, Value};
 
-use super::{CriterionProof, State, Verdict, CHECK_NAME, HEADING};
+use super::{listed, CriterionProof, State, Verdict, Wait, CHECK_NAME, HEADING};
 
 fn short(sha: &str) -> &str {
     &sha[..sha.len().min(7)]
@@ -181,9 +183,44 @@ fn sides_line(st: &State) -> String {
         "the base branch not reached".to_string()
     };
     format!(
-        "Checked on `{}`: this pull request on {head}, {base}.",
-        short(&st.head)
+        "Checked on `{}`{}: this pull request on {head}, {base}.",
+        short(st.media_head()),
+        if st.media_head() == st.head {
+            String::new()
+        } else {
+            format!(" (the screens are the same on `{}`)", short(&st.head))
+        }
     )
+}
+
+/// A length as a person says it: "14 seconds", "1 minute 5 seconds".
+fn length(secs: f32) -> String {
+    let s = (secs.round() as u64).max(1);
+    let n = |k: u64, w: &str| format!("{k} {w}{}", if k == 1 { "" } else { "s" });
+    match (s / 60, s % 60) {
+        (0, s) => n(s, "second"),
+        (m, 0) => n(m, "minute"),
+        (m, s) => format!("{} {}", n(m, "minute"), n(s, "second")),
+    }
+}
+
+/// The link to the videos on the run page, one line; "" when none was kept.
+fn film_line(st: &State, run_url: &str) -> String {
+    let films = st.films();
+    let (Some((_, head, base)), Some(url)) = (films.first(), https(run_url)) else {
+        return String::new();
+    };
+    let what = match (films.len(), *head > 0.0, *base > 0.0) {
+        (1, true, true) => format!(
+            "Watch it before and after the change ({} and {})",
+            length(*base),
+            length(*head)
+        ),
+        (1, true, false) => format!("Watch it on this pull request ({})", length(*head)),
+        (1, false, _) => format!("Watch it before the change ({})", length(*base)),
+        _ => format!("Watch the {} videos", films.len()),
+    };
+    format!("**[{what}]({url}#ui-proof)**. It opens in CoderHelm, for people who can see this run.")
 }
 
 /// The decisive assertion of a leg: its first failure, else its last.
@@ -225,13 +262,24 @@ fn side_frame(title: &str, leg: &super::Leg, criterion: &str) -> String {
     out
 }
 
+/// A criterion as the block shows it, by what the state holds: a
+/// simulator's proof with its frames, which are on GitHub; a browser's with
+/// each check's result, and its pictures only on the run page.
 fn criterion_block(i: usize, c: &CriterionProof, st: &State) -> String {
-    let v = c.verdict();
+    if st.on_simulator() {
+        criterion_frames(i, c, st)
+    } else {
+        criterion_checks(i, c, st)
+    }
+}
+
+/// A criterion with its decisive frame before and after the change.
+fn criterion_frames(i: usize, c: &CriterionProof, st: &State) -> String {
     let mut out = format!(
-        "**{}. {}** {}",
+        "\n**{}. {}** {}",
         i + 1,
         c.criterion.trim().trim_end_matches('.'),
-        verdict_words(&v, &st.base_ref)
+        verdict_words(&c.verdict(), &st.base_ref)
     );
     if c.head.ran || c.base.ran {
         let base = format!(
@@ -264,25 +312,63 @@ fn criterion_block(i: usize, c: &CriterionProof, st: &State) -> String {
     out
 }
 
+/// A criterion with what was checked on the pull request, each marked
+/// passed, failed or couldn't check.
+fn criterion_checks(i: usize, c: &CriterionProof, st: &State) -> String {
+    let mut out = format!(
+        "{}. **{}.** {}",
+        i + 1,
+        c.criterion.trim().trim_end_matches('.'),
+        verdict_words(&c.verdict(), &st.base_ref)
+    );
+    if c.head.ran {
+        for a in &c.head.assertions {
+            out.push_str(&format!(
+                "\n   - {}: {}",
+                result_words(a.passed),
+                crate::pr_body::one_line(&a.says)
+            ));
+        }
+    }
+    out
+}
+
+/// A check's result as it reads everywhere.
+pub fn result_words(passed: Option<bool>) -> &'static str {
+    match passed {
+        Some(true) => "Passed",
+        Some(false) => "Failed",
+        None => "Couldn't check",
+    }
+}
+
 /// The "UI proof" block of the description, `None` when the change
-/// touches no screen. `run_url`: the run page, where the video, trace and
-/// every frame are.
+/// touches no screen, or while it is being recorded. `run_url`: the run
+/// page, where the video, trace and every frame are.
 pub fn block(st: &State, run_url: &str) -> Option<String> {
-    if !st.screen || st.head.is_empty() {
+    if !st.screen || st.off || st.recording || st.head.is_empty() {
         return None;
+    }
+    if !st.limit.is_empty() {
+        return Some(format!("{HEADING}\n\nNothing was made: {}.", st.limit));
     }
     let mut out = format!("{HEADING}\n\n{}", sides_line(st));
     if !st.criteria.is_empty() {
         out.push_str(&format!(" {}", tally(st)));
     }
-    if let Some(u) = https(run_url) {
+    let film = film_line(st, run_url);
+    if !film.is_empty() {
+        out.push_str(&format!("\n\n{film}"));
+    } else if let Some(u) = https(run_url) {
         out.push_str(&format!(
-            " The videos, traces and every frame at desktop and phone width are on the [run page]({u})."
+            " The pictures are on the [run page]({u}#ui-proof)."
         ));
     }
+    if !st.criteria.is_empty() && !st.on_simulator() {
+        out.push('\n');
+    }
     for (i, c) in st.criteria.iter().enumerate() {
-        out.push_str("\n\n");
-        out.push_str(&criterion_block(i, c, st));
+        out.push_str(&format!("\n{}", criterion_block(i, c, st)));
     }
     let open = st.unverified();
     if !open.is_empty() {
@@ -311,12 +397,16 @@ fn upper_first(s: &str) -> String {
 
 /// The check's conclusion: neutral unless the repository requires the
 /// proof; then success only when there are criteria and every one passes
-/// on the head.
+/// on the head, or the change touches no screen. Waiting, stopped by a
+/// limit or not run, it holds the merge.
 pub fn conclusion(st: &State) -> &'static str {
-    if !st.required {
+    if !st.required || st.off {
         return "neutral";
     }
-    if !st.screen {
+    if st.recording || !st.limit.is_empty() {
+        return "failure";
+    }
+    if st.no_screen() {
         return "success";
     }
     let v = st.verdicts();
@@ -329,11 +419,42 @@ pub fn conclusion(st: &State) -> &'static str {
 
 /// The check's title, one line.
 pub fn title(st: &State) -> String {
-    if !st.screen {
+    if st.off {
+        return "UI proof is off for this repository".into();
+    }
+    if st.recording {
+        return "Checking the change now".into();
+    }
+    let because = |why: &str| {
+        crate::truncate_str(
+            &format!("Couldn't be checked: {}", why.trim_end_matches('.')),
+            250,
+        )
+        .replace('`', "")
+    };
+    if !st.limit.is_empty() {
+        return if st.required {
+            because(&st.limit)
+        } else {
+            "Nothing was made: a limit was reached".into()
+        };
+    }
+    if st.no_screen() {
         return "No screen changed".into();
     }
-    if st.criteria.is_empty() {
-        return "Nothing could be checked in a browser".into();
+    // Where it holds the merge, the title says why.
+    let why = [&st.why, &st.head_side.why]
+        .into_iter()
+        .find(|w| !w.is_empty())
+        .cloned()
+        .or_else(|| {
+            st.verdicts().into_iter().find_map(|(_, v)| match v {
+                Verdict::Unverified(w) => Some(w),
+                _ => None,
+            })
+        });
+    if st.criteria.is_empty() || (st.required && !st.criteria.iter().any(|c| c.head.ran)) {
+        return why.map_or("Nothing could be checked".into(), |w| because(&w));
     }
     // A check's title is plain text: no code marks.
     upper_first(&tally(st)).replace('`', "")
@@ -342,6 +463,21 @@ pub fn title(st: &State) -> String {
 /// The check's summary: each criterion's verdict, then what wasn't
 /// verified and why, always.
 pub fn summary(st: &State, run_url: &str) -> String {
+    if st.off {
+        return "Nothing ran. An admin can turn it on in Settings, Repositories, Preview access."
+            .into();
+    }
+    let held = way_on(st, run_url);
+    if !st.limit.is_empty() {
+        return format!("Nothing ran on `{}`: {}.{held}", short(&st.head), st.limit);
+    }
+    if st.label_missing() {
+        return format!(
+            "Nothing ran on `{}`: {}.{held}",
+            short(&st.head),
+            st.why.trim_end_matches('.')
+        );
+    }
     let mut out = String::new();
     if !st.screen {
         out.push_str(&format!(
@@ -376,15 +512,131 @@ pub fn summary(st: &State, run_url: &str) -> String {
             out.push_str(&format!("\n- {what}: {why}"));
         }
     }
+    out.push_str(&held);
     if !st.required {
         out.push_str("\n\nThis check doesn't block merging. It fails only for a repository that turns on **UI proof required** (Settings, Repositories, Preview access).");
     }
     if let Some(u) = https(run_url) {
         out.push_str(&format!(
-            "\n\nVideos, traces and every frame: [the run page]({u})."
+            "\n\nVideos, traces and every frame: [the run page]({u}#ui-proof)."
         ));
     }
     crate::truncate_str(&out, 60_000).to_string()
+}
+
+/// The way past a required proof on a commit that has no check for it.
+pub const TURN_OFF_HERE: &str =
+    "An admin can also turn off **Required to merge** in Settings, Repositories, Preview access.";
+/// The way past a required proof that isn't there.
+const TURN_OFF: &str = "An admin can also turn off **Required to merge** in Settings, Repositories, Preview access: the check then lets the merge go, without a push.";
+
+/// How to go on where the check holds the merge; "" where it doesn't.
+fn way_on(st: &State, run_url: &str) -> String {
+    if conclusion(st) != "failure" {
+        return String::new();
+    }
+    // No run follows a person's own pull request.
+    let person = st.app && https(run_url).is_none();
+    let next = if !st.limit.is_empty() {
+        if st.again_at > 0 {
+            "CoderHelm tries again by itself."
+        } else {
+            ""
+        }
+    } else if !st.failing().is_empty() && person {
+        "A new commit is checked again while the label is on."
+    } else if !st.failing().is_empty() {
+        "CoderHelm fixes what is still broken, and checks the commit it pushes."
+    } else if st.label_missing() {
+        "The proof starts when the label is added."
+    } else if st.app || st.on_simulator() {
+        "To try again on this commit, add the label again."
+    } else if https(run_url).is_some() {
+        "To try again on this commit, press **Record a video** on the run page."
+    } else {
+        ""
+    };
+    let off = if person {
+        "An admin can also turn off **Required to merge** in Settings, Repositories, Preview access; add the label again after that."
+    } else {
+        TURN_OFF
+    };
+    let all: Vec<&str> = [
+        "This repository requires the UI proof, so the merge is held.",
+        next,
+        off,
+    ]
+    .into_iter()
+    .filter(|s| !s.is_empty())
+    .collect();
+    format!("\n\n{}", all.join(" "))
+}
+
+/// What a look has for the head's check.
+#[derive(Debug, Clone, Copy)]
+pub enum Next<'a> {
+    /// The proof waits for the head's other checks.
+    Waits(&'a Wait),
+    /// The proof starts.
+    Starts(&'a State),
+    /// What came of it.
+    Is(&'a State),
+}
+
+/// The check to write on the head for `next`, `None` to leave the one there.
+/// A finished proof of this head (`kept`) keeps its check until another
+/// finished one replaces it; a proof that isn't required says nothing while
+/// it waits or runs.
+pub fn on_head(kept: Option<&State>, next: Next, run_url: &str) -> Option<Value> {
+    let stands = |head: &str| kept.is_some_and(|k| k.finished(head));
+    match next {
+        Next::Waits(w) => (w.said && !stands(&w.head)).then(|| wait_body(w, run_url)),
+        Next::Starts(st) => (st.required && !stands(&st.head)).then(|| starts_body(st, run_url)),
+        Next::Is(st) => (!(st.head.is_empty() || st.recording)
+            && (st.screen || st.required)
+            && (st.finished(&st.head) || !stands(&st.head)))
+        .then(|| check_body(st, run_url)),
+    }
+}
+
+/// The check of `head` as the run keeps it: what its proof waits for, that
+/// it is being made, or what came of it. `None` when nothing is kept of this
+/// head.
+pub fn kept_body(
+    kept: Option<&State>,
+    wait: Option<&Wait>,
+    head: &str,
+    run_url: &str,
+) -> Option<Value> {
+    let kept = kept.filter(|k| k.head == head);
+    if let Some(w) = wait.filter(|w| w.head == head) {
+        if !kept.is_some_and(|k| k.finished(head)) {
+            return Some(wait_body(w, run_url));
+        }
+    }
+    let st = kept?;
+    Some(if st.recording && st.required {
+        starts_body(st, run_url)
+    } else {
+        check_body(st, run_url)
+    })
+}
+
+/// The check of a required proof that is being made.
+fn starts_body(st: &State, run_url: &str) -> Value {
+    let mut b = json!({
+        "name": CHECK_NAME,
+        "head_sha": st.head,
+        "status": "in_progress",
+        "output": {
+            "title": "Checking the change now",
+            "summary": format!("CoderHelm clicks through the change on `{}`. This repository requires the UI proof, so the merge waits for what it finds.", short(&st.head)),
+        },
+    });
+    if let Some(u) = https(run_url) {
+        b["details_url"] = json!(u);
+    }
+    b
 }
 
 /// The check run's body (create or update) for `head`.
@@ -411,9 +663,59 @@ pub fn check_body(st: &State, run_url: &str) -> Value {
     b
 }
 
+/// The check of a head whose proof waits for its other checks: it holds
+/// while the repository requires the proof, and lets go when it no longer
+/// does (`said` taken back).
+pub fn wait_body(w: &Wait, run_url: &str) -> Value {
+    let head = short(&w.head);
+    let (title, conclusion, summary) = if !w.said {
+        (
+            format!("Waiting for {}", w.waits.words()),
+            Some("neutral"),
+            format!(
+                "Nothing ran on `{head}` yet. This repository doesn't require the UI proof, so this check doesn't hold the merge."
+            ),
+        )
+    } else if !w.over {
+        (
+            format!("Waiting for {}", w.waits.words()),
+            None,
+            format!(
+                "CoderHelm checks the change on `{head}` once its other checks have finished, whether they pass or not. After an hour it doesn't wait any longer. This repository requires the UI proof, so the merge waits for it. {TURN_OFF}"
+            ),
+        )
+    } else {
+        (
+            format!(
+                "Couldn't be checked yet: after an hour it still waits for {}",
+                w.waits.words()
+            ),
+            Some("failure"),
+            format!(
+                "The app's update for `{head}` wasn't published when CoderHelm looked for it. This repository requires the UI proof, so the merge is held. Open {} on GitHub: it may be stuck, or waiting for a person's approval. Once it finishes, CoderHelm makes the UI proof by itself. {TURN_OFF}",
+                listed(&w.waits.unfinished)
+            ),
+        )
+    };
+    let mut b = json!({
+        "name": CHECK_NAME,
+        "head_sha": w.head,
+        "status": "in_progress",
+        "output": { "title": crate::truncate_str(&title, 250), "summary": summary },
+    });
+    if let Some(c) = conclusion {
+        b["status"] = json!("completed");
+        b["conclusion"] = json!(c);
+    }
+    if let Some(u) = https(run_url) {
+        b["details_url"] = json!(u);
+    }
+    b
+}
+
 /// What goes back to the coder: each criterion failing on the head, with
-/// the assertion, its error and the head's frames, so its next round sees
-/// what the browser saw.
+/// the assertion, its error, what the page's console said and the steps
+/// that led there.
 pub fn coder_items(st: &State) -> Vec<String> {
     st.criteria
         .iter()
@@ -424,10 +726,11 @@ pub fn coder_items(st: &State) -> Vec<String> {
                     st.head_side.label(),
                     c.criterion.trim().trim_end_matches('.')
                 );
-                let frames: Vec<String> = [c.head.decisive("desktop"), c.head.decisive("phone")]
+                // Only a simulator's are addresses the coder can open.
+                let frames: Vec<&str> = [c.head.decisive("desktop"), c.head.decisive("phone")]
                     .into_iter()
+                    .filter(|_| st.on_simulator())
                     .filter_map(https)
-                    .map(str::to_string)
                     .collect();
                 if !frames.is_empty() {
                     line.push_str(&format!("; the head's frames: {}", frames.join(" , ")));

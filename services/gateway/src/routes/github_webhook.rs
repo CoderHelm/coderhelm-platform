@@ -2553,7 +2553,7 @@ pub(super) async fn handle_pull_request(
                 .table_name(&state.config.runs_table_name)
                 .key("team_id", attr_s(team_id))
                 .key("run_id", attr_s(&run_id))
-                .update_expression("SET pr_outcome = :o, pr_closed_at = :c, pr_opened_at = :op REMOVE local_ended_round")
+                .update_expression("SET pr_outcome = :o, pr_closed_at = :c, pr_opened_at = :op REMOVE local_ended_round, ui_proof_ask, ui_proof_wait")
                 .expression_attribute_values(":o", attr_s("closed"))
                 .expression_attribute_values(":c", attr_s(pr["closed_at"].as_str().unwrap_or("")))
                 .expression_attribute_values(":op", attr_s(pr["created_at"].as_str().unwrap_or("")))
@@ -2681,7 +2681,8 @@ pub(super) async fn handle_pull_request(
                 update = update.expression_attribute_values(":hc", attr_n(n));
             }
             // A round its machine never took is over with the pull request.
-            expr.push_str(" REMOVE local_ended_round");
+            // So are a video asked for on it and the wait of its UI proof.
+            expr.push_str(" REMOVE local_ended_round, ui_proof_ask, ui_proof_wait");
             if let Err(e) = update.update_expression(expr).send().await {
                 error!(team_id, run_id, pr_number, error = %e, "Could not record the merge on the run");
             } else {

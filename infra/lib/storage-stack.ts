@@ -136,6 +136,14 @@ export class StorageStack extends cdk.Stack {
           noncurrentVersionExpiration: cdk.Duration.days(1),
         },
         {
+          // UI proof: the videos, pictures and traces of a pull request
+          // (common::ui_proof::media, KEEP_DAYS). Deleted after 30 days
+          // whatever the repository's setting says by then.
+          prefix: "ui-proof/",
+          expiration: cdk.Duration.days(30),
+          noncurrentVersionExpiration: cdk.Duration.days(1),
+        },
+        {
           // Move old run artifacts to Infrequent Access after 90 days
           transitions: [
             {

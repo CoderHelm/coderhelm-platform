@@ -906,18 +906,38 @@ pub async fn load_graph_dated(
     bucket: &str,
     team_id: &str,
 ) -> Option<(Value, i64)> {
-    let obj = s3
+    read_graph(s3, bucket, team_id).await.ok().flatten()
+}
+
+/// [`load_graph_dated`] for a caller that settles something on there being
+/// no map: `None` only when the team has none, or one of another version,
+/// and an error when it couldn't be read.
+pub async fn read_graph(
+    s3: &aws_sdk_s3::Client,
+    bucket: &str,
+    team_id: &str,
+) -> Result<Option<(Value, i64)>, String> {
+    let got = s3
         .get_object()
         .bucket(bucket)
         .key(graph_key(team_id))
         .send()
-        .await
-        .ok()?;
+        .await;
+    let obj = match got {
+        Ok(o) => o,
+        Err(e) if e.as_service_error().is_some_and(|e| e.is_no_such_key()) => return Ok(None),
+        Err(e) => return Err(format!("{}", aws_sdk_s3::error::DisplayErrorContext(e))),
+    };
     let at = obj.last_modified().map(|t| t.secs()).unwrap_or(0);
-    let bytes = obj.body.collect().await.ok()?.into_bytes();
-    let json = gunzip(&bytes, MAX_GRAPH_BYTES)?;
-    let v: Value = serde_json::from_slice(&json).ok()?;
-    (v["schema"] == GRAPH_SCHEMA).then_some((v, at))
+    let bytes = obj
+        .body
+        .collect()
+        .await
+        .map_err(|e| e.to_string())?
+        .into_bytes();
+    let json = gunzip(&bytes, MAX_GRAPH_BYTES).ok_or("the app map couldn't be unpacked")?;
+    let v: Value = serde_json::from_slice(&json).map_err(|e| e.to_string())?;
+    Ok((v["schema"] == GRAPH_SCHEMA).then_some((v, at)))
 }
 
 /// When the team's map was written (unix seconds, 0 if not known), without

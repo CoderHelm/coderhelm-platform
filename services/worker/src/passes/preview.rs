@@ -210,14 +210,17 @@ pub(crate) fn hidden_failures(listing: &serde_json::Value, covers: &[pv::Coverin
         .collect()
 }
 
-/// The repository's preview access with its opened secret ("" when it has
-/// none). None when the team saved none.
-pub(crate) async fn load_access(
+/// The repository's preview access record; an error when it couldn't be
+/// read, which is not the same as none being saved.
+async fn access_record(
     state: &WorkerState,
     team_id: &str,
     repo: &str,
-) -> Option<(PreviewAccess, String)> {
-    let item = state
+) -> Result<
+    Option<std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue>>,
+    String,
+> {
+    state
         .dynamo
         .get_item()
         .table_name(&state.config.settings_table_name)
@@ -225,9 +228,65 @@ pub(crate) async fn load_access(
         .key("sk", attr_s(&pa::sk(repo)))
         .send()
         .await
-        .ok()?
-        .item?;
-    let a = PreviewAccess::from_item(&item)?;
+        .map(|o| o.item)
+        .map_err(|e| {
+            warn!(repo, error = %e, "Could not read the preview access");
+            e.to_string()
+        })
+}
+
+/// The repository's test account, opened, for the saved sign-in.
+pub(crate) async fn load_account(
+    state: &WorkerState,
+    team_id: &str,
+    repo: &str,
+) -> Result<Option<pa::Account>, String> {
+    let item = access_record(state, team_id, repo).await?;
+    let Some(sealed) = item
+        .as_ref()
+        .and_then(|i| i.get(pa::ACCOUNT_ATTR)?.as_s().ok())
+    else {
+        return Ok(None);
+    };
+    let kms = common::mcp_credentials::Kms {
+        client: &state.kms,
+        key_id: &state.config.secrets_key_id,
+    };
+    Ok(match pa::open_account(&kms, team_id, repo, sealed).await {
+        Ok(a) => Some(a),
+        Err(e) => {
+            warn!(repo, error = %e, "Could not open the preview's test account");
+            None
+        }
+    })
+}
+
+/// The repository's preview access without its secret. None when the team
+/// saved none.
+pub(crate) async fn load_setting(
+    state: &WorkerState,
+    team_id: &str,
+    repo: &str,
+) -> Result<Option<PreviewAccess>, String> {
+    Ok(access_record(state, team_id, repo)
+        .await?
+        .as_ref()
+        .and_then(PreviewAccess::from_item))
+}
+
+/// The repository's preview access with its opened secret ("" when it has
+/// none). None when the team saved none.
+pub(crate) async fn load_access(
+    state: &WorkerState,
+    team_id: &str,
+    repo: &str,
+) -> Result<Option<(PreviewAccess, String)>, String> {
+    let Some(item) = access_record(state, team_id, repo).await? else {
+        return Ok(None);
+    };
+    let Some(a) = PreviewAccess::from_item(&item) else {
+        return Ok(None);
+    };
     let sealed = item
         .get(pa::SECRET_ATTR)
         .and_then(|v| v.as_s().ok())
@@ -248,7 +307,7 @@ pub(crate) async fn load_access(
         }
         _ => String::new(),
     };
-    Some((a, secret))
+    Ok(Some((a, secret)))
 }
 
 /// The team's preview address template for the repository: its preview
@@ -1008,7 +1067,8 @@ pub async fn advance(
     // Where the head's preview is, wherever the team's host or CI
     // publishes it.
     let repo_full = format!("{}/{}", p.owner, p.repo);
-    let access = load_access(state, p.team_id, &repo_full).await;
+    // Not read is not "none": the next look reads it again.
+    let access = load_access(state, p.team_id, &repo_full).await.ok()?;
     let template = template_of(
         state,
         p.team_id,
@@ -1075,8 +1135,13 @@ pub async fn capture(
     let base = pv::capture_base(&st.url);
     let repo_full = format!("{}/{}", p.owner, p.repo);
     let (kind, secret) = match load_access(state, p.team_id, &repo_full).await {
-        Some((a, s)) if a.kind != pa::Kind::None && !s.is_empty() => (a.kind, s),
-        _ => (pa::Kind::None, String::new()),
+        Ok(Some((a, s))) if a.kind != pa::Kind::None && !s.is_empty() => (a.kind, s),
+        Ok(_) => (pa::Kind::None, String::new()),
+        Err(_) => {
+            // Captured on the next look.
+            st.stage = Stage::Ready;
+            return;
+        }
     };
     let hide = |t: &str| {
         if secret.is_empty() {

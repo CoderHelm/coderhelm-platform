@@ -102,6 +102,11 @@ pub(crate) struct CheckSummary {
     /// How many checks passed on the ref, CoderHelm's own left out: green
     /// with none of them means no CI has said anything.
     pub passed: usize,
+    /// The ref has a "CoderHelm UI proof" check, whatever it says.
+    pub ui_proof: bool,
+    /// Why the gate waits for that check where there is none, and how to go
+    /// on ([`with_ui_proof`]).
+    pub owes_proof: Option<String>,
 }
 
 impl CheckSummary {
@@ -149,7 +154,10 @@ pub(crate) fn classify_check_runs(runs: &[serde_json::Value]) -> CheckSummary {
             latest.insert(name, r);
         }
     }
-    let mut out = CheckSummary::default();
+    let mut out = CheckSummary {
+        ui_proof: latest.contains_key(common::ui_proof::CHECK_NAME),
+        ..Default::default()
+    };
     for (name, r) in &latest {
         if let Some(ts) = r["started_at"].as_str() {
             if out.latest_start.as_deref().is_none_or(|cur| cur < ts) {
@@ -216,13 +224,15 @@ fn with_quarantine(ci: Ci, gate: &crate::passes::quarantine::Gate) -> Ci {
 
 /// Every check-run and commit status on `sha`. No checks at all is green
 /// (nothing to gate on). An API error is an error — never a green light.
+/// CoderHelm's own UI proof counts also while it waits: its check is only
+/// there then when the repository requires it.
 async fn ci_summary(
     github: &GitHubClient,
     owner: &str,
     repo: &str,
     sha: &str,
 ) -> Result<CheckSummary, BoxError> {
-    let runs = github.list_check_runs_for_ref(owner, repo, sha).await?;
+    let runs = github.list_every_check_run(owner, repo, sha).await?;
     let runs = runs["check_runs"].as_array().cloned();
     let runs = runs.ok_or("GitHub's list of checks couldn't be read")?;
     let mut summary = classify_check_runs(&runs);
@@ -233,6 +243,77 @@ async fn ci_summary(
     summary.pending.sort();
     summary.failing.sort();
     Ok(summary)
+}
+
+/// [`ci_summary`], and the UI proof the head still owes.
+async fn ci_with_ui_proof(
+    state: &WorkerState,
+    github: &GitHubClient,
+    team_id: &str,
+    (owner, repo, pr): (&str, &str, u64),
+    sha: &str,
+) -> Result<CheckSummary, BoxError> {
+    let summary = ci_summary(github, owner, repo, sha).await?;
+    with_ui_proof(state, github, team_id, (owner, repo, pr), summary).await
+}
+
+/// A green summary of a head without the "CoderHelm UI proof" check, where
+/// the repository requires that proof: not green, and it says why. Only on
+/// a pull request a run of CoderHelm's follows: no proof is made for any
+/// other, so there is nothing to wait for. The setting is read only then,
+/// once, and the run only where it requires the proof; a failed read is an
+/// error, never a green light.
+async fn with_ui_proof(
+    state: &WorkerState,
+    github: &GitHubClient,
+    team_id: &str,
+    (owner, repo, pr): (&str, &str, u64),
+    summary: CheckSummary,
+) -> Result<CheckSummary, BoxError> {
+    if summary.ui_proof || summary.ci() != Ci::Green {
+        return Ok(summary);
+    }
+    let set = super::ui_proof::setting(state, team_id, &format!("{owner}/{repo}")).await?;
+    if !set.required
+        || super::review_pr::run_by_pr(state, team_id, owner, repo, pr)
+            .await?
+            .is_none()
+    {
+        return Ok(summary);
+    }
+    let can_write = super::ui_proof::may_write_checks(github);
+    Ok(owing_ui_proof(summary, set.required, can_write))
+}
+
+/// Pure: [`with_ui_proof`] once the setting is known. `can_write`: GitHub
+/// lets CoderHelm write checks, as far as is known.
+fn owing_ui_proof(summary: CheckSummary, required: bool, can_write: bool) -> CheckSummary {
+    if !required || summary.ui_proof || summary.ci() != Ci::Green {
+        return summary;
+    }
+    let name = common::ui_proof::CHECK_NAME;
+    let (why, way) = if can_write {
+        (
+            "required, not there yet",
+            "Not merging yet: this repository requires the UI proof, and this commit has no \
+             check for it. CoderHelm writes one, and this goes on by itself once it passes.",
+        )
+    } else {
+        (
+            "required, and CoderHelm may not write checks",
+            "Not merging: this repository requires the UI proof, and the CoderHelm app may not \
+             write checks on GitHub. Give it write access to Checks in the app's settings on \
+             GitHub.",
+        )
+    };
+    CheckSummary {
+        pending: vec![format!("{name} ({why})")],
+        owes_proof: Some(format!(
+            "{way} {}",
+            common::ui_proof::present::TURN_OFF_HERE
+        )),
+        ..summary
+    }
 }
 
 /// Pure: may a green result be trusted yet, given when the deploy labels
@@ -677,7 +758,7 @@ pub(crate) fn decide_gate(v: &GateView) -> GateDecision {
             GateDecision {
                 state: STATE_WAITING_CI,
                 lines,
-                note: None,
+                note: summary.owes_proof.clone(),
                 action: Action::PollCi,
             }
         }
@@ -1953,6 +2034,8 @@ async fn evaluate(
             }
             _ => summary,
         };
+        let on = (owner, repo, msg.pr_number);
+        let summary = with_ui_proof(state, github, &msg.team_id, on, summary).await?;
         view.ci = Some(summary);
         decision = decide_gate(&view);
     }
@@ -3999,7 +4082,7 @@ async fn sync_one(
     let head = pr["head"]["sha"].as_str().unwrap_or("").to_string();
     // The checks of the head the gate is bound to: what its CI line speaks of.
     let ci = if !head.is_empty() && head == text(item, "head_sha") {
-        match ci_summary(github, owner, repo, &head).await {
+        match ci_with_ui_proof(state, github, team, (owner, repo, pr_number), &head).await {
             Ok(summary) => Some(summary),
             Err(e) => {
                 warn!(pr = pr_number, error = %e, "Merge gate sweep: could not read CI");
@@ -4188,13 +4271,15 @@ async fn sweep_one(
     // The gate's head moved: the sync read no checks for this head.
     let green = match green {
         Some(g) => g,
-        None => match ci_summary(github, owner, repo, &head).await {
-            Ok(summary) => summary.ci() == Ci::Green,
-            Err(e) => {
-                warn!(pr = pr_number, error = %e, "Merge gate sweep: could not read CI");
-                return false;
+        None => {
+            match ci_with_ui_proof(state, github, team, (owner, repo, pr_number), &head).await {
+                Ok(summary) => summary.ci() == Ci::Green,
+                Err(e) => {
+                    warn!(pr = pr_number, error = %e, "Merge gate sweep: could not read CI");
+                    return false;
+                }
             }
-        },
+        }
     };
     if !common::merge_gate::sweep_wakes(open, verdict.as_deref(), green) {
         return false;
@@ -4374,6 +4459,56 @@ mod ci_tests {
         )];
         let s = classify_check_runs(&runs);
         assert_eq!(s.ci(), Ci::Green);
+    }
+
+    #[test]
+    fn a_required_ui_proof_that_waits_or_fails_holds_the_merge() {
+        let proof = |status: &str, conclusion: serde_json::Value| {
+            classify_check_runs(&[
+                serde_json::json!({"name": "build", "status": "completed",
+                    "conclusion": "success", "started_at": "2027-01-01T10:00:00Z"}),
+                serde_json::json!({"name": common::ui_proof::CHECK_NAME, "status": status,
+                    "conclusion": conclusion, "started_at": "2027-01-01T10:00:00Z"}),
+            ])
+            .ci()
+        };
+        let name = vec![common::ui_proof::CHECK_NAME.to_string()];
+        let waits = proof("in_progress", serde_json::Value::Null);
+        assert_eq!(waits, Ci::Pending(name.clone()));
+        assert_eq!(proof("completed", "failure".into()), Ci::Failing(name));
+        assert_eq!(proof("completed", "success".into()), Ci::Green);
+        assert_eq!(proof("completed", "neutral".into()), Ci::Green);
+        // None yet where it is required: never green, with the reason and
+        // the way on, whether CoderHelm may write checks or not.
+        let build = |conclusion: &str| {
+            classify_check_runs(&[serde_json::json!({"name": "build", "status": "completed",
+                "conclusion": conclusion, "started_at": "2027-01-01T10:00:00Z"})])
+        };
+        assert!(!build("success").ui_proof);
+        for (can_write, why) in [(true, "not there yet"), (false, "may not write checks")] {
+            let owes = owing_ui_proof(build("success"), true, can_write);
+            let Ci::Pending(names) = owes.ci() else {
+                panic!("{:?}", owes.ci());
+            };
+            assert!(names[0].starts_with(common::ui_proof::CHECK_NAME));
+            assert!(names[0].contains(why), "{names:?}");
+            assert!(owes.owes_proof.unwrap().contains("**Required to merge**"));
+            // Not required, or held for another reason: as it was.
+            let free = owing_ui_proof(build("success"), false, can_write);
+            assert_eq!(free, build("success"));
+            let red = owing_ui_proof(build("failure"), true, can_write);
+            assert_eq!(red, build("failure"));
+        }
+        // The gate reads the checks with the proof that still waits.
+        let code = include_str!("await_merge.rs");
+        // Nothing is owed on a pull request no run follows, and a run that
+        // can't be read is an error.
+        let owes = &code[code.find("async fn with_ui_proof(").unwrap()..];
+        let owes = &owes[..owes.find("\n}\n").unwrap()];
+        assert!(owes.contains("run_by_pr(state, team_id, owner, repo, pr)"));
+        assert!(!owes.contains("lookup_run_by_pr"));
+        let read = &code[code.find("async fn ci_summary(").unwrap()..];
+        assert!(read[..400].contains("list_every_check_run("));
     }
 
     #[test]
@@ -4773,6 +4908,12 @@ mod ci_tests {
         let d = decide_gate(&v);
         assert_eq!(d.action, Action::PollCi);
         assert_eq!(d.state, STATE_WAITING_CI);
+        assert_eq!(d.note, None);
+        // A required UI proof that isn't there: the same wait, said why.
+        v.ci = Some(owing_ui_proof(CheckSummary::default(), true, true));
+        let d = decide_gate(&v);
+        assert_eq!((d.action, d.state), (Action::PollCi, STATE_WAITING_CI));
+        assert!(d.note.unwrap().contains("requires the UI proof"));
         v.ci = Some(CheckSummary {
             failing: vec!["E2E".into()],
             ..Default::default()
