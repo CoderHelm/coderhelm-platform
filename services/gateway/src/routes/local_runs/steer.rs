@@ -15,7 +15,7 @@
 //! - `POST /api/runner/start`: starts a ticket on this machine.
 //! - `POST /api/runner/runs/{run_id}/say`: `coderhelm say` and the lines
 //!   typed in `coderhelm attach`, as the machine's person
-//!   (`run_messages::say`, the run page's own path and checks).
+//!   (`run_messages::say_once`, the run page's own path and checks).
 //! - `GET /api/runner/runs/{run_id}/conversation?after=`: what
 //!   `coderhelm attach` follows.
 //! - `POST /api/runner/runs/{run_id}/steer`: the machine holding a round

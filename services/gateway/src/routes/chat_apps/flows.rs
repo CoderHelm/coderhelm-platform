@@ -1440,6 +1440,52 @@ async fn a_message_reaches_its_run_once_however_often_its_turn_comes() {
     assert_eq!(w.told(&run).await, ["keep the old field"]);
 }
 
+/// An answer goes to the run that asked. When its turn comes again, the run
+/// that went on from it isn't told the answer as a message.
+#[tokio::test]
+async fn an_answer_in_the_thread_is_no_message_to_the_run_that_goes_on() {
+    let w = World::connected().await;
+    let plan = common::foryou::PLAN_QUESTION;
+    for (root, question, words) in [
+        ("1.0", "Which one?", "Production only"),
+        ("2.0", plan, "yes"),
+    ] {
+        let (ticket, run) = w.started(root).await;
+        let q = [("q1", question, &[][..])];
+        w.run(
+            &run,
+            &[("status", json!("needs_input")), ("questions", asks(&q))],
+        );
+        w.moved(&ticket, &run).await;
+        let n = w.starts().len();
+        w.hold();
+        w.reply("UDANA", &format!("{root}1"), root, words).await;
+        let turn = w.held();
+        // The answer is taken; then Slack has no time for the message.
+        w.slack
+            .lock()
+            .unwrap()
+            .fails
+            .insert("chat.update".into(), "ratelimited".into());
+        assert_eq!(w.turn(&turn).await, StatusCode::SERVICE_UNAVAILABLE);
+        w.slack.lock().unwrap().fails.clear();
+        assert_eq!(w.starts().len(), n + 1);
+        let next = w.thread_run(root);
+        assert_ne!(next, run);
+        for status in ["running", "completed"] {
+            w.run(&next, &[("status", json!(status))]);
+            assert_eq!(w.turn(&turn).await, StatusCode::OK);
+            assert!(w.told(&next).await.is_empty(), "{words}, {status}");
+        }
+        assert_eq!(w.starts().len(), n + 1);
+        // What is said after that is one.
+        w.run(&next, &[("status", json!("running"))]);
+        w.reply("UDANA", &format!("{root}2"), root, "keep the old field")
+            .await;
+        assert_eq!(w.told(&next).await, ["keep the old field"]);
+    }
+}
+
 /// The same words sent twice by a person are two messages, and a request
 /// from outside can't name the key a chat's message has.
 #[tokio::test]

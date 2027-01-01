@@ -726,6 +726,12 @@ impl Turning<'_> {
             return Ok(());
         };
         let id = text_of(&run, "run_id");
+        // What was given to one run as its answer is no message to the next.
+        let answering = format!("answer:{key}");
+        let before = self.sent_to(f, &answering).await?;
+        if before.as_ref().is_some_and(|r| *r != id) {
+            return self.show(&t.key(), false).await;
+        }
         if matches!(bare(words).as_str(), "stop" | "cancel" | "stop it") {
             return self.stop(f, &t, &run, w).await;
         }
@@ -753,8 +759,12 @@ impl Turning<'_> {
             },
         };
         if let (Some(a), Some(asked)) = (answers, &asked) {
+            self.goes_to(f, &answering, &id).await?;
             self.answer(f, &t, &id, &asked.questions, a, w).await?;
             self.place.seen(f, message, true).await;
+            return self.show(&t.key(), false).await;
+        }
+        if before.is_some() {
             return self.show(&t.key(), false).await;
         }
         // A repository's name alone chooses one; it is no message to a run.
@@ -978,11 +988,15 @@ impl Turning<'_> {
         if t.stage != Stage::Started {
             let repo = fields.get(&Press::Repo.id()).cloned().unwrap_or_default();
             // Its start stopped halfway and nothing else came for it.
-            if press == Press::Repo && t.stage == Stage::Asked && t.user == f.user {
-                return self.start(f, t, rev, &w).await;
-            }
-            if press == Press::Repo && t.stage == Stage::Choosing && t.offered.contains(&repo) {
+            let halfway = t.stage == Stage::Asked && t.user == f.user;
+            if press == Press::Repo
+                && (halfway || t.stage == Stage::Choosing)
+                && t.offered.contains(&repo)
+            {
                 return self.choose(f, t, rev, &repo, &w).await;
+            }
+            if press == Press::Repo && halfway {
+                return self.start(f, t, rev, &w).await;
             }
             return Ok(());
         }
