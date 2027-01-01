@@ -435,7 +435,7 @@ fn every_fault_inside_a_fix_round_has_a_way_around_and_none_ends_the_run() {
         (CLASH, Fault::Clash, WayAround::RestartFromHead),
         (BUSY, Fault::GitHubBusy, WayAround::WaitForGitHub),
         (SANDBOX, Fault::Sandbox, WayAround::WithoutSandbox),
-        (OTHER, Fault::Other, WayAround::RetryClean),
+        (OTHER, Fault::Other, WayAround::RunAgain),
     ] {
         assert_eq!(round::fault_of(error), class, "{error}");
         assert_eq!(round::way_around(class), way, "{error}");
@@ -503,11 +503,12 @@ fn every_fault_inside_a_fix_round_has_a_way_around_and_none_ends_the_run() {
     let round_src = include_str!("../round.rs");
     let changes = fn_src(round_src, "async fn round_changes(");
     assert!(changes.contains("is_not_found(") && changes.contains("return Ok(None)"));
-    assert!(changes.contains("changed_from_trees("));
+    assert!(changes.contains("between_trees("));
+    assert!(fn_src(round_src, "async fn between_trees(").contains("changed_from_trees("));
     let land = fn_src(round_src, "pub(crate) async fn land(");
     assert!(land.contains("Ok(None) => return Landed::Nothing"));
     assert_eq!(
-        land.matches(".batch_write(owner, repo, pr.branch, message, &ops)")
+        land.matches(".batch_write_since(owner, repo, pr.branch, message, &ops, &head)")
             .count(),
         2
     );

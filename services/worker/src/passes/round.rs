@@ -660,24 +660,64 @@ pub(crate) fn picks_up(compare: &serde_json::Value) -> bool {
 /// left there with unlanded work on the head ([`picks_up`]); "" for a
 /// fresh one. A head that moved since (a person's push, a landed round)
 /// starts fresh: that work was written on an older head.
+///
+/// A compare GitHub refuses is read another way, from the WIP branch's own
+/// commits. `Err`: GitHub said neither. That is never "nothing is left there":
+/// a fresh round resets the branch, so the caller counts and claims nothing
+/// and looks again later.
 pub(crate) async fn carried(
     github: &GitHubClient,
     owner: &str,
     repo: &str,
     pr_branch: &str,
-) -> String {
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let wip = run_round::wip_branch(pr_branch);
-    match github.get_diff(owner, repo, pr_branch, &wip).await {
-        Ok(c) if picks_up(&c) => {
-            info!(
-                wip,
-                ahead = c["ahead_by"].as_u64().unwrap_or(0),
-                "Going on from the unfinished round's WIP branch"
-            );
-            wip
+    let goes_on = match github.get_diff(owner, repo, pr_branch, &wip).await {
+        Ok(c) => picks_up(&c),
+        Err(e) => {
+            warn!(wip, error = %e, "Compare refused; reading the WIP branch's commits");
+            let head = github.get_ref(owner, repo, pr_branch).await?;
+            match github.recent_commits(owner, repo, &wip, 100).await {
+                // A branch that is there has commits.
+                Ok(commits) if commits.is_empty() => {
+                    return Err("the WIP branch's commits couldn't be read".into())
+                }
+                Ok(commits) => stands_on(&commits, &head),
+                Err(e) if crate::clients::github::is_not_found(&*e) => false,
+                Err(e) => return Err(e),
+            }
         }
-        _ => String::new(),
+    };
+    if !goes_on {
+        return Ok(String::new());
     }
+    info!(wip, "Going on from the unfinished round's WIP branch");
+    Ok(wip)
+}
+
+/// [`carried`], asked again for half a minute: a look put off would pay for
+/// the review before it once more.
+pub(crate) async fn carried_or_asks_again(
+    github: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    pr_branch: &str,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    for wait in [3, 9, 18] {
+        match carried(github, owner, repo, pr_branch).await {
+            Err(e) => warn!(error = %e, "Whether an earlier fix is left is asked again"),
+            read => return read,
+        }
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+    }
+    carried(github, owner, repo, pr_branch).await
+}
+
+/// [`picks_up`] from a branch's commits, newest first: `head` is one of them
+/// and not the newest.
+pub(crate) fn stands_on(commits: &[serde_json::Value], head: &str) -> bool {
+    let at = commits.iter().position(|c| c["sha"].as_str() == Some(head));
+    !head.is_empty() && at.is_some_and(|at| at > 0)
 }
 
 /// What a round that picks up an earlier one's work is told first.
@@ -923,9 +963,23 @@ pub(crate) enum Fault {
     GitHubBusy,
     /// The sandbox or one of its tools failed.
     Sandbox,
+    /// The landing refused the work itself: it takes back a fix, or its
+    /// person pushed to their own branch meanwhile.
+    Refused,
     /// Anything else.
     Other,
 }
+
+/// How a landing starts that a push of the branch's own person stopped.
+const THEY_PUSHED: &str = "Not pushed: someone pushed to the branch";
+
+/// What a landing says when it refuses the work itself ([`Fault::Refused`]).
+const REFUSALS: [&str; 4] = [
+    THEY_PUSHED,
+    super::round_agree::UNDO_MARK,
+    super::green_fix::GREEN_MARK,
+    super::green_fix::LOOSEN_MARK,
+];
 
 /// The class of an error met inside a fix round, from its text.
 pub(crate) fn fault_of(error: &str) -> Fault {
@@ -933,6 +987,8 @@ pub(crate) fn fault_of(error: &str) -> Fault {
     let has = |needles: &[&str]| needles.iter().any(|n| e.contains(n));
     if has(&["changed the same files meanwhile"]) {
         Fault::Clash
+    } else if REFUSALS.iter().any(|r| error.contains(r)) {
+        Fault::Refused
     } else if has(&["/contents/", "couldn't be read from the wip branch"]) {
         // One file of the round's that GitHub wouldn't give back: the
         // branch is there and holds the work, so it is kept and read again,
@@ -994,8 +1050,8 @@ pub(crate) enum WayAround {
     WaitForGitHub,
     /// Go on without the sandbox: CI on the pull request is the check.
     WithoutSandbox,
-    /// Run the round again from a clean WIP branch.
-    RetryClean,
+    /// Run the round again on what it saved.
+    RunAgain,
 }
 
 pub(crate) fn way_around(f: Fault) -> WayAround {
@@ -1003,10 +1059,10 @@ pub(crate) fn way_around(f: Fault) -> WayAround {
         Fault::WipMissing => WayAround::ReopenWip,
         Fault::Unreadable => WayAround::ReadFromTrees,
         Fault::PushRejected => WayAround::PushAgain,
-        Fault::Clash => WayAround::RestartFromHead,
+        Fault::Clash | Fault::Refused => WayAround::RestartFromHead,
         Fault::GitHubBusy => WayAround::WaitForGitHub,
         Fault::Sandbox => WayAround::WithoutSandbox,
-        Fault::Other => WayAround::RetryClean,
+        Fault::Other => WayAround::RunAgain,
     }
 }
 
@@ -1018,7 +1074,7 @@ pub(crate) const MAX_REDRIVES: u32 = 1;
 /// inside the attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AfterFault {
-    /// Another attempt in this invocation, from a clean WIP branch.
+    /// Another attempt in this invocation.
     RetryClean,
     /// A fresh invocation runs the round again from the start.
     Redrive,
@@ -1027,7 +1083,7 @@ pub(crate) enum AfterFault {
     Supervisor,
 }
 
-/// The catch-all: an attempt that met a fault is followed by a clean one
+/// The catch-all: an attempt that met a fault is followed by another one
 /// while the round has attempts and time, then by one fresh invocation,
 /// and only then by the supervisor's ending. Never by a dead round.
 pub(crate) fn after_fault(
@@ -1133,15 +1189,13 @@ pub(crate) fn runs_again(reason: &str) -> bool {
     ended_by_limit(reason) || run_round::ended_on_step_count(reason)
 }
 
-/// Whether the round's work branch is kept for the next try. Its work is
-/// there and only the landing failed when GitHub refused the push, the
-/// compare or didn't answer; any other fault starts again from the pull
-/// request's head (a clash must: the work was written on an older head).
+/// Whether the round's work branch is kept for the next try. What broke
+/// around the work (GitHub, the sandbox, a step that ended in an error) says
+/// nothing against it, so it is kept. Only work that can't land starts again
+/// from the pull request's head: a clash was written on an older head, a
+/// refusal is of the work itself; and a branch that isn't there has none.
 pub(crate) fn keeps_work(f: Fault) -> bool {
-    matches!(
-        f,
-        Fault::PushRejected | Fault::Unreadable | Fault::GitHubBusy
-    )
+    !matches!(f, Fault::Clash | Fault::Refused | Fault::WipMissing)
 }
 
 /// What a round does about a fault it met: its class, what comes next and
@@ -1161,7 +1215,7 @@ pub(crate) fn plan_for_fault(kind: Kind, error: &str, next: AfterFault) -> Fault
     FaultPlan {
         class,
         note: fault_note(kind, class, error, &next),
-        clean: !keeps_work(class) || next == AfterFault::Supervisor,
+        clean: !keeps_work(class),
         next,
     }
 }
@@ -1183,9 +1237,11 @@ pub(crate) fn fault_note(kind: Kind, f: Fault, error: &str, next: &AfterFault) -
         Fault::Clash => "the pull request changed the same files while it worked",
         Fault::GitHubBusy => "GitHub didn't answer",
         Fault::Sandbox => "the sandbox gave no result",
+        Fault::Refused => "it can't go on the pull request as it is",
         Fault::Other => "it met an error",
     };
     let then = match next {
+        AfterFault::RetryClean if keeps_work(f) => "CoderHelm runs it again now, on what it saved",
         AfterFault::RetryClean => "CoderHelm runs it again now from the pull request's head",
         AfterFault::Redrive => "CoderHelm runs it again in a fresh step",
         AfterFault::Supervisor => "its attempts are used",
@@ -1270,7 +1326,8 @@ async fn blobs(
 /// file's counts and patch when the compare gave them (the commit message
 /// is checked against them, `common::push_gate::true_message`). `Ok(None)`
 /// when the WIP branch isn't there (the round saved nothing). A compare
-/// GitHub refuses is read another way: the two trees, file by file.
+/// GitHub refuses, or cuts short, is read another way: the two trees, file by
+/// file.
 async fn round_changes(
     pr: &Pr<'_>,
     wip: &str,
@@ -1278,6 +1335,13 @@ async fn round_changes(
 ) -> Result<Option<(Vec<Changed>, Vec<common::push_gate::FileChange>)>, String> {
     let (github, owner, repo) = (pr.github, pr.owner, pr.repo);
     let first = match github.get_diff(owner, repo, base_sha, wip).await {
+        // As many files as GitHub lists at most: there may be more.
+        Ok(c)
+            if c["files"].as_array().map_or(0, Vec::len)
+                >= crate::clients::github::COMPARE_FILES_PAGE =>
+        {
+            "the compare lists only some of the files".into()
+        }
         Ok(c) => {
             return Ok(Some((
                 changed_from_compare(&c),
@@ -1293,14 +1357,27 @@ async fn round_changes(
         }
     }
     warn!(wip, error = %first, "Compare refused; reading the round's changes from the trees");
-    match (
-        blobs(github, owner, repo, base_sha).await,
-        blobs(github, owner, repo, wip).await,
-    ) {
-        (Ok(before), Ok(after)) => Ok(Some((changed_from_trees(&before, &after), Vec::new()))),
-        (Err(e), _) | (_, Err(e)) => Err(format!(
+    match between_trees(github, owner, repo, base_sha, wip).await {
+        Ok(changes) => Ok(Some((changes, Vec::new()))),
+        Err(e) => Err(format!(
             "its changes couldn't be read ({first}; reading the trees: {e})"
         )),
+    }
+}
+
+/// Every file that isn't the same in two commits.
+async fn between_trees(
+    github: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    from: &str,
+    to: &str,
+) -> Result<Vec<Changed>, String> {
+    let before = blobs(github, owner, repo, from).await;
+    let after = blobs(github, owner, repo, to).await;
+    match (before, after) {
+        (Ok(before), Ok(after)) => Ok(changed_from_trees(&before, &after)),
+        (Err(e), _) | (_, Err(e)) => Err(e.to_string()),
     }
 }
 
@@ -1359,6 +1436,61 @@ pub(crate) async fn land_agreeing(
     land(pr, wip, base_sha, message).await
 }
 
+/// The pull request's head, when a round that began at `base_sha` and changed
+/// `ours` can be written on it; else why not.
+async fn writable_head(pr: &Pr<'_>, ours: &[Changed], base_sha: &str) -> Result<String, String> {
+    let (github, owner, repo) = (pr.github, pr.owner, pr.repo);
+    let head = github
+        .get_ref(owner, repo, pr.branch)
+        .await
+        .map_err(|e| format!("the pull request's head couldn't be read ({e})"))?;
+    if head == base_sha {
+        return Ok(head);
+    }
+    // A person's own branch: their push is read before anything lands.
+    if github.keeps(owner, repo, pr.branch) {
+        return Err(format!("{THEY_PUSHED}, so CoderHelm reads it again first."));
+    }
+    // A run that ended made its commits one: another head, the same files.
+    // Nobody changed anything the round could clash with.
+    if same_files(github, owner, repo, &head, base_sha).await {
+        return Ok(head);
+    }
+    // Not known is never "nobody changed anything": the fix is written as
+    // whole files, over whatever stands in them.
+    let unread =
+        |why: &str| format!("what the pull request changed meanwhile couldn't be read ({why})");
+    // A compare lists what a head added since the two parted: one that went
+    // back, or came from elsewhere, is read from the trees.
+    let status = github
+        .compare_status(owner, repo, base_sha, &head)
+        .await
+        .unwrap_or_default();
+    let changes = if status == "ahead" {
+        round_changes(pr, &head, base_sha)
+            .await
+            .map(|c| c.map(|(changes, _)| changes))
+    } else {
+        between_trees(github, owner, repo, base_sha, &head)
+            .await
+            .map(Some)
+    }
+    .map_err(|why| unread(&why))?
+    .ok_or_else(|| unread("its head isn't there"))?;
+    let theirs: Vec<String> = changes
+        .into_iter()
+        .flat_map(|c| std::iter::once(c.path).chain(c.previous))
+        .collect();
+    let clash = overlap(ours, &theirs);
+    if !clash.is_empty() {
+        return Err(format!(
+            "the pull request changed the same files meanwhile ({})",
+            clash.join(", ")
+        ));
+    }
+    Ok(head)
+}
+
 /// Lands a finished round on the pull request: everything it changed on its
 /// WIP branch since `base_sha`, as ONE commit with `message`, in one push.
 /// Refuses (keeping the WIP branch) when the pull request changed the same
@@ -1383,41 +1515,10 @@ pub(crate) async fn land(pr: &Pr<'_>, wip: &str, base_sha: &str, message: &str) 
         drop_wip(pr, wip).await;
         return Landed::Nothing;
     }
-    match github.get_ref(owner, repo, pr.branch).await {
-        // A person's own branch: their push is read before anything lands.
-        Ok(head) if head != base_sha && github.keeps(owner, repo, pr.branch) => {
-            return Landed::Refused(
-                "Not pushed: someone pushed to the branch, so CoderHelm reads it again first."
-                    .into(),
-            );
-        }
-        // A run that ended made its commits one: another head, the same
-        // files. Nobody changed anything the round could clash with.
-        Ok(head) if head != base_sha && same_files(github, owner, repo, &head, base_sha).await => {}
-        Ok(head) if head != base_sha => {
-            let theirs: Vec<String> = github
-                .get_diff(owner, repo, base_sha, &head)
-                .await
-                .map(|c| {
-                    changed_from_compare(&c)
-                        .into_iter()
-                        .flat_map(|c| std::iter::once(c.path).chain(c.previous))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let clash = overlap(&ours, &theirs);
-            if !clash.is_empty() {
-                return Landed::Refused(format!(
-                    "the pull request changed the same files meanwhile ({})",
-                    clash.join(", ")
-                ));
-            }
-        }
-        Ok(_) => {}
-        Err(e) => {
-            return Landed::Refused(format!("the pull request's head couldn't be read ({e})"))
-        }
-    }
+    let mut head = match writable_head(pr, &ours, base_sha).await {
+        Ok(head) => head,
+        Err(why) => return Landed::Refused(why),
+    };
     let mut ops = Vec::new();
     for c in &ours {
         if let Some(prev) = &c.previous {
@@ -1458,17 +1559,20 @@ pub(crate) async fn land(pr: &Pr<'_>, wip: &str, base_sha: &str, message: &str) 
         }
         checked.as_str()
     };
-    // A refused commit is pushed once more: the write reads the pull
-    // request's head again, so a head that moved under the first try (the
-    // files don't clash, checked above) takes the second.
+    // A refused commit is pushed once more, on the pull request's head as it
+    // is then, looked at like the first.
     let mut pushed = github
-        .batch_write(owner, repo, pr.branch, message, &ops)
+        .batch_write_since(owner, repo, pr.branch, message, &ops, &head)
         .await;
     if let Err(e) = &pushed {
         warn!(wip, error = %e, "The round's commit was refused; pushing once more on the current head");
         tokio::time::sleep(Duration::from_secs(2)).await;
+        head = match writable_head(pr, &ours, base_sha).await {
+            Ok(head) => head,
+            Err(why) => return Landed::Refused(why),
+        };
         pushed = github
-            .batch_write(owner, repo, pr.branch, message, &ops)
+            .batch_write_since(owner, repo, pr.branch, message, &ops, &head)
             .await;
     }
     match pushed {
@@ -1763,7 +1867,7 @@ mod tests {
                 Fault::Sandbox,
                 WayAround::WithoutSandbox,
             ),
-            ("model reply had no content", Fault::Other, WayAround::RetryClean),
+            ("model reply had no content", Fault::Other, WayAround::RunAgain),
         ] {
             assert_eq!(fault_of(error), fault, "{error}");
             assert_eq!(way_around(fault), way, "{error}");

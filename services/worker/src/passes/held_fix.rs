@@ -12,6 +12,7 @@
 //! ([`HeldFix::why`]).
 
 use aws_sdk_dynamodb::types::AttributeValue;
+use common::run_round::{self, HELD_HEADING as HELD_START, TRIED_HEADING as TRIED_START};
 use common::whose_failure::{self, Seen, StepRun};
 use serde::{Deserialize, Serialize};
 
@@ -84,6 +85,12 @@ pub(crate) struct HeldFix {
     /// With `checks_owed`: a result kept for that code is no answer, the
     /// checks run.
     pub checks_anew: bool,
+    /// The round took its last look: the one step past its count that works
+    /// on a red its last step ended with ([`HeldFix::last_look`]).
+    pub looked: bool,
+    /// The WIP branch's head a step began on with no check result known for
+    /// it, until its checks run.
+    pub owed_at: String,
 }
 
 /// A fix every check passed after.
@@ -96,6 +103,8 @@ pub(crate) struct GreenNote {
     pub before: String,
 }
 
+/// Why a round's fix waits when nothing but its checks holds it.
+const OWED: &str = "its checks haven't run yet";
 /// Why a round's fix waits when GitHub didn't say what it changes.
 pub(crate) const UNREAD: &str = "GitHub didn't answer what the fix changes";
 /// Why a round that had a fix has none to push.
@@ -176,6 +185,7 @@ impl HeldFix {
             asked,
             asked_known,
             keys: keys.to_vec(),
+            looked: false,
             ..kept
         }
     }
@@ -344,6 +354,7 @@ impl HeldFix {
             check_head: String::new(),
             again_head: String::new(),
             checks_anew: self.checks_owed,
+            looked: false,
             recheck,
             ..self
         }
@@ -364,6 +375,27 @@ impl HeldFix {
         self.red_on
             .as_ref()
             .filter(|w| none && !head.is_empty() && w.head == head)
+    }
+
+    /// The code at `head` is held on a red that is on record: a step that
+    /// begins there needs no other result before it ([`HeldFix::stands`]).
+    pub fn is_red_at(&self, head: &str) -> bool {
+        !head.is_empty() && self.red_on.as_ref().is_some_and(|w| w.head == head)
+    }
+
+    /// What holds the code at `head` when a step on it broke: the red, the
+    /// comparison or the checks it waits for. `None` for any other code, and
+    /// for a result that holds nothing.
+    pub fn holds_at(&self, head: &str) -> Option<String> {
+        let here = |w: &Waiting| !head.is_empty() && w.head == head;
+        let open = |w: &Waiting| self.checks_owed || !w.sandbox.holding().is_empty();
+        let said = !self.why.trim().is_empty();
+        if said
+            && (self.is_red_at(head) || self.waiting.as_ref().is_some_and(|w| here(w) && open(w)))
+        {
+            return Some(self.why.clone());
+        }
+        (!head.is_empty() && self.owed_at == head).then(|| OWED.to_string())
     }
 
     /// The red checks of the code at `head` haven't run once more.
@@ -462,6 +494,32 @@ impl HeldFix {
         !self.failures.is_empty() && self.same >= MAX_SAME
     }
 
+    /// The round's steps are used and its last one ended with this red: one
+    /// more works on it, so no fix is given up on a red no step started from.
+    /// Once in a round, and never for the same failures twice.
+    pub fn last_look(&mut self) -> bool {
+        let first = !self.looked && !self.stuck();
+        self.looked |= first;
+        first
+    }
+
+    /// The failures of the red the fix is held on, for a step that didn't see
+    /// that run ("" when none is known).
+    fn red_brief(&self) -> String {
+        // One that is run or compared again first is no answer yet.
+        let settled = self.recheck.is_none() && self.waiting.is_none();
+        let Some(red) = self.red_on.as_ref().filter(|_| settled) else {
+            return String::new();
+        };
+        let (_, failures) = super::push_checks::red_said(&red.sandbox, "");
+        let list: String = failures.iter().map(|f| format!("\n- `{f}`")).collect();
+        format!(
+            " Its checks ran on this code and are red. Call run_checks before you change \
+             anything: it answers at once with what each failing check printed. Then change what \
+             causes it.{list}"
+        )
+    }
+
     /// What a step that goes on from the fix is told first.
     pub fn brief(&self) -> String {
         if self.why.is_empty() {
@@ -475,31 +533,21 @@ impl HeldFix {
         };
         format!(
             "{HELD_START}The fix on this branch was made but not pushed: {}. Go on from it, never \
-             start over: deal with what held it, then run the checks once on your last edit.{anew}",
-            self.why.trim_end_matches('.')
+             start over: deal with what held it, then run the checks once on your last edit.{anew}{}",
+            self.why.trim_end_matches('.'),
+            self.red_brief()
         )
     }
 }
 
-/// Starts [`HeldFix::brief`] inside a round's feedback.
-const HELD_START: &str = "\n\n## What held this fix\n";
-/// Starts [`HeldFix::tried_brief`] inside a round's feedback.
-const TRIED_START: &str = "\n\n## Fixes already pushed on this pull request\n";
-
 /// `feedback` with the fixes already pushed, in place of an earlier list.
 pub(crate) fn tried_first(feedback: &str, held: &HeldFix) -> String {
-    let base = feedback
-        .find(TRIED_START)
-        .map_or(feedback, |i| &feedback[..i]);
-    format!("{base}{}", held.tried_brief())
+    run_round::with_section(feedback, TRIED_START, &held.tried_brief())
 }
 
 /// `feedback` with what holds the fix now, in place of an earlier such part.
 pub(crate) fn held_first(feedback: &str, held: &HeldFix) -> String {
-    let base = feedback
-        .find(HELD_START)
-        .map_or(feedback, |i| &feedback[..i]);
-    format!("{base}{}", held.brief())
+    run_round::with_section(feedback, HELD_START, &held.brief())
 }
 
 /// What a person reads of a round that ends with its fix held.
