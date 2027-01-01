@@ -435,7 +435,7 @@ fn every_fault_inside_a_fix_round_has_a_way_around_and_none_ends_the_run() {
         (CLASH, Fault::Clash, WayAround::RestartFromHead),
         (BUSY, Fault::GitHubBusy, WayAround::WaitForGitHub),
         (SANDBOX, Fault::Sandbox, WayAround::WithoutSandbox),
-        (OTHER, Fault::Other, WayAround::RetryClean),
+        (OTHER, Fault::Other, WayAround::RunAgain),
     ] {
         assert_eq!(round::fault_of(error), class, "{error}");
         assert_eq!(round::way_around(class), way, "{error}");

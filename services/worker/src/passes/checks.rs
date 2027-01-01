@@ -605,6 +605,9 @@ pub fn script(steps: &[Step]) -> String {
             // Each of CI's commands finds the sources as the change has them.
             if s.only_looks() {
                 s.cmd.replace(CMD_JOIN, " &&\nch_put_back &&\n")
+            } else if s.kinds.is_empty() {
+                // An install the environment may just have made.
+                common::test_env::unless_installed(&s.cmd)
             } else {
                 s.cmd.clone()
             },

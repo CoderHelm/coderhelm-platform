@@ -430,25 +430,23 @@ fn list(v: &[String], max: usize) -> String {
     s
 }
 
-/// What a continuing step is given: the round's instructions up to its CI
-/// logs (bounded), then its checkpoint. A first step, or one with no
-/// checkpoint, gets the instructions whole.
+/// What a continuing step is given: the round's instructions without its CI
+/// logs (what stands before those bounded, what was said after them whole),
+/// then its checkpoint. A first step, or one with no checkpoint, gets the
+/// instructions whole.
 pub fn step_brief(feedback: &str, checkpoint: &str) -> String {
     let cp = Checkpoint::parse(checkpoint);
     if cp == Checkpoint::default() {
         return feedback.to_string();
     }
-    let head = feedback
-        .split("\n\nFull logs:\n")
-        .next()
-        .unwrap_or(feedback);
-    let head = match head.find(CHECKPOINT_HEADING) {
-        Some(i) => &head[..i],
-        None => head,
+    let feedback = match feedback.find(CHECKPOINT_HEADING) {
+        Some(i) => &feedback[..i],
+        None => feedback,
     };
+    let (head, after) = crate::run_round::without_logs(feedback);
     let head = crate::truncate_str(head, BRIEF_HEAD_CHARS);
     format!(
-        "{head}{CHECKPOINT_HEADING}{}\nGo on from here. The branch holds the files listed above \
+        "{head}{after}{CHECKPOINT_HEADING}{}\nGo on from here. The branch holds the files listed above \
          as the steps before left them: don't read the diff, the history or a page again to find \
          your place. Write the change, then call run_checks once: a tree the sandbox already \
          checked answers at once.",
@@ -779,6 +777,13 @@ mod tests {
         assert!(brief.contains("## Where the round stands\nFailing now:"));
         assert!(brief.contains("don't read the diff, the history or a page again"));
         assert!(brief.len() < 4_000, "{}", brief.len());
+        // What was said after the logs is there, whatever their length.
+        let said = "\n\nPR review comments:\nKeep the total's name.";
+        let logs = crate::run_round::logs_part(&"log line\n".repeat(20_000));
+        let told = step_brief(&format!("Fix CI.{logs}{said}"), &cp.to_json());
+        assert!(told.contains("Fix CI.") && told.contains(said), "{told}");
+        assert!(!told.contains("log line"));
+        assert_eq!(told, step_brief(&told, &cp.to_json()));
         // No checkpoint: the instructions whole.
         assert_eq!(step_brief(&fb, ""), fb);
         // A brief given again replaces its checkpoint, never stacks it.

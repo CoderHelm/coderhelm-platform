@@ -39,6 +39,85 @@ pub const SAVED: &str = "===CODERHELM_ENV_SAVED===";
 /// follows ran without it, so a test result after it says nothing.
 pub const INSTALL_FAILED: &str = "===CODERHELM_ENV_INSTALL_FAILED===";
 
+/// Set for the command that runs inside the environment: the folders its
+/// install just filled whole, each with the package manager that did it
+/// (`:npm@.:pnpm@web:`).
+const INSTALLED_IN: &str = "CODERHELM_INSTALLED";
+
+/// The flags an install may have and still fill its folder whole. Any other
+/// may leave something out, so the install after it runs.
+const WHOLE: &[&str] = &[
+    "--frozen-lockfile",
+    "--ignore-engines",
+    "--immutable",
+    "--legacy-peer-deps",
+    "--no-audit",
+    "--no-fund",
+    "--no-progress",
+    "--prefer-offline",
+];
+
+/// The package manager of a command that installs everything the manifest of
+/// its folder asks for. `None` for any other command, or in doubt.
+fn fills_its_folder(cmd: &str) -> Option<&'static str> {
+    let words: Vec<&str> = cmd.split_whitespace().collect();
+    let (what, flags) = (words.get(..2)?, &words[2..]);
+    let manager = match what {
+        ["npm", "ci" | "install" | "i"] => "npm",
+        ["pnpm", "install" | "i"] => "pnpm",
+        ["yarn", "install"] => "yarn",
+        ["bun", "install"] => "bun",
+        _ => return None,
+    };
+    flags.iter().all(|f| WHOLE.contains(f)).then_some(manager)
+}
+
+/// A folder as [`INSTALLED_IN`] names it; `None` when it needs quoting.
+fn plain_folder(dir: &str) -> Option<String> {
+    let dir = dir.trim_matches(['\'', '"']).trim_start_matches("./");
+    let dir = dir.trim_end_matches('/');
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./@".contains(c);
+    let ok = dir.chars().all(plain) && !dir.starts_with('/') && !dir.contains("..");
+    ok.then(|| if dir.is_empty() { "." } else { dir }.to_string())
+}
+
+/// `install`, CoderHelm's own install of one folder (`cd web && npm ci`, or
+/// without a `cd` the repository's root), skipped when the environment it runs
+/// in just filled that folder with the same package manager. Every command in
+/// the sandbox installed the same packages twice: once for the environment,
+/// and once more for itself.
+pub fn unless_installed(install: &str) -> String {
+    let (dir, cmd) = match install.strip_prefix("cd ") {
+        Some(rest) => rest.split_once(" && ").unwrap_or(("", "")),
+        None => (".", install),
+    };
+    // The managers' own lines may put npm first, to get them.
+    let manager = ["pnpm", "yarn", "bun", "npm"]
+        .into_iter()
+        .find(|m| cmd.contains(&format!("{m} install")) || (*m == "npm" && cmd.contains("npm ci")));
+    let (Some(manager), Some(dir)) = (manager, plain_folder(dir)) else {
+        return install.to_string();
+    };
+    // Only the install and what gets its package manager: anything else in the
+    // line has to run. A folder kept apart from the workspace around it has
+    // other packages.
+    let only = cmd.split("&&").flat_map(|c| c.split("||")).all(|c| {
+        let c = c.trim().trim_start_matches('(');
+        let starts = ["corepack enable", "command -v ", "npm install -g "];
+        c == "npm ci"
+            || starts.iter().any(|s| c.starts_with(s))
+            || c.starts_with("npm ci ")
+            || c.starts_with(&format!("{manager} install"))
+    });
+    if !only || cmd.contains("--ignore-workspace") {
+        return install.to_string();
+    }
+    format!(
+        "{{ case \"${INSTALLED_IN}\" in *\":{manager}@{dir}:\"*) [ -d {dir}/node_modules ];; \
+         *) false;; esac || {{ {install} ; }} ; }}"
+    )
+}
+
 /// The language whose packages the install fills.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1068,6 +1147,34 @@ impl TestEnv {
         }
     }
 
+    /// The folders the install fills whole, as [`INSTALLED_IN`] has them. None
+    /// when any of its lines may do something else, or a setting of the job
+    /// may leave packages out.
+    fn fills(&self) -> Vec<String> {
+        let leaves_out = |(k, _): &(String, String)| {
+            k == "NODE_ENV" || k.to_ascii_lowercase().starts_with("npm_config_")
+        };
+        if self.kind != Kind::Node || self.env.iter().any(leaves_out) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for line in &self.install {
+            let (dir, cmds) = unwrap_cd(line);
+            for cmd in cmds.split("&&").map(str::trim) {
+                if cmd.starts_with("corepack enable") {
+                    continue;
+                }
+                let Some((manager, dir)) =
+                    fills_its_folder(cmd).zip(plain_folder(&join(&self.dir, &dir)))
+                else {
+                    return Vec::new();
+                };
+                out.push(format!("{manager}@{dir}"));
+            }
+        }
+        out
+    }
+
     fn activate(&self) -> String {
         let mut out = vec![format!(
             "export E=\"${{CODERHELM_ENV:-{ENV_ROOT}}}\"; mkdir -p \"$E\""
@@ -1145,6 +1252,13 @@ impl TestEnv {
             format!("cd {} || exit 1\n", quote(&self.dir))
         };
         let complete = if complete { "1" } else { "" };
+        let fills = self.fills();
+        let filled = if fills.is_empty() {
+            ":".to_string()
+        } else {
+            let fills = fills.join(":");
+            format!("if [ $ICODE -eq 0 ]; then export {INSTALLED_IN}=\":{fills}:\"; fi")
+        };
         format!(
             r#"export E="${{CODERHELM_ENV:-{ENV_ROOT}}}"; mkdir -p "$E"
 ROOT="$PWD"
@@ -1156,6 +1270,7 @@ fi
 {cd}if [ -z "$RESTORED" ] || [ -z "{complete}" ]; then
   ( {install} ) >/tmp/coderhelm-install.log 2>&1; ICODE=$?
   {packages}
+  {filled}
   tail -5 /tmp/coderhelm-install.log
   if [ $ICODE -ne 0 ]; then echo "{INSTALL_FAILED} $ICODE"; tail -c 1500 /tmp/coderhelm-install.log; fi
   if [ $ICODE -eq 0 ] && [ -z "$RESTORED" ]; then
@@ -1573,6 +1688,101 @@ jobs:
         let wf = "jobs:\n  t:\n    steps:\n      - uses: pnpm/action-setup@v4\n        with:\n          version: 10.28.2\n      - run: pnpm install --frozen-lockfile\n      - run: pnpm --filter web test\n";
         let e = from_workflows(&[("ci.yml".into(), wf.into())], &[]).unwrap();
         assert_eq!(e.pnpm, "10.28.2");
+    }
+
+    /// Runs `script` in a new folder with an `npm` that writes down where it
+    /// installs, and says how often it did in which.
+    fn installs_of(name: &str, env: &TestEnv, command: &str, fails: bool) -> Option<Vec<String>> {
+        let bash = std::process::Command::new("bash").arg("--version").output();
+        bash.ok()?;
+        let dir =
+            std::env::temp_dir().join(format!("coderhelm-twice-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("repo/web")).unwrap();
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        let first = if fails {
+            "[ $(wc -l < \"$LOG\") -gt 1 ] || exit 1"
+        } else {
+            ":"
+        };
+        let npm = format!(
+            "#!/bin/bash\necho \"${{PWD##*/}}\" >> \"$LOG\"\n{first}\nmkdir -p node_modules\n"
+        );
+        std::fs::write(dir.join("bin/npm"), npm).unwrap();
+        let path = format!(
+            "{}:{}",
+            dir.join("bin").display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let log = dir.join("log");
+        let ran = std::process::Command::new("bash")
+            .args(["-c", &format!("chmod +x ../bin/npm; {}", env.wrap(command))])
+            .current_dir(dir.join("repo"))
+            .env("PATH", path)
+            .env("LOG", &log)
+            .env("CODERHELM_ENV", dir.join("env"))
+            .env_remove("ENV_CACHE_GET_URL")
+            .env_remove("ENV_CACHE_PUT_URL")
+            .env_remove(INSTALLED_IN)
+            .output()
+            .unwrap();
+        assert!(
+            ran.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        let said = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        Some(said.lines().map(str::to_string).collect())
+    }
+
+    #[test]
+    fn what_the_environment_installed_is_not_installed_again() {
+        let env = |install: &[&str]| TestEnv {
+            kind: Kind::Node,
+            install: install.iter().map(|l| l.to_string()).collect(),
+            ..Default::default()
+        };
+        let root = unless_installed("npm ci --no-audit --no-fund");
+        let web = unless_installed("cd 'web' && npm ci --no-audit --no-fund --workspaces=false");
+        for (name, install, command, fails, want) in [
+            // The same folder: once.
+            ("root", vec!["npm ci"], &root, false, vec!["repo"]),
+            ("web", vec!["(cd web && npm ci)"], &web, false, vec!["web"]),
+            // Another folder has its own packages.
+            ("other", vec!["npm ci"], &web, false, vec!["repo", "web"]),
+            // It may have left something out.
+            (
+                "part",
+                vec!["npm ci --omit=dev"],
+                &root,
+                false,
+                vec!["repo", "repo"],
+            ),
+            // It failed: the command's own install is the one that counts.
+            ("failed", vec!["npm ci"], &root, true, vec!["repo", "repo"]),
+        ] {
+            let Some(ran) = installs_of(name, &env(&install), command, fails) else {
+                return;
+            };
+            assert_eq!(ran, want, "{name}");
+        }
+        // In doubt it installs: a setting that leaves packages out, another
+        // manager, a folder kept apart from its workspace, no Node install.
+        let mut e = env(&["npm ci"]);
+        assert_eq!(e.fills(), vec!["npm@."]);
+        e.env = vec![("NODE_ENV".into(), "production".into())];
+        assert!(e.fills().is_empty());
+        assert!(env(&["npm ci", "npm prune --omit=dev"]).fills().is_empty());
+        assert!(unless_installed("corepack enable && pnpm install").contains(":pnpm@.:"));
+        for same in [
+            "cd 'web' && pnpm install --ignore-workspace --frozen-lockfile",
+            "pip install -r requirements.txt",
+            "npm ci && npm run generate",
+            "cd 'my app' && npm ci",
+        ] {
+            assert_eq!(unless_installed(same), same);
+        }
     }
 
     /// The second round restores the first round's install instead of

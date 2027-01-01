@@ -6377,8 +6377,9 @@ false,
 
                     feedback_parts.push(format!(
                         "CI workflow failed on PR #{pr_number} (branch: {branch_name}). Fix the failures.\n\n\
-                         {rules}Full logs:\n{trimmed_logs}",
-                        rules = resume::CI_FIX_RULES
+                         {rules}{logs}",
+                        rules = resume::CI_FIX_RULES.trim_end(),
+                        logs = common::run_round::logs_part(&trimmed_logs)
                     ));
                 }
 

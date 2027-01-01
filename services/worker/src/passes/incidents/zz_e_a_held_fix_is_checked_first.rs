@@ -33,10 +33,10 @@ use crate::passes::round::{fault_of, keeps_work};
 use crate::replay_git::{Git, Pull};
 use crate::replay_local::{asks_for_tools, deep, streamed};
 
-const CART: &str = "src/cart/summary.ts";
+pub(super) const CART: &str = "src/cart/summary.ts";
 const OLD: &str = "export const summary = (c: Cart) => c.lines.map((l) => l.id);\n";
-const FIX: &str = "export const summary = (c: Cart) => c.lines.map((l) => l.name);\n";
-const RED: &str = "src/cart/summary.test.ts > names every line";
+pub(super) const FIX: &str = "export const summary = (c: Cart) => c.lines.map((l) => l.name);\n";
+pub(super) const RED: &str = "src/cart/summary.test.ts > names every line";
 
 /// CI's own lint takes a value only CI has.
 const LINT: &str = "name: lint\non: pull_request\njobs:\n  lint:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: npx eslint . --config \"${{ secrets.LINT_CONFIG }}\"\n";
@@ -77,7 +77,7 @@ async fn shop(held: bool, red: bool) -> Shop {
 }
 
 /// The same, its tests red while `red` says so.
-async fn shop_with(held: bool, red: Arc<AtomicBool>) -> Shop {
+pub(super) async fn shop_with(held: bool, red: Arc<AtomicBool>) -> Shop {
     let aws = crate::fake_aws::start().await;
     aws.store
         .run_builds(move |cmd| printed(cmd, red.load(Ordering::SeqCst)));
@@ -123,7 +123,7 @@ async fn shop_with(held: bool, red: Arc<AtomicBool>) -> Shop {
 }
 
 /// The run looks at its checks, and goes on from what it finds.
-async fn looks(r: &mut Shop) {
+pub(super) async fn looks(r: &mut Shop) {
     r.time_passes();
     r.resume(r.look()).await;
     r.go_on(4).await;
@@ -131,7 +131,7 @@ async fn looks(r: &mut Shop) {
 
 /// Every request a coding model got before the branch first moved, and
 /// whether it moved.
-fn before_the_push(r: &Shop) -> (Vec<String>, bool) {
+pub(super) fn before_the_push(r: &Shop) -> (Vec<String>, bool) {
     let steps = r.steps.lock().unwrap();
     let pushed = steps.iter().any(|s| matches!(s, Step::Push { .. }));
     let asked = steps
@@ -191,7 +191,7 @@ fn writes_it(r: &Shop) {
 }
 
 /// The run's record, and the round Retry goes on with.
-fn ended_held(r: &Shop) -> (Value, Round) {
+pub(super) fn ended_held(r: &Shop) -> (Value, Round) {
     let row = r.aws.store.rows("runs").remove(0);
     let inc = Incomplete::from_attr(&to_av(&row[run_round::INCOMPLETE_FIELD]));
     let inc = inc.unwrap_or_else(|| panic!("no held round on the run\n{}", r.story()));
@@ -285,9 +285,18 @@ fn is_pushed_unasked(r: &Shop) {
     assert_eq!(on.as_deref(), Some(FIX));
 }
 
-/// The fix isn't on the pull request's branch. (That branch may still move:
-/// a run that ends makes its commits one, with the same files.)
-fn not_on_the_pull_request(r: &Shop) {
+/// The fix isn't on the pull request's branch, and no push ever put it or
+/// anything else there. (That branch may still move: a run that ends makes its
+/// commits one, with the same files.)
+pub(super) fn not_on_the_pull_request(r: &Shop) {
+    let steps = r.steps.lock().unwrap().clone();
+    for s in &steps {
+        let Step::Push { head, message, .. } = s else {
+            continue;
+        };
+        let pushed = r.git.lock().unwrap().read(head, CART);
+        assert_eq!(pushed.as_deref(), Some(OLD), "{message:?} was pushed");
+    }
     let on = r.git.lock().unwrap().read(BRANCH, CART);
     assert_eq!(
         on.as_deref(),
@@ -541,7 +550,7 @@ fn a_failed_read_lets_no_red_fix_out() {
 
 /// The run looks at its checks and works until every attempt of a step met a
 /// fault, and the round is to run again in a fresh one.
-async fn uses_its_attempts(r: &mut Shop) {
+pub(super) async fn uses_its_attempts(r: &mut Shop) {
     r.time_passes();
     r.resume(r.look()).await;
     for _ in 0..4 {
