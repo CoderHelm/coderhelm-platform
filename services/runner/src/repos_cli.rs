@@ -369,6 +369,7 @@ pub fn screen_value(c: &Choices, key: &str) -> String {
                 "no".into()
             }
         }
+        "open-window" => yes(c.open_window).into(),
         "low-priority" => yes(c.low_priority).into(),
         "teammate-items" => {
             if c.accept_voyage_items {
@@ -525,7 +526,7 @@ pub fn setup_screen(
         let inv =
             crate::own_mcp::inventory(&clones, &cfg.safe_env, &rs.own_mcp, true, rs.owner_answers);
         let pc = home::PersonClaude::current();
-        let waits = crate::own_mcp::waiting(&pc, &clones, &rs.mcp, asked);
+        let waits = crate::own_mcp::waiting(&pc, &clones, &rs.mcp, asked, rs.shows_mcp);
         screen = screen
             .with_mcp(&inv, &rs.mcp, &rs.own_mcp)
             .with_waiting(&waits);
@@ -583,13 +584,21 @@ pub fn setup_screen(
     let mut patch = choices::diff(&rs.choices, &want);
     patch.mcp = screen.mcp_changes();
     patch.setup_off = crate::setup::own_changes(&screen.own, &rs.setup_off);
+    let shown = crate::own_mcp::before_yes(&clones, &mut patch.mcp, &mut |what| {
+        println!("{what}");
+        let yes = !asking || crate::cli::yes_to("Let runs start it? [y/N] ");
+        if !yes {
+            println!("It stays as it was.");
+        }
+        yes
+    });
     let saved = if patch.is_empty() {
         rs.clone()
     } else {
         api.settings(&cfg.device_id, &patch)
             .map_err(|e| said(&e, "coderhelm setup"))?
     };
-    if let Err(why) = crate::own_mcp::keep_yes(&clones, &patch.mcp, &saved.mcp) {
+    if let Err(why) = crate::own_mcp::keep_yes(shown, &patch.mcp, &saved.mcp) {
         println!("{why}");
     }
     if asking {
@@ -1160,7 +1169,7 @@ fn edit_settings(
         let inv =
             crate::own_mcp::inventory(&clones, &cfg.safe_env, &rs.own_mcp, true, rs.owner_answers);
         let pc = home::PersonClaude::current();
-        let waits = crate::own_mcp::waiting(&pc, &clones, &rs.mcp, asked);
+        let waits = crate::own_mcp::waiting(&pc, &clones, &rs.mcp, asked, rs.shows_mcp);
         screen = screen
             .with_mcp(&inv, &rs.mcp, &rs.own_mcp)
             .with_waiting(&waits);
@@ -1199,11 +1208,16 @@ fn edit_settings(
             let mut patch = choices::diff(&rs.choices, &screen.choices);
             patch.mcp = screen.mcp_changes();
             patch.setup_off = crate::setup::own_changes(&screen.own, &rs.setup_off);
+            let clones = crate::own_mcp::known_clones(&std::collections::BTreeMap::new());
+            let shown = crate::own_mcp::before_yes(&clones, &mut patch.mcp, &mut |what| {
+                ui.note(what);
+                let opts = [crate::form::Opt::new("No"), crate::form::Opt::new("Yes")];
+                matches!(ui.select("Let runs start it?", "", &opts, 0), Ok(1))
+            });
             match api.settings(&cfg.device_id, &patch) {
                 Ok(saved) => {
                     let mut lines = Vec::new();
-                    let clones = crate::own_mcp::known_clones(&std::collections::BTreeMap::new());
-                    lines.extend(crate::own_mcp::keep_yes(&clones, &patch.mcp, &saved.mcp).err());
+                    lines.extend(crate::own_mcp::keep_yes(shown, &patch.mcp, &saved.mcp).err());
                     for set in SETTINGS {
                         let (a, b) = (
                             choices::value_words(&rs.choices, set.key),
@@ -1417,8 +1431,10 @@ mod tests {
             state: None,
             left_out: String::new(),
             look: String::new(),
+            shown: None,
         };
         let inv = OwnMcpInventory {
+            approved: vec![],
             servers: vec![
                 srv("aws-readonly", true, "all 4 tools are marked read only"),
                 srv("design-tokens", false, "came with the repo"),
@@ -1463,6 +1479,7 @@ mod tests {
         assert!(!s2.mcp[0].on && s2.mcp_changes().is_empty());
         // A production setting stays unticked.
         let prod = OwnMcpInventory {
+            approved: vec![],
             servers: vec![srv(
                 "billing",
                 false,
@@ -1509,8 +1526,10 @@ mod tests {
             state: None,
             left_out: String::new(),
             look: String::new(),
+            shown: None,
         };
         let inv = OwnMcpInventory {
+            approved: vec![],
             servers: vec![
                 srv("tokens", McpScope::Project),
                 srv("docs", McpScope::User),

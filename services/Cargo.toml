@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "common",
+    "memory-store",
     "gateway",
     "worker",
     "runner-api",

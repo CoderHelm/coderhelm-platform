@@ -63,7 +63,7 @@ fn the_same_cut_twice_or_a_refused_host_is_not_owed_again() {
     let mut rec = None;
     let mut last = cut_off(&[]);
     for _ in 0..2 {
-        let (change, o) = counted(rec.take(), cut_off(&[]));
+        let (change, o) = counted(rec.take(), cut_off(&[]), "first");
         let RecordChange::Keep(r) = change else {
             panic!("a stop is kept")
         };
@@ -71,7 +71,11 @@ fn the_same_cut_twice_or_a_refused_host_is_not_owed_again() {
         last = o;
     }
     assert!(!last.short_of_time(), "the second cut is the blocker");
-    assert!(!blocked_by(rec).unwrap().short_of_time());
+    assert!(!blocked_by(rec.clone(), "first").unwrap().short_of_time());
+    // Newer code is checked again, and its count starts at one.
+    assert!(blocked_by(rec.clone(), "second").is_none());
+    let (_, newer) = counted(rec, cut_off(&[]), "second");
+    assert!(newer.short_of_time());
     assert!(!cut_off(&["api.fernway-pay.example"]).short_of_time());
     assert!(!finished().short_of_time());
 }
@@ -90,7 +94,7 @@ fn every_run_of_the_checks_owes_what_the_step_cut_off() {
     let src = include_str!("../implement.rs");
     // The coder's command and its checks, each before the "no result" arm.
     let arms: Vec<_> = src
-        .match_indices("Ok(o) if o.short_of_time() =>")
+        .match_indices(" if o.short_of_time() =>")
         .map(|(at, _)| &src[at..at + 900])
         .collect();
     assert_eq!(arms.len(), 2);

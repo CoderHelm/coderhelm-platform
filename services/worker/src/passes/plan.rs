@@ -46,13 +46,63 @@ const OUTSIDE_TOOLS: &[&str] = &[
 ];
 
 pub async fn mark_plan_run(state: &WorkerState, msg: &TicketMessage, run_id: &str) {
-    write_plan_run(state, msg, run_id).await
+    write_plan_run(state, msg, run_id).await;
+    // This plan is the run's now, whatever it dropped before.
+    if is_dropped(state, &msg.team_id, run_id).await {
+        say_dropped(state, msg, run_id, "").await;
+    }
 }
 
 /// The cached plan belongs to no run: the run's next step plans again
 /// instead of taking up a plan that was not usable.
 pub async fn unmark_plan_run(state: &WorkerState, msg: &TicketMessage) {
     write_plan_run(state, msg, "").await
+}
+
+/// The run field that says its saved plan is not to be built.
+const PLAN_DROPPED: &str = "plan_dropped";
+
+/// The saved plan is not to be built: neither the run that starts next (by
+/// its run or by its key) nor a later step of this one takes it up. Said on
+/// the run as well as on the plan's files, so that one write that fails
+/// doesn't bring the plan back ([`is_dropped`]).
+pub async fn drop_saved_plan(state: &WorkerState, msg: &TicketMessage, run_id: &str) {
+    say_dropped(state, msg, run_id, "yes").await;
+    unmark_plan_run(state, msg).await;
+    let prefix = crate::passes::openspec_prefix(
+        &msg.team_id,
+        &msg.ticket_id,
+        &msg.repo_owner,
+        &msg.repo_name,
+    );
+    if let Err(e) = state
+        .s3
+        .delete_object()
+        .bucket(&state.config.bucket_name)
+        .key(format!("{prefix}/{PLAN_KEY_FILE}"))
+        .send()
+        .await
+    {
+        warn!(error = %e, "Could not drop the saved plan's key");
+    }
+}
+
+async fn say_dropped(state: &WorkerState, msg: &TicketMessage, run_id: &str, said: &str) {
+    let sets = [(PLAN_DROPPED, crate::passes::attr_s(said))];
+    let runs = crate::passes::local_run::tables(state);
+    if let Err(e) = runs.set_run(&msg.team_id, run_id, &sets).await {
+        warn!(run_id, error = %e, "Could not say on the run whether its plan is dropped");
+    }
+}
+
+/// Whether the plan whose run file names `owner` was dropped: it belongs to
+/// no run ([`unmark_plan_run`]), or that run dropped it.
+pub async fn is_dropped(state: &WorkerState, team_id: &str, owner: &str) -> bool {
+    let owner = owner.trim();
+    owner.is_empty()
+        || !crate::passes::local_run::land::rec_text(state, team_id, owner, PLAN_DROPPED)
+            .await
+            .is_empty()
 }
 
 async fn write_plan_run(state: &WorkerState, msg: &TicketMessage, run_id: &str) {
@@ -420,6 +470,8 @@ pub async fn run(
         planner_pick.budget_tokens,
     );
     let system = format!("{system}{}", planner_pick.block(_planner_budget.is_some()));
+    // Later texts are made from the plan, and its files may go on the branch.
+    let system = format!("{system}\n\n{}", common::steer::STAYS_HERE);
 
     let complexity_guidance = match triage.complexity.as_str() {
         "simple" => {

@@ -68,7 +68,7 @@ pub trait Env: Send + Sync {
     async fn remove_label(&self, pr: u64, label: &str) -> Result<(), Error>;
     async fn comment(&self, pr: u64, body: &str) -> Result<(), Error>;
     async fn close(&self, pr: u64) -> Result<(), Error>;
-    async fn delete_branch(&self, branch: &str) -> Result<(), Error>;
+    async fn delete_branch(&self, pr: &Value) -> Result<(), Error>;
     /// Ends the CoderHelm run behind the pull request, if any; its id.
     async fn end_run(&self, pr: u64, reason: &str) -> Option<String>;
     async fn log(&self, entry: LogEntry);
@@ -425,9 +425,10 @@ pub async fn run_repo(env: &dyn Env, inp: &Inputs) -> Result<Outcome, Error> {
                 }
                 env.pause().await;
                 let mut deleted = false;
-                if stale::may_delete_branch(cfg, pr, &pulls) {
+                // Read again: a person may have taken the run over since.
+                if stale::may_delete_branch(cfg, pr, &pulls) && env.held(pr).await.is_none() {
                     let branch = pr["head"]["ref"].as_str().unwrap_or("");
-                    match env.delete_branch(branch).await {
+                    match env.delete_branch(pr).await {
                         Ok(()) => deleted = true,
                         Err(e) => {
                             warn!(pr = number, branch, error = %e, "stale PRs: branch not deleted")
@@ -604,10 +605,19 @@ impl Env for Live<'_> {
             .map(|_| ())
     }
 
-    async fn delete_branch(&self, branch: &str) -> Result<(), Error> {
-        self.github
-            .delete_branch(self.owner, self.name, branch)
+    /// The team asked for these to go. One CoderHelm opened stays while a
+    /// person's work is on it.
+    async fn delete_branch(&self, pr: &Value) -> Result<(), Error> {
+        let branch = pr["head"]["ref"].as_str().unwrap_or("");
+        if !super::is_own_login(pr["user"]["login"].as_str().unwrap_or("")) {
+            let gone = self.github.delete_branch(self.owner, self.name, branch);
+            return gone.await;
+        }
+        let base = pr["base"]["ref"].as_str().unwrap_or("");
+        let at = (self.owner, self.name, pr["number"].as_u64().unwrap_or(0));
+        super::pr_holder::drop_branch(self.state, &self.github, self.team_id, at, (branch, base))
             .await
+            .map_err(Into::into)
     }
 
     async fn end_run(&self, pr: u64, reason: &str) -> Option<String> {
@@ -685,7 +695,12 @@ pub(crate) async fn held_by_coderhelm(
         }
         Err(_) => return Some("its auto-merge state couldn't be read".to_string()),
     }
-    let runs = super::covering::runs_for_pr(state, team_id, &repo, pr).await;
+    if let Some(why) = super::pr_holder::person_on(state, team_id, &repo, pr).await {
+        return Some(why);
+    }
+    let Ok(runs) = super::covering::read_runs_for_pr(state, team_id, &repo, pr).await else {
+        return Some("its CoderHelm runs couldn't be read".to_string());
+    };
     let run_id = runs.first()?;
     let item = match state
         .dynamo
@@ -1263,7 +1278,8 @@ mod tests {
         async fn close(&self, pr: u64) -> Result<(), Error> {
             self.w(format!("close #{pr}"))
         }
-        async fn delete_branch(&self, branch: &str) -> Result<(), Error> {
+        async fn delete_branch(&self, pr: &Value) -> Result<(), Error> {
+            let branch = pr["head"]["ref"].as_str().unwrap();
             self.w(format!("delete {branch}"))
         }
         async fn end_run(&self, pr: u64, _reason: &str) -> Option<String> {
@@ -1530,6 +1546,12 @@ mod tests {
             .contains("working on it"));
         item.insert("status".into(), attr_s("needs_input"));
         assert_eq!(hold_of_run("r", &item, now()), None);
+        // Its person has it: whoever that is, by name.
+        let mut theirs = item.clone();
+        theirs.insert("local_state".into(), attr_s("taken_over"));
+        theirs.insert("runner_person_name".into(), attr_s("Priya Raman"));
+        let why = hold_of_run("r", &theirs, now()).unwrap();
+        assert!(why.contains("Priya has it"), "{why}");
         let hold = common::draft_hold::DraftHold::new(
             common::draft_hold::Kind::Waiting,
             vec![common::draft_hold::Reason::new(

@@ -1,64 +1,63 @@
 == busy
- CoderHelm  ● Ready      2 of 2 running
+ CoderHelm  ● Ready      2 here, 0 free
 ───────────────────────────────────────
 
  Needs you  2
- FERN-131  Load the brand font…  5m ago
- ? Claude wants to reach
+ ? FERN-131  Load the brand…     5m ago
+   Claude wants to reach
    fonts.example.com · no by itself in
    7m
-   y allow once
+   ■■■□□□□  3 of 7 tasks
 
- FERN-133  Sort sizes by their…  4m ago
- ? waiting for your yes      y start it
+ ? FERN-133  Sort sizes by…      4m ago
+   Waiting for your yes
+   ■■■□□□□  3 of 7 tasks
 
- Running  2
-▎FERN-128  Let shoppers save…   12m 00s
-▎⠋ Coding · editing src/cart/SavedIt…
-▎━━━━──────  3 of 7 tasks
+ Running  3
+▎⠋ FERN-128  Let shoppers…      12m 00s
+▎  Coding · editing src/cart/SavedIte…
+▎  ■■■▣□□□  3 of 7 tasks  Show saved…
 
- FERN-130  Say when the shop…   21m 00s
- ● Reviewing
-
+ ● FERN-130  Say when the shop is…  21m
+   Reviewing in CoderHelm's cloud
  … more below
 ───────────────────────────────────────
- enter look inside   ? help   q quit
+ ? all keys   q quit
 == asked
- CoderHelm  ● Ready      2 of 2 running
+ CoderHelm  ● Ready      2 here, 0 free
 ───────────────────────────────────────
 
  Needs you  2
-▎FERN-131  Load the brand font…  5m ago
-▎? Claude wants to reach
+▎? FERN-131  Load the brand…     5m ago
+▎  Claude wants to reach
 ▎  fonts.example.com · no by itself in
 ▎  7m
-▎  y allow once
+▎  y once   w always   n deny
+▎  ■■■□□□□  3 of 7 tasks
 
- FERN-133  Sort sizes by their…  4m ago
- ? waiting for your yes      y start it
+ ? FERN-133  Sort sizes by…      4m ago
+   Waiting for your yes
+   ■■■□□□□  3 of 7 tasks
 
- Running  2
- FERN-128  Let shoppers save…   12m 00s
- ⠋ Coding · editing src/cart/SavedIt…
- ━━━━──────  3 of 7 tasks
+ Running  3
+ ⠋ FERN-128  Let shoppers…      12m 00s
+   Coding · editing src/cart/SavedIte…
+   ■■■▣□□□  3 of 7 tasks  Show saved…
 
- FERN-130  Say when the shop…   21m 00s
- ● Reviewing
-
+ ● FERN-130  Say when the shop is…  21m
  … more below
 ───────────────────────────────────────
- y allow once   ? help   q quit
+ y allow once   ? all keys   q quit
 == quiet
  CoderHelm  ● Ready  Priya's MacBook
 ───────────────────────────────────────
 
- Nothing is running, and this Mac is
- ready.
- 1 pull request to review: FERN-121
- + start a ticket
+ Running  1
+ ● FERN-126  Keep the gift note when…
+   Planned, coding comes next
+   ■■■▣□□□  3 of 7 tasks
 
  Recent
- ○ FERN-126  Keep the gift…   planned
 ▎✓ FERN-121  Show the…        PR #412
  ✓ FERN-119  Round prices…    no change
  ✗ FERN-117  Load the size…   failed
@@ -71,19 +70,19 @@
 
 
 
+
 ───────────────────────────────────────
- enter look inside   ? help   q quit
+ ? all keys   q quit
 == no change
  CoderHelm  ● Ready  Priya's MacBook
 ───────────────────────────────────────
 
- Nothing is running, and this Mac is
- ready.
- 1 pull request to review: FERN-121
- + start a ticket
+ Running  1
+ ● FERN-126  Keep the gift note when…
+   Planned, coding comes next
+   ■■■▣□□□  3 of 7 tasks
 
  Recent
- ○ FERN-126  Keep the gift…   planned
  ✓ FERN-121  Show the…        PR #412
 ▎✓ FERN-119  Round prices…    no change
 ▎            The cart and checkout…
@@ -96,19 +95,19 @@
 
 
 
+
 ───────────────────────────────────────
- enter look inside   ? help   q quit
+ ? all keys   q quit
 == earlier runs
  CoderHelm  ● Ready  Priya's MacBook
 ───────────────────────────────────────
 
- Nothing is running, and this Mac is
- ready.
- 1 pull request to review: FERN-121
- + start a ticket
+ Running  1
+ ● FERN-126  Keep the gift note when…
+   Planned, coding comes next
+   ■■■▣□□□  3 of 7 tasks
 
  Recent
- ○ FERN-126  Keep the…      planned
  ✓ FERN-121  Show the…      PR #412
  ✓ FERN-119  Round prices…  no change
 ▎            earlier run    tried again
@@ -121,8 +120,9 @@
 
 
 
+
 ───────────────────────────────────────
- enter look inside   ? help   q quit
+ ? all keys   q quit
 == one ticket
  CoderHelm  ● Ready  Priya's MacBook
 ───────────────────────────────────────
@@ -147,23 +147,22 @@
 
 
 ───────────────────────────────────────
- enter look inside   ? help   q quit
+ ? all keys   q quit
 == queued
  CoderHelm  ● Ready  Priya's MacBook
 ───────────────────────────────────────
 
- Nothing is running, and this Mac is
- ready.
- 1 ticket queued · 1 pull request to
- review: FERN-121
- + start a ticket
+ Running  1
+ ● FERN-126  Keep the gift note when…
+   Planned, coding comes next
+   ■■■▣□□□  3 of 7 tasks
 
- Queued  1
-▎FERN-140  Remember the last…    2m 00s
-▎○ Waiting for its turn
+ Waiting  1
+▎◇ FERN-140  Remember the last size…
+▎  Waits for this Mac to pick it up ·
+▎  for 2m
 
  Recent
- ○ FERN-126  Keep the gift…   planned
  ✓ FERN-121  Show the…        PR #412
  ✓ FERN-119  Round prices…    no change
  ✗ FERN-117  Load the size…   failed
@@ -171,8 +170,9 @@
 
 
 
+
 ───────────────────────────────────────
- enter look inside   ? help   q quit
+ ? all keys   q quit
 == not ready
  CoderHelm  ● Not ready
 ───────────────────────────────────────
@@ -182,11 +182,12 @@
  Run coderhelm claude-login
 ───────────────────────────────────────
 
- Nothing is running.
- 1 pull request to review: FERN-121
+ Running  1
+ ● FERN-126  Keep the gift note when…
+   Planned, coding comes next
+   ■■■▣□□□  3 of 7 tasks
 
  Recent
- ○ FERN-126  Keep the gift…   planned
  ✓ FERN-121  Show the…        PR #412
  ✓ FERN-119  Round prices…    no change
 ▎✗ FERN-117  Load the size…   failed
@@ -195,9 +196,8 @@
 
 
 
-
 ───────────────────────────────────────
- enter look inside   ? help   q quit
+ ? all keys   q quit
 == nothing yet
  CoderHelm  ● Ready  Priya's MacBook
 ───────────────────────────────────────
@@ -222,56 +222,56 @@
 
 
 ───────────────────────────────────────
- ? help   q quit
+ tab tickets   ? all keys   q quit
 == inside
- FERN-128  Let shoppers save…   12m 00s
- ⠋ Coding
-   fernway/shop · 416k tokens on your
-   Claude plan · 800k reread from cache
+ FERN-128  Let shoppers save a cart…
+ ⠋ Coding for 12m 00s
+   shop · 416k tokens on your Claude
+   plan
 ───────────────────────────────────────
- Plan  3 of 7 done
- ✓ Keep saved items after sign in
+ Plan  ■■■▣□□□  3 of 7 tasks
  ✓ Add the save and move back buttons
- ● Show saved items under the cart
+ ▸ Show saved items under the cart
  ○ Say when a saved item is sold out
+ ○ Cover the list with tests
+───────────────────────────────────────
+▎  -   return null;
+▎  +   const items = useSaved();
+▎  +   return <SavedList items={items}…
+ ✗ Run the cart…  2 failed, 41 passed
+   RUN  cart
+    saved.test.ts
+     keeps the order
+     moves back
+   Tests  2 failed | 41 passed
+
+ ⠋ Checking the types  12s
+───────────────────────────────────────
+ up down pick   esc back   ? all keys
+== typing
+ FERN-128  Let shoppers save a cart…
+ ⠋ Coding for 12m 00s
+   shop · 416k tokens on your Claude
+   plan
+───────────────────────────────────────
+ Plan  ■■■▣□□□  3 of 7 tasks
+ ✓ Add the save and move back buttons
+ ▸ Show saved items under the cart
+ ○ Say when a saved item is sold out
+ ○ Cover the list with tests
 ───────────────────────────────────────
 ▎  +   const items = useSaved();
 ▎  +   return <SavedList items={items}…
- ✗ Run the cart tests  failed
+ ✗ Run the cart…  2 failed, 41 passed
    RUN  cart
     saved.test.ts
      keeps the order
      moves back
    Tests  2 failed | 41 passed
- ● Check the types
 
  ⠋ Checking the types  12s
 ───────────────────────────────────────
- up down pick   esc back   ? help
-== typing
- FERN-128  Let shoppers save…   12m 00s
- ⠋ Coding
-   fernway/shop · 416k tokens on your
-   Claude plan · 800k reread from cache
-───────────────────────────────────────
- Plan  3 of 7 done
- ✓ Keep saved items after sign in
- ✓ Add the save and move back buttons
- ● Show saved items under the cart
- ○ Say when a saved item is sold out
-───────────────────────────────────────
-▎  +   return <SavedList items={items}…
- ✗ Run the cart tests  failed
-   RUN  cart
-    saved.test.ts
-     keeps the order
-     moves back
-   Tests  2 failed | 41 passed
- ● Check the types
-
- ⠋ Checking the types  12s
-───────────────────────────────────────
- To FERN-128 › Use the label from the
+ To FERN-128 › Use the label from the…
  enter send   esc cancel
 == the whole log
  FERN-128  Log  Let shoppers…      live
@@ -283,40 +283,40 @@
    as the cart. I'll read it, then add
    the list under it.
 
- ● Read src/cart/CartLine.t…  84 lines
- ● Edit src/cart/SavedItems.tsx  +2 -1
+ ✓ Read src/cart/CartLine.t…  84 lines
+ ✓ Edit src/cart/SavedItems.tsx  +2 -1
    -   return null;
    +   const items = useSaved();
    +   return <SavedList items={items}…
- ✗ Run the cart tests  failed
+ ✗ Run the cart…  2 failed, 41 passed
    RUN  cart
     saved.test.ts
      keeps the order
      moves back
    Tests  2 failed | 41 passed
- ● Check the types
+ ▸ Check the types
 ───────────────────────────────────────
  Find › saved
  enter find   esc don't
 == cancelling
- CoderHelm  ● Ready      2 of 2 running
+ CoderHelm  ● Ready      2 here, 0 free
 ───────────────────────────────────────
 
  Needs you  2
- FERN-131  Load the brand font…  5m ago
- ? Claude wants to reach
+ ? FERN-131  Load the brand…     5m ago
+   Claude wants to reach
    fonts.example.com · no by itself in
    7m
-   y allow once
+   ■■■□□□□  3 of 7 tasks
 
- FERN-133  Sort sizes by their…  4m ago
- ? waiting for your yes      y start it
+ ? FERN-133  Sort sizes by…      4m ago
+   Waiting for your yes
+   ■■■□□□□  3 of 7 tasks
 
- Running  2
-▎FERN-128  Let shoppers save…   12m 00s
-▎⠋ Coding · editing src/cart/SavedIt…
-▎━━━━──────  3 of 7 tasks
-
+ Running  3
+▎⠋ FERN-128  Let shoppers…      12m 00s
+▎  Coding · editing src/cart/SavedIte…
+▎  ■■■▣□□□  3 of 7 tasks  Show saved…
  … more below
 ───────────────────────────────────────
  Cancel FERN-131? The run ends and
@@ -324,10 +324,10 @@
  is kept as a patch on this machine;
  y cancel the run   n keep going
 == inside a failed run
- FERN-117  Load the size chart…     40m
- ✗ failed: the same test kept failing
-   fernway/shop · 802k tokens on your
-   Claude plan · 5h ago
+ FERN-117  Load the size chart…
+ ✗ Failed: the same test kept failing
+   shop · 5h ago · took 40m · 802k
+   tokens on your Claude plan
 ───────────────────────────────────────
  This run's steps aren't kept here.
  Open its page to read them.
@@ -347,4 +347,4 @@
 
 
 ───────────────────────────────────────
- s say   o web page   esc back   ? help
+ o web page   esc back   ? all keys

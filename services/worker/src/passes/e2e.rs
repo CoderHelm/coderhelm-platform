@@ -962,7 +962,12 @@ async fn own_pr_failures(
             model_retries: 0,
             round_attempt: 0,
             checks_only: String::new(),
+            checks_found: String::new(),
+            checks_open: Default::default(),
+            description_asks: Default::default(),
             security_ticket: String::new(),
+            asked: vec![],
+            said: vec![],
         };
         let queue = if state.config.feedback_queue_url.is_empty() {
             &state.config.ticket_queue_url
@@ -2147,6 +2152,7 @@ fn ticket_on(
         first_attempt_ms: 0,
         resume_from: None,
         retry_of_run: false,
+        plan_yes: None,
         model_retries: 0,
         ticket_type: None,
         ticket_update_note: None,
@@ -2155,6 +2161,7 @@ fn ticket_on(
         team_instructions: String::new(),
         coder_learning: String::new(),
         person_direction: None,
+        words: Vec::new(),
         answers: Vec::new(),
         related: Vec::new(),
         new_run_id: Some(run_id.to_string()),
@@ -2171,6 +2178,7 @@ fn ticket_on(
         // A new run: the one step settles who it is for.
         route_from: None,
         started_by: None,
+        recorded: false,
         origin: None,
     }
 }
@@ -2515,6 +2523,7 @@ pub async fn act(state: &WorkerState, a: TestAction) -> Result<(), Err> {
                 first_attempt_ms: 0,
                 resume_from: None,
                 retry_of_run: false,
+                plan_yes: None,
                 model_retries: 0,
                 ticket_type: None,
                 ticket_update_note: None,
@@ -2523,6 +2532,7 @@ pub async fn act(state: &WorkerState, a: TestAction) -> Result<(), Err> {
                 team_instructions: String::new(),
                 coder_learning: String::new(),
                 person_direction: None,
+                words: Vec::new(),
                 answers: Vec::new(),
                 related: Vec::new(),
                 new_run_id: None,
@@ -2539,6 +2549,7 @@ pub async fn act(state: &WorkerState, a: TestAction) -> Result<(), Err> {
                 // A new run: the one step settles who it is for.
                 route_from: None,
                 started_by: None,
+                recorded: false,
                 origin: None,
             };
             enqueue(state, crate::models::WorkerMessage::Ticket(ticket)).await?;

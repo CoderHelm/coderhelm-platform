@@ -29,6 +29,16 @@ pub async fn run(
         }
     }
 
+    // While a person has the run, nothing here touches its branch or its
+    // pull request: the whole message waits until the run goes on.
+    let asked = msg.clone();
+    let again = crate::models::WorkerMessage::Feedback(msg.clone());
+    if super::local_run::fix_route::hold(state, &msg.team_id, &msg.run_id, &again).await?
+        || super::local_run::fix_route::after_the_fix(state, &asked).await?
+    {
+        return Ok(());
+    }
+
     // Load team's Anthropic API key (required), gated for this run.
     let provider = ModelProvider::load_for_team(
         &state.dynamo,
@@ -51,6 +61,8 @@ pub async fn run(
         msg.installation_id,
         &state.http,
     )?;
+    let run = (msg.team_id.as_str(), msg.run_id.as_str());
+    super::local_run::land::knows_own_commits(state, &github, run).await;
 
     // Re-review on a run whose PR was closed (branch superseded, manual
     // close): silently working against a closed PR confused users. Reattach
@@ -81,7 +93,12 @@ pub async fn run(
         // Part of the fix outside the code never undoes the code change: a
         // pull request that carries the plan's code stays open, with the
         // outside part attached (`fix_location::route_for_feedback`).
-        if keep_code_with_outside(state, &github, &msg, &judgment.where_, &judgment.lesson).await {
+        let (place, why) = (&judgment.where_, &judgment.lesson);
+        let stays = match keep_code_with_outside(state, &github, &msg, place, why).await {
+            Ok(stays) => stays,
+            Err(e) => return comes_later(state, &msg, e, false).await,
+        };
+        if stays {
             if !judgment.also_wants_code_change {
                 finish_without_change(state, &msg).await;
                 return Ok(());
@@ -155,7 +172,6 @@ pub async fn run(
             // so normal contention clears in a few hops. MAX_FEEDBACK_DEFERS is the
             // backstop for a genuinely wedged slot: past it, fail loudly so the
             // anomaly surfaces instead of churning the queue for its 14-day retention.
-            const MAX_FEEDBACK_DEFERS: u32 = 15; // ~30 min at 120s, past the slot TTL
             if msg.defer_count >= MAX_FEEDBACK_DEFERS {
                 error!(
                     run_id = %msg.run_id,
@@ -181,6 +197,11 @@ pub async fn run(
         }
     };
 
+    // A fix may have been parked while this waited for the slot.
+    if super::local_run::fix_route::after_the_fix(state, &asked).await? {
+        return Ok(());
+    }
+
     // The run's ticket and what its requester said not to do in earlier
     // rounds: a stored "one push" skips the extra update push below.
     let ticket_info = super::review_fix::Ticket::load(state, &msg.team_id, &msg.run_id).await;
@@ -189,20 +210,78 @@ pub async fn run(
     let reply_team = msg.team_id.clone();
     let replier = super::conversation::Replier::with_provider(state, &reply_team, &provider);
 
+    // When the unfinished round ended whose request this one takes up.
+    let mut takes_up_unfinished = None;
+    // What the rounds were for that this one takes up.
+    let mut took_up = common::run_round::TookUp::default();
     // Work an earlier round left held or unfinished on this pull request
     // comes first (common::held_work): this round continues on its WIP
     // branch, checks it again with the current setup and lands it. What it
     // was asked leads the round's instructions, so the scope check judges
     // the held changes against it. A later step of the same round already
-    // has it.
-    let held_work = if msg.round_attempt == 0 {
-        outstanding_work(state, &github, &msg).await
+    // has it, on the run's record: the round's starting point, its WIP branch
+    // and the comments its coder had.
+    let mut prior = if msg.round_attempt > 0 {
+        match super::token_room::run_item(state, &msg.team_id, &msg.run_id).await {
+            Ok(item) => common::run_round::Round::from_item(&item)
+                .filter(|r| r.kind == common::run_round::Kind::Feedback),
+            Err(e) => return comes_later(state, &msg, e.into(), true).await,
+        }
     } else {
         None
+    };
+    // Its branch is gone: what an earlier step said of it, or found in it,
+    // holds for nothing any more, and the round begins again at the pull
+    // request's head.
+    if let Some(p) = prior.as_mut() {
+        let (owner, repo) = (&msg.repo_owner, &msg.repo_name);
+        let there = !p.wip_branch.is_empty()
+            && github
+                .ref_exists(owner, repo, &p.wip_branch)
+                .await
+                // Not known: `open_wip` reads it again before anything begins.
+                .unwrap_or(true);
+        if !there {
+            p.wip_branch.clear();
+            p.base_sha.clear();
+            p.last_head.clear();
+        }
+    }
+    let goes_on_its_branch = prior.as_ref().is_some_and(|p| !p.wip_branch.is_empty());
+    if !goes_on_its_branch {
+        msg.checks_only.clear();
+        msg.checks_found.clear();
+        msg.checks_open = Default::default();
+    }
+    let held_work = if prior.is_none() {
+        match outstanding_work(state, &github, &msg).await {
+            Ok(w) => w,
+            Err(e) => return comes_later(state, &msg, e, true).await,
+        }
+    } else {
+        None
+    };
+    // What an earlier round was asked and wrote nothing for.
+    let left = match &held_work {
+        Some(_) => None,
+        None => match ask_left_on_the_run(state, &msg).await {
+            Ok(left) => left,
+            Err(e) => return comes_later(state, &msg, e.into(), true).await,
+        },
     };
     if let Some(w) = &held_work {
         info!(run_id = %msg.run_id, wip_branch = %w.wip_branch, held = w.held, "Resuming the round's outstanding work first");
         msg.review_body = w.round_body(&msg.review_body);
+        also_asked(&mut msg.asked, &w.asked);
+        took_up = w.took_up;
+        super::local_run::sent_work::taken_up(state, &msg.team_id, &msg.run_id, &w.wip_branch)
+            .await;
+    } else if let Some(left) = left {
+        // This round takes its place on the run.
+        msg.review_body = still_to_do(&left.ask, &msg.review_body);
+        also_asked(&mut msg.asked, &left.asked);
+        took_up = left.took_up;
+        takes_up_unfinished = left.unfinished_at;
     }
 
     // Whether the pre-feedback conflict resolution pushed a merge commit —
@@ -212,6 +291,10 @@ pub async fn run(
     let mut conflicts_pushed = false;
     // The run's status as this feedback cycle found it; decides who owns CI.
     let mut run_status = String::new();
+    // Whether a person's Resume (or re-review) set the run running for this
+    // round, and the round that didn't finish on it.
+    let mut set_running_for_this = false;
+    let mut unfinished = None;
 
     // The run's ticket (id, title, issue number): commit messages made in
     // this round follow the team's commit template with its tokens.
@@ -241,6 +324,7 @@ pub async fn run(
             .ok()
             .and_then(|r| r.item);
         if let Some(ref item) = run_record {
+            given_back_goes_on(state, &msg.team_id, &msg.run_id, item).await;
             run_status = item
                 .get("status")
                 .and_then(|v| v.as_s().ok())
@@ -260,6 +344,16 @@ pub async fn run(
                     .and_then(|n| n.parse::<u64>().ok())
                     .unwrap_or(0),
             );
+            // This holds the writer's slot. A resume at work names a pass of
+            // its own, a round that goes on is on the record, and one may be
+            // with a machine, or the run with its person.
+            let rec = common::local_runs::store::RunRecord::from_item(item);
+            set_running_for_this = run_status == common::run_status::RUNNING
+                && text("current_pass") == "feedback"
+                && common::run_round::Round::from_item(item).is_none()
+                && !rec.is_with_a_machine()
+                && super::local_run::fix_route::person_with(&rec).is_none();
+            unfinished = common::run_round::Incomplete::from_item(item);
             let branch = item
                 .get("branch")
                 .and_then(|v| v.as_s().ok())
@@ -349,10 +443,18 @@ pub async fn run(
     // fetch them from the GitHub API using the review_id.
     // When review_id == 0 (re-review), fetch ALL non-bot comments and let
     // filter_unanswered determine which still need a reply.
+    let mut unread = None;
     let comments = if msg.comments.is_empty() && msg.review_id > 0 {
         fetch_review_comments(&github, &msg).await
     } else if msg.comments.is_empty() && msg.review_id == 0 {
-        fetch_all_human_comments(&github, &msg).await
+        match fetch_all_human_comments(&github, &msg).await {
+            Ok(comments) => comments,
+            Err(e) => {
+                warn!(run_id = %msg.run_id, error = %e, "The pull request's comments couldn't be read");
+                unread = Some(e);
+                vec![]
+            }
+        }
     } else {
         msg.comments.clone()
     };
@@ -381,6 +483,17 @@ pub async fn run(
 
     // Filter out comments the bot already replied to
     let comments = filter_unanswered(&github, &msg, comments).await;
+    // A step for the checks alone answers what the coder before it had. What
+    // was written since has a round of its own.
+    let checks_only = !msg.checks_only.trim().is_empty();
+    let had = match checks_only {
+        true => prior.as_ref().and_then(|r| r.comments.clone()),
+        false => None,
+    };
+    let comments = match &had {
+        Some(had) => only_these(comments, had),
+        None => comments,
+    };
 
     // On re-review (review_id == 0), check CI status and include failures in the prompt.
     // Not while the run is awaiting_ci/running: resume owns CI then (it has the
@@ -496,6 +609,19 @@ pub async fn run(
 
     let has_ci_failures = !ci_failure_block.is_empty();
 
+    if comments.is_empty() && msg.review_body.is_empty() && !has_ci_failures && set_running_for_this
+    {
+        // Comments that couldn't be read aren't answered ones.
+        if let Some(e) = unread {
+            return Err(e);
+        }
+        nothing_to_go_on_with(state, &msg, unfinished.as_ref(), conflicts_pushed).await;
+        return Ok(());
+    }
+    if unread.is_some() {
+        say_unread(state, &msg).await;
+    }
+
     if comments.is_empty() && msg.review_body.is_empty() && !has_ci_failures && resume_owns_ci {
         // Nothing for feedback to answer, and resume is mid-cycle on CI: leave
         // the run's status and the PR's draft state to resume.
@@ -505,6 +631,9 @@ pub async fn run(
 
     if comments.is_empty() && msg.review_body.is_empty() && !has_ci_failures {
         info!(run_id = %msg.run_id, "All comments already answered and CI green — skipping feedback");
+        if goes_on_to_planned_work(state, &msg).await {
+            return Ok(());
+        }
 
         // Nothing left to do and CI is green — a salvaged DRAFT PR would
         // otherwise never be marked ready (only resume paths did that).
@@ -604,6 +733,11 @@ pub async fn run(
     }
 
     let formatted = format_review_comments(&msg.review_body, &comments);
+    // With what else was asked of this run, for the rounds after this one. A
+    // round that waited goes on with the message as it first came, which
+    // doesn't say what the round found.
+    let found = super::words::keep_asked(state, &msg, &comments).await;
+    also_asked(&mut msg.asked, &found);
 
     // What the person asked CoderHelm not to do ("don't comment", "don't
     // merge", "one push"), read from the ticket and this thread by the
@@ -774,7 +908,11 @@ pub async fn run(
     let commit_hint = conventions.commit_hint(&tokens);
 
     // A later step of the same round: the earlier one's commits are there.
-    let continuing = if msg.round_attempt > 0 {
+    let continuing = if !msg.checks_found.is_empty() {
+        "\n## Continuing this round\nAn earlier step of this round wrote its changes; they are \
+         committed on the branch and not on the pull request yet. Read the files first, mend what \
+         is listed here, and don't redo or revert the rest.\n"
+    } else if goes_on_its_branch {
         "\n## Continuing this round\nAn earlier step of this round ran out of time; everything it \
          wrote is already committed on the branch. Read the files first and finish only what is \
          left; don't redo or revert it.\n"
@@ -819,7 +957,7 @@ Rules:
     );
     // What people answered on the ticket is settled for this round too, and
     // the description it may rewrite never lists it as pending.
-    let ticket_answers = super::ticket_comments::know_decisions(
+    let mut ticket_answers = super::ticket_comments::know_decisions(
         state,
         msg.installation_id,
         &msg.team_id,
@@ -829,10 +967,14 @@ Rules:
         &[],
     )
     .await;
+    let (asked_since, mut told) =
+        super::words::asked_and_told(state, &msg.team_id, &msg.run_id).await;
+    common::steer::give_round(&mut ticket_answers, &asked_since);
     let prompt = format!(
         "{prompt}{}",
         common::run_questions::answers_note(&ticket_answers)
     );
+    let prompt = format!("{prompt}\n{}\n", common::steer::STAYS_HERE);
     // The branch update was done before this round and its answer is added
     // to the reply for the agent.
     let prompt = match &update_reply {
@@ -1065,29 +1207,11 @@ Rules:
             return Ok(());
         }
     }
-    // A continuing step keeps the round's starting point and its WIP branch.
-    let prior = if msg.round_attempt > 0 {
-        state
-            .dynamo
-            .get_item()
-            .table_name(&state.config.runs_table_name)
-            .key(
-                "team_id",
-                aws_sdk_dynamodb::types::AttributeValue::S(msg.team_id.clone()),
-            )
-            .key(
-                "run_id",
-                aws_sdk_dynamodb::types::AttributeValue::S(msg.run_id.clone()),
-            )
-            .send()
-            .await
-            .ok()
-            .and_then(|r| r.item)
-            .and_then(|i| common::run_round::Round::from_item(&i))
-            .filter(|r| r.kind == common::run_round::Kind::Feedback)
-    } else {
-        None
-    };
+    // What an earlier step took up is on the record alone when the message goes
+    // on as it first came.
+    if let Some(p) = &prior {
+        also_asked(&mut msg.asked, &p.asked);
+    }
     let mut feedback_round = {
         let resumed_base = prior
             .as_ref()
@@ -1106,16 +1230,24 @@ Rules:
             chrono::Utc::now(),
         );
         r.attempt = msg.round_attempt + 1;
+        r.asked.clone_from(&msg.asked);
+        r.comments = match checks_only {
+            true => had,
+            false => Some(comments.iter().filter_map(id_of).collect()),
+        };
         // Its progress so far: a continuing step goes on counting from it.
         if let Some(p) = prior.as_ref() {
             r.last_head = p.last_head.clone();
             r.idle = p.idle;
+            took_up = p.took_up;
         }
+        r.took_up = took_up;
         r
     };
     // A fresh round may run on the assignee's machine
     // (`local_run::fix_route`); while a machine works on this run's round,
     // the feedback waits its turn.
+    let mut from_machine = None;
     if msg.round_attempt == 0 && prior.is_none() && held_work.is_none() {
         let kind = if ci_only {
             common::local_runs::api::run::RoundKind::CiFix
@@ -1137,25 +1269,56 @@ Rules:
         )
         .await
         {
-            super::local_run::fix_route::Routed::Cloud => {}
-            super::local_run::fix_route::Routed::Local => return Ok(()),
+            super::local_run::fix_route::Routed::Cloud => {
+                from_machine = Some(kind);
+            }
+            super::local_run::fix_route::Routed::Local => {
+                // The machine's round has what the unfinished one was asked.
+                if let Some(at) = &takes_up_unfinished {
+                    super::round::taken_up(state, &msg.team_id, &msg.run_id, at).await;
+                }
+                return Ok(());
+            }
             // A round works on the machine now: this feedback waits for the
             // round after it (`fix_route::release_next`), never re-sent on a
             // timer.
             super::local_run::fix_route::Routed::Busy => return Ok(()),
         }
     }
+    // The cloud's from here on: while the team's token limit holds, it waits
+    // with the run, before anything of it began.
+    if held_by_the_limit(state, &asked).await {
+        return Ok(());
+    }
+    // What a machine sent of this round before.
+    let sent = match from_machine {
+        Some(kind) => {
+            super::local_run::sent_work::for_round(
+                state,
+                (&msg.team_id, &msg.run_id),
+                &crate::models::WorkerMessage::Feedback(msg.clone()),
+                (kind, &formatted),
+            )
+            .await
+        }
+        None => String::new(),
+    };
     // The round writes its checkpoints to its own WIP branch; the pull
     // request gets one commit when the round is done.
+    let round_pr = super::round::Pr {
+        state,
+        run: (&msg.team_id, &msg.run_id),
+        github: &github,
+        owner: &msg.repo_owner,
+        repo: &msg.repo_name,
+        branch: &branch,
+    };
     feedback_round.wip_branch = super::round::open_wip(
-        &github,
-        &msg.repo_owner,
-        &msg.repo_name,
-        &branch,
+        &round_pr,
         &prior
             .map(|r| r.wip_branch)
             .or_else(|| held_work.as_ref().map(|w| w.wip_branch.clone()))
-            .unwrap_or_default(),
+            .unwrap_or_else(|| sent.clone()),
     )
     .await?;
     if feedback_round.last_head.is_empty() {
@@ -1176,7 +1339,8 @@ Rules:
         branch: &feedback_round.wip_branch,
         base_branch: &base,
         files_modified: std::sync::Mutex::new(false),
-        description: DescriptionRequests::for_round(may_edit_description, person_asked),
+        description: DescriptionRequests::for_round(may_edit_description, person_asked)
+            .with(&msg.description_asks),
         scope_guard,
         history: Some(&history),
         graphs: Some(&graphs),
@@ -1185,9 +1349,21 @@ Rules:
         skills: skills.as_ref(),
         web: Some(&web),
         state,
-        commits: (conventions, tokens),
+        commits: super::words::CommitWords {
+            conventions,
+            tokens,
+            told: told.clone(),
+        },
     };
 
+    let prompt = match sent.is_empty() {
+        true => prompt,
+        false => format!("{prompt}\n\n{}", super::round::CONTINUING),
+    };
+    let prompt = match msg.checks_found.is_empty() {
+        true => prompt,
+        false => format!("{prompt}\n\n## What the checks found\n{}", msg.checks_found),
+    };
     let mut messages = vec![(
         "user".to_string(),
         vec![serde_json::json!({"type": "text", "text": prompt})],
@@ -1203,7 +1379,6 @@ Rules:
     let round_started_ms = chrono::Utc::now().timestamp_millis();
     // A step for the checks and the landing alone: the round's work is on
     // its WIP branch with its account, and no model is asked again.
-    let checks_only = !msg.checks_only.trim().is_empty();
     let mut response = if checks_only {
         msg.checks_only.clone()
     } else {
@@ -1231,6 +1406,12 @@ Rules:
     if let Some(s) = &skills {
         s.drain_usage_into(&mut usage);
     }
+    // The message for another step of the round. The description is written
+    // when the round ends, so what its coder recorded for it goes along.
+    let goes_on = || FeedbackMessage {
+        description_asks: executor.description.asks(),
+        ..msg.clone()
+    };
 
     // Out of this step's budget with work left: what it wrote is committed.
     // The round continues in a fresh step (the comments are still
@@ -1256,7 +1437,7 @@ Rules:
         );
         if feedback_round.may_continue() {
             super::round::record(state, &msg.team_id, &msg.run_id, &feedback_round).await;
-            let mut next = msg.clone();
+            let mut next = goes_on();
             next.round_attempt = feedback_round.attempt;
             if send_delayed_feedback(state, &next, 5).await {
                 // The round's one status line, rewritten in place for the
@@ -1268,6 +1449,8 @@ Rules:
             }
         }
         let land_pr = super::round::Pr {
+            state,
+            run: (&msg.team_id, &msg.run_id),
             github: &github,
             owner: &msg.repo_owner,
             repo: &msg.repo_name,
@@ -1283,7 +1466,9 @@ Rules:
             &feedback_round.base_sha,
             &[],
         )
-        .await;
+        .await
+        // Not known: the step of its own reads it again.
+        .unwrap_or_else(|_| vec![feedback_round.wip_branch.clone()]);
         let ended = super::round::Ended {
             files,
             unchecked: true,
@@ -1293,13 +1478,14 @@ Rules:
         };
         if super::round::time_up(&ended) == super::round::TimeUp::Check {
             super::round::record(state, &msg.team_id, &msg.run_id, &feedback_round).await;
-            let mut next = msg.clone();
+            let mut next = goes_on();
             next.round_attempt = feedback_round.attempt;
             next.checks_only = if ended.by_itself {
                 response.clone()
             } else {
                 CUT_ACCOUNT.to_string()
             };
+            next.checks_found.clear();
             if send_delayed_feedback(state, &next, 5).await {
                 super::add_progress_note(
                     state,
@@ -1362,6 +1548,8 @@ Rules:
         .collect::<Vec<_>>()
         .join("\n\n");
     let land_pr = super::round::Pr {
+        state,
+        run: (&msg.team_id, &msg.run_id),
         github: &github,
         owner: &msg.repo_owner,
         repo: &msg.repo_name,
@@ -1372,13 +1560,32 @@ Rules:
     let mut evidence_lines: Vec<String> = Vec::new();
     let mut dismissed: Vec<String> = Vec::new();
     let mut commit_subject = String::new();
-    let wrote = *executor.files_modified.lock().unwrap() || checks_only;
-    // A round that changed nothing because AWS refused a read it needs
-    // waits on the one plain question with a grant button, like the other
-    // steps; it starts again by itself once the read is granted.
-    if !wrote
-        && held_work.is_none()
-        && super::stop_judge::hold_for_aws_access(
+    let load = || {
+        super::review_fix::load_wip(
+            &land_pr,
+            &feedback_round.base_sha,
+            &feedback_round.wip_branch,
+        )
+    };
+    // A later step of the round answers for what the steps before it wrote,
+    // also when it changes no file itself.
+    let mut wrote = *executor.files_modified.lock().unwrap();
+    let mut on_its_branch = super::review_fix::staged::Staged::new();
+    if wrote || held_work.is_some() || msg.round_attempt > 0 {
+        on_its_branch = match load().await {
+            Ok(staged) => staged,
+            Err(why) => {
+                let round = (&feedback_round, Some(response.as_str()));
+                return left_unread(state, &goes_on(), &land_pr, round, &why).await;
+            }
+        };
+        wrote |= !on_its_branch.is_empty();
+    }
+    // A round that changed nothing because AWS refused a read it needs (the
+    // stop judge says so; an answered comment needs none) says on the run
+    // which read to grant, and goes on to its replies.
+    if !wrote && held_work.is_none() {
+        super::stop_judge::hold_for_aws_access(
             state,
             &provider,
             &mut usage,
@@ -1387,31 +1594,33 @@ Rules:
             "feedback",
             round_started_ms,
             &common::run_ending::pr_url(&msg.repo_owner, &msg.repo_name, msg.pr_number),
-        )
-        .await
-    {
-        super::add_progress_note(
-            state,
-            &msg.team_id,
-            &msg.run_id,
-            "The fix round needs AWS access it was refused: the run asks for it and carries on once it is granted.",
+            &super::stop_judge::Work {
+                step: super::stop_judge::AWS_READS_ROUND,
+                what: "fix round",
+                title: &ticket_info.title,
+                body: &ticket_info.body,
+                written: &format!(
+                    "The round answered these comments and changed no file:\n{}\n\nWhat it \
+                     said:\n{}",
+                    super::stop_judge::cut(&formatted, 2500),
+                    super::stop_judge::cut(&response, 3000)
+                ),
+            },
         )
         .await;
     }
     // Resumed work is checked and landed even when nothing was missing.
     if wrote || held_work.is_some() {
-        let load = || {
-            super::review_fix::load_wip(
-                &github,
-                &msg.repo_owner,
-                &msg.repo_name,
-                &feedback_round.base_sha,
-                &feedback_round.wip_branch,
-            )
-        };
-        let staged = load().await;
+        let staged = on_its_branch;
         let loaded = staged.changes();
-        let first = super::review_fix::check(&checks_round, &staged, &mut usage, false).await;
+        // With no step left for its coder, the first check is the last one.
+        let only = checks_only && !feedback_round.may_continue();
+        let first =
+            super::review_fix::check(&checks_round, &staged, &mut usage, only, &msg.checks_open)
+                .await;
+        // What it leaves open goes with the round to its next step.
+        let mut carried = goes_on();
+        carried.checks_open = first.open.clone();
         super::review_fix::write_back(
             &github,
             &msg.repo_owner,
@@ -1421,14 +1630,36 @@ Rules:
             &staged,
         )
         .await;
-        let (staged, last) = match first.retry_prompt().filter(|_| !checks_only) {
+        // The coder's turn to mend what it found was cut off or failed.
+        let mut cut_off = false;
+        let (staged, last) = match first.retry_prompt() {
+            // No coder is in this step: one goes on with it in the next.
+            Some(found) if checks_only => {
+                if back_to_the_coder(state, &carried, &feedback_round, &found).await {
+                    return Ok(());
+                }
+                let loaded = staged.changes();
+                let last =
+                    super::review_fix::check(&checks_round, &staged, &mut usage, true, &first.open)
+                        .await;
+                super::review_fix::write_back(
+                    &github,
+                    &msg.repo_owner,
+                    &msg.repo_name,
+                    &feedback_round.wip_branch,
+                    &loaded,
+                    &staged,
+                )
+                .await;
+                (staged, last)
+            }
             Some(fix_up) => {
                 info!(run_id = %msg.run_id, findings = first.findings.len(), "Review fix checks found problems — one fix-up turn");
                 messages.push((
                     "user".to_string(),
-                    vec![serde_json::json!({"type": "text", "text": fix_up})],
+                    vec![serde_json::json!({"type": "text", "text": fix_up.as_str()})],
                 ));
-                match provider::converse(
+                let mended = match provider::converse(
                     state,
                     &provider,
                     common::agent_policy::Agent::Coder,
@@ -1457,11 +1688,30 @@ Rules:
                                 std::time::Instant::now(),
                             ) =>
                     {
-                        response = again
+                        response = again;
+                        true
                     }
-                    Ok(_) => {}
+                    Ok(_) => false,
                     Err(e) => {
-                        warn!(run_id = %msg.run_id, error = %e, "Fix-up turn failed — checking the round as it stands")
+                        warn!(run_id = %msg.run_id, error = %e, "Fix-up turn failed — its next step goes on with it");
+                        false
+                    }
+                };
+                // Cut off or failed: what the coder said before is no proof
+                // that it mended what the check found.
+                cut_off = !mended;
+                if !mended {
+                    let stepped = feedback_round.stepped(
+                        &super::round::branch_head(
+                            &github,
+                            &msg.repo_owner,
+                            &msg.repo_name,
+                            &feedback_round.wip_branch,
+                        )
+                        .await,
+                    );
+                    if back_to_the_coder(state, &carried, &stepped, &fix_up).await {
+                        return Ok(());
                     }
                 }
                 // What the first check took out stays on the record.
@@ -1472,9 +1722,18 @@ Rules:
                         .filter(|l| l.starts_with("Scope: took out"))
                         .cloned(),
                 );
-                let staged = load().await;
+                let staged = match load().await {
+                    Ok(staged) => staged,
+                    Err(why) => {
+                        let account = mended.then_some(response.as_str());
+                        let round = (&feedback_round, account);
+                        return left_unread(state, &carried, &land_pr, round, &why).await;
+                    }
+                };
                 let loaded = staged.changes();
-                let last = super::review_fix::check(&checks_round, &staged, &mut usage, true).await;
+                let last =
+                    super::review_fix::check(&checks_round, &staged, &mut usage, true, &first.open)
+                        .await;
                 super::review_fix::write_back(
                     &github,
                     &msg.repo_owner,
@@ -1488,6 +1747,18 @@ Rules:
             }
             None => (staged, first),
         };
+        // Its red tests had no time to run again on what the coder mended: a
+        // step of its own runs them, and lands the work or holds it.
+        if last.waits_for_its_tests() && !checks_only && !cut_off {
+            let mut next = goes_on();
+            next.checks_open = last.open.clone();
+            let round = after_its_coder(&msg, &feedback_round);
+            if checks_next(state, &next, &round, &response, 5).await {
+                let line = "The tests were red before the last changes and couldn't run again in this step. CoderHelm runs them in the next one, without asking the model again.";
+                super::add_progress_note(state, &msg.team_id, &msg.run_id, line).await;
+                return Ok(());
+            }
+        }
         evidence_lines.extend(last.evidence.iter().cloned());
         held = last.hold.clone();
         if staged.is_empty() && held.is_empty() && wrote {
@@ -1502,12 +1773,15 @@ Rules:
                 &msg.repo_owner,
                 &msg.repo_name,
                 &base,
-                &executor.commits.0,
-                &executor.commits.1,
+                &executor.commits.conventions,
+                &executor.commits.tokens,
                 &staged.messages(),
             )
             .await;
             evidence_lines.push(format!("Commit message: {how}"));
+            // The commit and the round's line in the description are both on
+            // GitHub.
+            let message = executor.commits.formed(&message);
             commit_subject = message.lines().next().unwrap_or("").to_string();
             let approvers_before = github
                 .list_pr_reviews(&msg.repo_owner, &msg.repo_name, msg.pr_number)
@@ -1565,8 +1839,16 @@ Rules:
                             super::round::start_clean(&land_pr, &mut again).await;
                         }
                         super::round::record(state, &msg.team_id, &msg.run_id, &again).await;
-                        let mut next = msg.clone();
+                        let mut next = goes_on();
                         next.round_attempt = feedback_round.attempt;
+                        // What the checks found is mended, or it wouldn't
+                        // have come to the landing.
+                        next.checks_found.clear();
+                        next.checks_open = Default::default();
+                        if plan.clean {
+                            // The account is of work that is gone.
+                            next.checks_only.clear();
+                        }
                         if send_delayed_feedback(state, &next, 5).await {
                             super::add_progress_note(state, &msg.team_id, &msg.run_id, &plan.note)
                                 .await;
@@ -1598,6 +1880,7 @@ Rules:
             )
             .await;
         }
+        told = super::words::read_by_now(state, &msg.team_id, &msg.run_id, told).await;
         let head = if fix_pushed {
             super::round::fold_churn(&github, &msg.repo_owner, &msg.repo_name, &branch).await;
             super::round::branch_head(&github, &msg.repo_owner, &msg.repo_name, &branch).await
@@ -1610,7 +1893,7 @@ Rules:
             headline: if fix_pushed {
                 commit_subject.clone()
             } else {
-                held.join("; ")
+                told.clean(&held.join("; "), "CoderHelm's checks held its changes")
             },
             lines: {
                 let mut l = evidence_lines.clone();
@@ -1626,7 +1909,8 @@ Rules:
                         constraints.lines().join(", ")
                     ));
                 }
-                l
+                let l = l.iter().map(|line| told.clean(line, ""));
+                l.filter(|line| !line.is_empty()).collect()
             },
         };
         if fix_pushed || !held.is_empty() {
@@ -1653,6 +1937,11 @@ Rules:
         )
         .await;
     }
+    let told = super::words::read_by_now(state, &msg.team_id, &msg.run_id, told).await;
+    if response == CUT_ACCOUNT && !fix_pushed {
+        response = CUT_WITHOUT_PUSH.to_string();
+    }
+    let response = told.clean(&response, PLAIN_ACCOUNT);
     // A held round's replies say so, first.
     let response = super::review_fix::held_replies(&response, &held);
     // What a person asked for and CoderHelm pushed teaches the repository's
@@ -1745,7 +2034,7 @@ Rules:
     let description_note = if !kept
         && (fix_pushed || !asked.is_empty() || handed_off || executor.description.wants_rebuild())
     {
-        let changed = super::description::head_moved(
+        let landed = super::description::head_moved(
             &super::description::Moved {
                 state,
                 github: &github,
@@ -1768,7 +2057,7 @@ Rules:
             &mut usage,
         )
         .await;
-        description_reply(&asked, changed.as_deref())
+        description_reply(asked.len(), landed.as_ref())
     } else {
         String::new()
     };
@@ -1781,6 +2070,7 @@ Rules:
             &msg.repo_name,
             msg.pr_number,
             &executor.scope_guard.outside(),
+            &told,
         )
         .await;
     }
@@ -1803,6 +2093,8 @@ Rules:
             fix_pushed,
         )
         .await
+        .ok()
+        .flatten()
     };
     // What the failing-test rules refuse in the pushed change is said on
     // the PR (the ready check keeps it a draft), unless the requester asked
@@ -2050,11 +2342,32 @@ Rules:
         )
         .await;
     }
-    let final_status = if code_pushed {
-        "awaiting_ci"
-    } else {
-        "completed"
-    };
+    // What it took up ends as the round it was asked of would have. Held
+    // changes keep it on the record with them.
+    if held.is_empty() {
+        let (team, run_id) = (&msg.team_id, &msg.run_id);
+        if took_up.security {
+            let installation = msg.installation_id;
+            Box::pin(super::resume::check_security_again(
+                state,
+                team,
+                run_id,
+                installation,
+            ))
+            .await;
+        }
+        if let Some(tried) = took_up.planned.filter(|_| !fix_pushed) {
+            super::proof::owe_again(state, team, run_id, &tried).await;
+        }
+    }
+    // So does a run that still owes a round for planned work: the resume starts
+    // it. Changes that are held wait for the person, and it for them. So does
+    // other work that is still on the round's branch.
+    let goes_on = code_pushed
+        || (held.is_empty()
+            && super::proof::is_owed(state, &msg.team_id, &msg.run_id).await
+            && !super::round::planned_work_waits(&land_pr, &feedback_round.wip_branch).await);
+    let final_status = if goes_on { "awaiting_ci" } else { "completed" };
 
     // A terminal completion must leave the PR ready for review. Every other
     // completion path marks it ready (resume review-pass, the CI-green early
@@ -2070,6 +2383,12 @@ Rules:
             msg.pr_number,
         )
         .await;
+    }
+
+    // What it was asked is answered; a held round's requests wait for it to
+    // land.
+    if held.is_empty() {
+        super::words::answered(state, &msg.team_id, &msg.run_id, &msg.asked).await;
     }
 
     // Update run record in runs table (including status_run_id for GSI)
@@ -2097,7 +2416,11 @@ Rules:
             // A held round stays on the record (round::hold) until it lands.
             if held.is_empty() { ", #inc" } else { "" }
         ))
-        .condition_expression(common::run_status::not_ended("#s"))
+        .condition_expression(format!(
+            "{} AND {}",
+            common::run_status::not_ended("#s"),
+            common::local_runs::store::NOT_TAKEN
+        ))
         .expression_attribute_names("#s", "status")
         .expression_attribute_names("#err", "error")
         // The round finished.
@@ -2109,6 +2432,10 @@ Rules:
     }
     let update = update
         .ended_values()
+        .expression_attribute_values(
+            ":taken",
+            aws_sdk_dynamodb::types::AttributeValue::S(common::local_runs::store::TAKEN.into()),
+        )
         .expression_attribute_values(
             ":ti",
             aws_sdk_dynamodb::types::AttributeValue::N(usage.input_tokens.to_string()),
@@ -2141,7 +2468,7 @@ Rules:
         // request, through the one gate (`common::run_ending`).
         .run_status(
             ":s",
-            &if code_pushed {
+            &if goes_on {
                 common::run_ending::working(common::run_ending::Working::AwaitingCi, &msg.run_id)
             } else {
                 common::run_ending::gate(
@@ -2184,7 +2511,8 @@ Rules:
         // PR, which a parallel pass saw first). That ends the run; it is not
         // this pass failing, and the cancel must stand.
         Err(e) if common::run_fail::is_condition_failed(&e) => {
-            info!(run_id = %msg.run_id, "Run was cancelled while feedback ran — leaving it cancelled");
+            info!(run_id = %msg.run_id, "Run was cancelled, closed or merged while feedback ran — left as it is");
+            super::resume::record_usage(state, &msg.team_id, &msg.run_id, &usage).await;
             return Ok(());
         }
         Err(e) => return Err(common::run_fail::error_text(&e).into()),
@@ -2193,9 +2521,9 @@ Rules:
     // The team's counters already have these tokens: each model call is
     // counted as it happens (common::usage).
 
-    // If code was pushed, schedule a delayed resume to watch for CI
-    if code_pushed {
-        info!(run_id = %msg.run_id, "Feedback pushed code — scheduling CI check");
+    // If code was pushed or planned work is owed, schedule a delayed resume
+    if goes_on {
+        info!(run_id = %msg.run_id, code_pushed, "The run goes on after its feedback — scheduling a resume");
         if !state.config.ci_fix_queue_url.is_empty() {
             let resume_body = serde_json::json!({
                 "type": "resume",
@@ -2345,6 +2673,7 @@ pub(super) async fn send_feedback_message(
     if state.config.feedback_queue_url.is_empty() {
         return false;
     }
+    still_comes(state, msg, delay as i64).await;
     let Ok(body) = serde_json::to_string(&WorkerMessage::Feedback(msg.clone())) else {
         return false;
     };
@@ -2360,6 +2689,32 @@ pub(super) async fn send_feedback_message(
         .is_ok()
 }
 
+/// Whether the team's token limit holds the cloud's round for `asked`: the
+/// limit is reached, or the run already waits for it. It is kept then.
+async fn held_by_the_limit(state: &WorkerState, asked: &FeedbackMessage) -> bool {
+    use super::token_room;
+    let (team, run_id) = (asked.team_id.as_str(), asked.run_id.as_str());
+    // The round is the cloud's, also on a run whose code a machine wrote.
+    let why = super::check_budget_exceeded(state, team).await;
+    let waits = matches!(token_room::waits(state, team, run_id).await, Ok(Some(_)));
+    (why.is_some() || waits) && token_room::comment_waits(state, asked, why.as_deref(), None).await
+}
+
+/// The token limit refused a model call of feedback that began at `begun`:
+/// what was asked for waits with the run, and comes again once the limit
+/// allows it. False for any other error.
+pub(crate) async fn wait_for_limit(
+    state: &WorkerState,
+    msg: &FeedbackMessage,
+    e: &(dyn std::error::Error + 'static),
+    begun: &str,
+) -> bool {
+    match super::resume::limit_refused(e) {
+        Some(why) => super::token_room::comment_waits(state, msg, Some(&why), Some(begun)).await,
+        None => false,
+    }
+}
+
 /// Sends feedback again after a transient model error, per
 /// [`common::model_retry::requeue_delay`]. False once the policy is spent.
 pub(crate) async fn requeue_after_model_error(state: &WorkerState, msg: &FeedbackMessage) -> bool {
@@ -2373,6 +2728,41 @@ pub(crate) async fn requeue_after_model_error(state: &WorkerState, msg: &Feedbac
         warn!(run_id = %msg.run_id, retry = next.model_retries, delay, "model_error_requeued: feedback sent again after a transient model error");
     }
     sent
+}
+
+/// The next step of a comment's round is queued and comes in `delay` seconds:
+/// another comment doesn't take the round for one that nobody works on
+/// (`local_run::fix_route::after_the_fix`).
+async fn still_comes(state: &WorkerState, msg: &FeedbackMessage, delay: i64) {
+    use aws_sdk_dynamodb::types::AttributeValue::S;
+    if msg.round_attempt == 0 {
+        return;
+    }
+    let due = chrono::Utc::now() + chrono::Duration::seconds(delay);
+    let noted = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", S(msg.team_id.clone()))
+        .key("run_id", S(msg.run_id.clone()))
+        .update_expression("SET #round.deadline_at = :due")
+        .condition_expression("#round.#kind = :comment AND #round.deadline_at < :due")
+        .expression_attribute_names("#round", common::run_round::FIELD)
+        .expression_attribute_names("#kind", "kind")
+        .expression_attribute_values(":due", S(due.to_rfc3339()))
+        .expression_attribute_values(
+            ":comment",
+            S(common::run_round::Kind::Feedback.as_str().to_string()),
+        )
+        .send()
+        .await;
+    match noted {
+        Ok(_) => {}
+        Err(e) if common::run_fail::is_condition_failed(&e) => {}
+        Err(e) => {
+            warn!(run_id = %msg.run_id, error = %e, "The round's next step wasn't noted on the run")
+        }
+    }
 }
 
 /// Re-enqueue a feedback message to the feedback queue with an SQS delay, so a
@@ -2396,6 +2786,7 @@ async fn send_delayed_feedback(
         info!(run_id = %msg.run_id, "Run cancelled — not deferring feedback");
         return true;
     }
+    still_comes(state, msg, delay_seconds.into()).await;
     // Serialize back to the tagged wire form ({"type":"feedback", ...}) the worker
     // consumes. to_value on &FeedbackMessage avoids needing the struct to be Clone.
     let mut body = match serde_json::to_value(msg) {
@@ -2525,11 +2916,14 @@ async fn get_pr_branch(
     Ok(branch.clone())
 }
 
+/// What stands before a comment's own words among a round's.
+const SUMMARY: &str = "### Review Summary\n";
+
 fn format_review_comments(review_body: &str, comments: &[ReviewComment]) -> String {
     let mut parts = Vec::new();
 
     if !review_body.is_empty() {
-        parts.push(format!("### Review Summary\n{review_body}\n"));
+        parts.push(format!("{SUMMARY}{review_body}\n"));
     }
 
     if comments.is_empty() && review_body.is_empty() {
@@ -2568,6 +2962,14 @@ fn review_requests(comments: &[ReviewComment]) -> Vec<super::review_fix::scope::
                 .collect(),
         })
         .collect()
+}
+
+fn author_type(comment: &serde_json::Value) -> String {
+    comment["user"]["type"].as_str().unwrap_or("").to_string()
+}
+
+fn written_at(comment: &serde_json::Value) -> String {
+    comment["created_at"].as_str().unwrap_or("").to_string()
 }
 
 /// Fetch review comments from GitHub API for a given review.
@@ -2625,6 +3027,8 @@ async fn fetch_review_comments(github: &GitHubClient, msg: &FeedbackMessage) -> 
                         comment_id: c["id"].as_u64(),
                         node_id: c["node_id"].as_str().map(|s| s.to_string()),
                         is_context: true,
+                        at: written_at(c),
+                        author_type: author_type(c),
                     }
                 })
                 .collect();
@@ -2639,6 +3043,8 @@ async fn fetch_review_comments(github: &GitHubClient, msg: &FeedbackMessage) -> 
                     comment_id: c["id"].as_u64(),
                     node_id: c["node_id"].as_str().map(|s| s.to_string()),
                     is_context: false,
+                    at: written_at(c),
+                    author_type: author_type(c),
                 })
                 .collect();
 
@@ -2660,35 +3066,31 @@ async fn fetch_review_comments(github: &GitHubClient, msg: &FeedbackMessage) -> 
 async fn fetch_all_human_comments(
     github: &GitHubClient,
     msg: &FeedbackMessage,
-) -> Vec<ReviewComment> {
-    match github
+) -> Result<Vec<ReviewComment>, Box<dyn std::error::Error + Send + Sync>> {
+    let api_comments = github
         .get_review_comments(&msg.repo_owner, &msg.repo_name, msg.pr_number)
-        .await
-    {
-        Ok(api_comments) => api_comments
-            .iter()
-            .filter(|c| {
-                // Skip bot-authored comments
-                !c["user"]["login"]
-                    .as_str()
-                    .map(|l| l.contains("coderhelm"))
-                    .unwrap_or(false)
-            })
-            .filter(|c| common::standing::shown_by_github(c))
-            .map(|c| ReviewComment {
-                path: c["path"].as_str().unwrap_or("").to_string(),
-                line: c["line"].as_u64(),
-                body: c["body"].as_str().unwrap_or("").to_string(),
-                comment_id: c["id"].as_u64(),
-                node_id: c["node_id"].as_str().map(|s| s.to_string()),
-                is_context: false,
-            })
-            .collect(),
-        Err(e) => {
-            tracing::warn!("Failed to fetch all human comments: {e}");
-            vec![]
-        }
-    }
+        .await?;
+    Ok(api_comments
+        .iter()
+        .filter(|c| {
+            // Skip bot-authored comments
+            !c["user"]["login"]
+                .as_str()
+                .map(|l| l.contains("coderhelm"))
+                .unwrap_or(false)
+        })
+        .filter(|c| common::standing::shown_by_github(c))
+        .map(|c| ReviewComment {
+            path: c["path"].as_str().unwrap_or("").to_string(),
+            line: c["line"].as_u64(),
+            body: c["body"].as_str().unwrap_or("").to_string(),
+            comment_id: c["id"].as_u64(),
+            node_id: c["node_id"].as_str().map(|s| s.to_string()),
+            is_context: false,
+            at: written_at(c),
+            author_type: author_type(c),
+        })
+        .collect())
 }
 
 /// Filter out comments that the bot has already replied to.
@@ -2948,6 +3350,23 @@ impl DescriptionRequests {
         }
     }
 
+    /// With what earlier steps of the round recorded.
+    fn with(self, before: &common::messages::DescriptionAsks) -> Self {
+        Self {
+            asked: std::sync::Mutex::new(before.changes.clone()),
+            rebuild: std::sync::atomic::AtomicBool::new(before.rebuild),
+            ..self
+        }
+    }
+
+    /// What is recorded, for the round's next step.
+    fn asks(&self) -> common::messages::DescriptionAsks {
+        common::messages::DescriptionAsks {
+            changes: self.asked.lock().map(|a| a.clone()).unwrap_or_default(),
+            rebuild: self.wants_rebuild(),
+        }
+    }
+
     /// The round asked for a rebuild from the branch (no person's words to
     /// apply).
     pub(crate) fn wants_rebuild(&self) -> bool {
@@ -2997,27 +3416,58 @@ impl DescriptionRequests {
     }
 }
 
-/// Pure: what the reply says about the description. Nothing when nobody
-/// asked for a change to it (a rewrite after code changes goes unannounced,
-/// as before); what changed when it was saved; that it couldn't be changed
-/// when a request didn't go through.
-fn description_reply(asked: &[String], changed: Option<&[String]>) -> String {
-    if asked.is_empty() {
-        return String::new();
-    }
-    match changed {
-        Some(list) if !list.is_empty() => format!(
-            "\n\nUpdated the description:\n{}",
-            list.iter()
-                .map(|c| format!("- {c}\n"))
-                .collect::<String>()
-                .trim_end()
+/// Pure: what the reply says about the description, for `asked` requests.
+/// Nothing when nobody asked for a change to it (a rewrite after code changes
+/// goes unannounced); else what the description shows of them, and never that
+/// it was updated when it doesn't.
+fn description_reply(asked: usize, landed: Option<&super::description::Landed>) -> String {
+    use super::description::Landed;
+    let done = match landed {
+        None => return String::new(),
+        Some(Landed::NotSaved) => {
+            return "\n\nI couldn't update the description this time, so it is unchanged; ask again \
+                    and I'll retry."
+                .to_string()
+        }
+        Some(Landed::Unread) => {
+            return "\n\nI couldn't read the description again, so I can't confirm that it says \
+                    what you asked for."
+                .to_string()
+        }
+        Some(Landed::Read(done)) => done,
+    };
+    let changed = done.added.len() + done.taken_out.len();
+    let list = |said: &str, items: &[String]| -> String {
+        items.iter().map(|i| format!("\n- {said}: {i}")).collect()
+    };
+    let mut out = match changed {
+        0 => "\n\nThe description didn't change for what you asked.".to_string(),
+        _ => format!(
+            "\n\nUpdated the description:{}{}",
+            list("Added", &done.added),
+            list("Taken out", &done.taken_out)
         ),
-        Some(_) => "\n\nUpdated the description as asked.".to_string(),
-        None => "\n\nI couldn't update the description this time, so it is unchanged; ask again \
-                 and I'll retry."
-            .to_string(),
+    };
+    if !done.missing.is_empty() {
+        out.push_str(&format!(
+            "\n\nNot in it, because the change or its checks don't show it:{}",
+            list("Left out", &done.missing)
+        ));
     }
+    if !done.no_room.is_empty() {
+        out.push_str(&format!(
+            "\n\nThere is no room for more lines. Ask me to take one out first:{}",
+            list("No room", &done.no_room)
+        ));
+    }
+    if changed + done.missing.len() + done.no_room.len() < asked {
+        out.push_str(
+            "\n\nWhat isn't listed here is there already, or is about Problem, Changes, Risk or \
+             Verification, which are written from the change itself. A sentence you ask me to add \
+             stays in the description.",
+        );
+    }
+    out
 }
 
 struct FeedbackToolExecutor<'a> {
@@ -3048,12 +3498,8 @@ struct FeedbackToolExecutor<'a> {
     /// The team's written skills, read-only.
     skills: Option<&'a super::skills::TeamSkills>,
     state: &'a WorkerState,
-    /// The team's git conventions and the ticket's tokens: every commit
-    /// message follows the team's commit template.
-    commits: (
-        common::git_conventions::GitConventions,
-        common::git_conventions::Tokens,
-    ),
+    /// How its commit messages read.
+    commits: super::words::CommitWords,
 }
 
 impl FeedbackToolExecutor<'_> {
@@ -3077,10 +3523,8 @@ impl FeedbackToolExecutor<'_> {
         None
     }
 
-    /// The commit message for the agent's own `message`, in the team's
-    /// commit template when it set one.
     fn commit_message(&self, message: &str) -> String {
-        self.commits.0.commit_message(&self.commits.1, message)
+        self.commits.message(message)
     }
 }
 
@@ -3870,6 +4314,7 @@ async fn handle_wrong_repo(
         first_attempt_ms: 0,
         resume_from: None,
         retry_of_run: false,
+        plan_yes: None,
         model_retries: 0,
         ticket_type: None,
         ticket_update_note: None,
@@ -3878,6 +4323,7 @@ async fn handle_wrong_repo(
         team_instructions: String::new(),
         coder_learning: String::new(),
         person_direction: None,
+        words: Vec::new(),
         answers: Vec::new(),
         related: Vec::new(),
         new_run_id: None,
@@ -3894,6 +4340,7 @@ async fn handle_wrong_repo(
         // A new run: the one step settles who it is for.
         route_from: None,
         started_by: None,
+        recorded: false,
         origin: None,
     });
 
@@ -3980,6 +4427,10 @@ pub(crate) async fn close_own_pr_outside(
     cause: &str,
 ) -> bool {
     use super::fix_location::{self, FixDecision, FixLocation, OutsideChange};
+    // The run keeps both as they are; GitHub gets them without a message
+    // somebody wrote to the run.
+    let told = super::words::told(state, pr_ref.team_id, pr_ref.run_id).await;
+    let (place, why) = super::words::outside_the_code(&told, (where_, cause));
     let pr = match github
         .get_pull_request(pr_ref.owner, pr_ref.repo, pr_ref.pr_number)
         .await
@@ -3995,18 +4446,21 @@ pub(crate) async fn close_own_pr_outside(
         return false;
     }
     let replier = super::conversation::Replier::new(state, pr_ref.team_id);
-    let facts = Facts::default()
-        .github_pr(
-            &format!("{}/{}", pr_ref.owner, pr_ref.repo),
-            pr_ref.pr_number,
-            pr["title"].as_str().unwrap_or(""),
-            "open",
-        )
-        .decision(format!(
-            "The fix belongs outside the code ({}): {}",
-            where_.trim(),
-            cause.trim()
-        ));
+    let facts_of = |where_: &str, cause: &str| {
+        Facts::default()
+            .github_pr(
+                &format!("{}/{}", pr_ref.owner, pr_ref.repo),
+                pr_ref.pr_number,
+                pr["title"].as_str().unwrap_or(""),
+                "open",
+            )
+            .decision(format!(
+                "The fix belongs outside the code ({}): {}",
+                where_.trim(),
+                cause.trim()
+            ))
+    };
+    let facts = facts_of(&place, &why);
     if pr["state"].as_str() == Some("open") {
         let _ = Box::pin(crate::passes::conversation::reply_github(
             &replier,
@@ -4016,7 +4470,7 @@ pub(crate) async fn close_own_pr_outside(
             pr_ref.pr_number,
             common::conversation::Say::reply_all(
                 "feedback",
-                super::lessons::closing_note(where_, cause),
+                super::lessons::closing_note(&place, &why),
             ),
             &facts,
         ))
@@ -4037,10 +4491,11 @@ pub(crate) async fn close_own_pr_outside(
         .as_str()
         .filter(|_| super::is_own_login(pr["user"]["login"].as_str().unwrap_or("")))
     {
-        if let Err(e) = github
-            .delete_branch(pr_ref.owner, pr_ref.repo, branch)
-            .await
-        {
+        let base = pr["base"]["ref"].as_str().unwrap_or("");
+        let at = (pr_ref.owner, pr_ref.repo, pr_ref.pr_number);
+        let gone =
+            super::pr_holder::drop_branch(state, github, pr_ref.team_id, at, (branch, base)).await;
+        if let Err(e) = gone {
             warn!(run_id = %pr_ref.run_id, error = %e, "Could not delete own branch");
         }
     }
@@ -4104,7 +4559,7 @@ pub(crate) async fn close_own_pr_outside(
                         "feedback",
                         fix_location::jira_text(&format!("{body}{closed_line}")),
                     ),
-                    &facts,
+                    &facts_of(where_, cause),
                     "clarification",
                     "Needs a change outside the code",
                 ))
@@ -4115,6 +4570,7 @@ pub(crate) async fn close_own_pr_outside(
                 }
             }
             "github" if issue_number > 0 => {
+                let body = told.clean(&body, "The run's page says why.");
                 let _ = Box::pin(crate::passes::conversation::reply_github(
                     &replier,
                     github,
@@ -4174,7 +4630,26 @@ pub(crate) async fn close_own_pr_outside(
     true
 }
 
-async fn finish_without_change(state: &WorkerState, msg: &FeedbackMessage) {
+/// [`super::resume::goes_on_to_planned_work`] for the run of `msg`.
+async fn goes_on_to_planned_work(state: &WorkerState, msg: &FeedbackMessage) -> bool {
+    let (team_id, run_id) = (&msg.team_id, &msg.run_id);
+    Box::pin(super::resume::goes_on_to_planned_work(
+        state,
+        team_id,
+        run_id,
+        msg.installation_id,
+    ))
+    .await
+}
+
+/// Puts a run that nobody works on back to completed, or on to the planned
+/// work it owes. False when it isn't so: it ended, or a machine or its person
+/// has it.
+pub(crate) async fn finish_without_change(state: &WorkerState, msg: &FeedbackMessage) -> bool {
+    use common::local_runs::store;
+    if goes_on_to_planned_work(state, msg).await {
+        return true;
+    }
     let now = chrono::Utc::now().to_rfc3339();
     let wrote = state
         .dynamo
@@ -4189,7 +4664,17 @@ async fn finish_without_change(state: &WorkerState, msg: &FeedbackMessage) {
             aws_sdk_dynamodb::types::AttributeValue::S(msg.run_id.clone()),
         )
         .update_expression("SET #s = :s, status_run_id = :sri, updated_at = :t")
-        .condition_expression("#s = :running")
+        .condition_expression(format!(
+            "#s = :running AND {} AND {}",
+            store::NOT_TAKEN,
+            store::NO_MACHINE
+        ))
+        .set_expression_attribute_values(Some(
+            store::no_machine_values()
+                .map(|(k, v)| (k.to_string(), v))
+                .into(),
+        ))
+        .expression_attribute_values(":taken", super::attr_s(store::TAKEN))
         .expression_attribute_names("#s", "status")
         .run_status(
             ":s",
@@ -4213,6 +4698,7 @@ async fn finish_without_change(state: &WorkerState, msg: &FeedbackMessage) {
     if wrote {
         super::webhooks::emit_run(state, &msg.team_id, &msg.run_id, "completed").await;
     }
+    wrote
 }
 
 /// A person said part of the fix is outside the code: when the run's plan
@@ -4220,42 +4706,40 @@ async fn finish_without_change(state: &WorkerState, msg: &FeedbackMessage) {
 /// open, the outside part is recorded on the run's decision and listed on
 /// the pull request (done by CoderHelm where it can, the rest once under
 /// "Needed from you"), and true is returned. False when there is no code to
-/// keep: the caller closes the pull request as before.
-async fn keep_code_with_outside(
+/// keep: the caller closes the pull request as before. `Err`: the pull
+/// request or the run couldn't be read, which closes nothing.
+pub(crate) async fn keep_code_with_outside(
     state: &WorkerState,
     github: &GitHubClient,
     msg: &FeedbackMessage,
     where_: &str,
     cause: &str,
-) -> bool {
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
     use super::fix_location::{self, Route};
-    let Ok(pr) = github
-        .get_pull_request(&msg.repo_owner, &msg.repo_name, msg.pr_number)
-        .await
-    else {
-        return false;
+    let read = github.get_pull_request(&msg.repo_owner, &msg.repo_name, msg.pr_number);
+    let pr = match read.await {
+        Ok(pr) => pr,
+        // There is no code to keep.
+        Err(e) if crate::clients::github::is_not_found(&*e) => return Ok(false),
+        Err(e) => return Err(e),
     };
     if pr["state"].as_str() != Some("open") {
-        return false;
+        return Ok(false);
     }
     let changed = pr["changed_files"].as_u64().unwrap_or(0);
-    let record = state
-        .dynamo
-        .get_item()
-        .table_name(&state.config.runs_table_name)
-        .key("team_id", super::attr_s(&msg.team_id))
-        .key("run_id", super::attr_s(&msg.run_id))
-        .send()
-        .await
-        .ok()
-        .and_then(|o| o.item)
-        .unwrap_or_default();
+    let record = super::token_room::run_item(state, &msg.team_id, &msg.run_id).await?;
     let planned = super::outside_exec::decision_of(&record);
     if fix_location::route_for_feedback(planned.as_ref(), changed) != Route::CodeAndOutside {
-        return false;
+        return Ok(false);
     }
+    let run = (msg.team_id.as_str(), msg.run_id.as_str());
+    // The run keeps both as they are; the pull request gets them without a
+    // message somebody wrote to the run.
     let d = fix_location::with_outside_part(planned.as_ref(), where_, cause);
     super::outside_exec::save(state, &msg.team_id, &msg.run_id, &d).await;
+    let told = super::words::told(state, run.0, run.1).await;
+    let (place, why) = super::words::outside_the_code(&told, (where_, cause));
+    let d = fix_location::with_outside_part(planned.as_ref(), &place, &why);
     super::outside_exec::refresh_pr(github, &msg.repo_owner, &msg.repo_name, msg.pr_number, &d)
         .await;
     super::add_progress_note(
@@ -4265,7 +4749,7 @@ async fn keep_code_with_outside(
         "A person said part of the fix is outside the code: the code change stays in the open pull request, and the outside part is listed on it",
     )
     .await;
-    true
+    Ok(true)
 }
 
 /// While a run is awaiting CI or running, the resume flow owns CI fixing
@@ -4499,6 +4983,7 @@ fn run_ticket_message(
         first_attempt_ms: 0,
         resume_from: None,
         retry_of_run: false,
+        plan_yes: None,
         model_retries: 0,
         ticket_type: None,
         ticket_update_note: None,
@@ -4507,6 +4992,7 @@ fn run_ticket_message(
         team_instructions: String::new(),
         coder_learning: String::new(),
         person_direction: None,
+        words: Vec::new(),
         answers: Vec::new(),
         related: Vec::new(),
         new_run_id: None,
@@ -4523,6 +5009,7 @@ fn run_ticket_message(
         // A new run: the one step settles who it is for.
         route_from: None,
         started_by: None,
+        recorded: false,
         origin: None,
     }
 }
@@ -4818,6 +5305,8 @@ mod review_request_tests {
             comment_id: Some(line),
             node_id: None,
             is_context: context,
+            at: String::new(),
+            author_type: String::new(),
         }
     }
 
@@ -4834,6 +5323,44 @@ mod review_request_tests {
         assert_eq!(r[0].body, "Make this DEBUG");
         assert_eq!(r[0].context, vec!["[alice]: why INFO?".to_string()]);
         assert!(r[1].context.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod still_to_do_tests {
+    use super::*;
+
+    const ASK: &str = "### Review Summary\nSay it shorter.\n";
+
+    #[test]
+    fn a_round_is_asked_what_is_left_and_the_new_comment_each_once() {
+        let left = "## Still to do from before\n### Review Summary\nSay it shorter.";
+        assert_eq!(still_to_do(ASK, ""), left);
+        assert_eq!(still_to_do(ASK, "Say it shorter."), left);
+        let both = format!("{left}\n\n## The new comment\nName it.");
+        assert_eq!(still_to_do(ASK, "Name it."), both);
+        assert_eq!(still_to_do(ASK, &both), both);
+        // The record's words tell a round with an earlier one's request.
+        assert!(took_up(&format_review_comments(&both, &[])));
+        assert!(!took_up(ASK));
+    }
+
+    #[test]
+    fn a_message_asks_for_what_nobody_kept_yet() {
+        let mut msg = FeedbackMessage {
+            review_body: "Say it shorter.".into(),
+            ..Default::default()
+        };
+        assert_eq!(ask_of(&msg, ""), ASK);
+        assert_eq!(ask_of(&msg, ASK), "");
+        msg.comments = vec![ReviewComment {
+            path: "src/cart/summary.ts".into(),
+            body: "Name it.".into(),
+            ..Default::default()
+        }];
+        let new = ask_of(&msg, ASK);
+        assert!(new.contains("Name it.") && !new.contains("Say it shorter."));
+        assert_eq!(ask_of(&FeedbackMessage::default(), ""), "");
     }
 }
 
@@ -4870,71 +5397,413 @@ mod write_schema_tests {
     }
 }
 
+fn id_of(c: &ReviewComment) -> Option<String> {
+    c.comment_id.map(|id| id.to_string())
+}
+
+/// The `comments` whose ids are in `had`, with those that are only context.
+fn only_these(mut comments: Vec<ReviewComment>, had: &[String]) -> Vec<ReviewComment> {
+    comments.retain(|c| c.is_context || id_of(c).is_none_or(|id| had.contains(&id)));
+    comments
+}
+
+/// Adds the requests `more` to those a round answers, once each.
+fn also_asked(asked: &mut Vec<String>, more: &[String]) {
+    for id in more {
+        if !asked.contains(id) {
+            asked.push(id.clone());
+        }
+    }
+}
+
+/// What an earlier round was asked and wrote nothing for.
+struct Left {
+    ask: String,
+    /// The requests on the run it was to answer.
+    asked: Vec<String>,
+    /// When the round ended that didn't finish; None for one on the record.
+    unfinished_at: Option<String>,
+    /// What the round that takes it up has to see to.
+    took_up: common::run_round::TookUp,
+}
+
+/// What a round without work of its own (`outstanding_work`) was asked: the one
+/// on the record, which this one writes over (with what it took up from an
+/// earlier one), or the one that didn't finish. A round for red checks is left
+/// out: the checks still say what it was for. `Err`: the run couldn't be read.
+async fn ask_left_on_the_run(
+    state: &WorkerState,
+    msg: &FeedbackMessage,
+) -> Result<Option<Left>, String> {
+    use common::run_round::{Incomplete, Kind, Round};
+    if msg.round_attempt > 0 {
+        return Ok(None);
+    }
+    let item = super::token_room::run_item(state, &msg.team_id, &msg.run_id).await?;
+    // A comment's round for red checks alone is `scoped`.
+    let for_checks = |kind: Option<Kind>, scoped: bool| match kind {
+        Some(Kind::CiFix) => true,
+        Some(Kind::Feedback) => scoped,
+        _ => false,
+    };
+    // This has the writer's slot, so no step of the round on the record works.
+    let left = if let Some(round) = Round::from_item(&item) {
+        if for_checks(Some(round.kind), round.scoped) {
+            return Ok(None);
+        }
+        Left {
+            took_up: round.hands_on(),
+            ask: round.feedback,
+            asked: round.asked,
+            unfinished_at: None,
+        }
+    } else {
+        let Some(inc) = Incomplete::from_item(&item) else {
+            return Ok(None);
+        };
+        if for_checks(inc.kind, inc.scoped) {
+            return Ok(None);
+        }
+        Left {
+            took_up: inc.hands_on(),
+            ask: inc.feedback,
+            asked: inc.asked,
+            unfinished_at: Some(inc.at),
+        }
+    };
+    Ok((!left.ask.trim().is_empty()).then_some(left))
+}
+
+/// What a round is asked that takes up `ask` from an earlier one with `said`,
+/// the comment that began it. Neither is said twice: a message that comes
+/// again may already have both.
+fn still_to_do(ask: &str, said: &str) -> String {
+    use super::round::says;
+    let (ask, said) = (ask.trim(), said.trim());
+    if says(said, ask) {
+        return said.to_string();
+    }
+    let before = format!("{STILL_TO_DO}{ask}");
+    match said.is_empty() || says(ask, said) {
+        true => before,
+        false => format!("{before}\n\n## The new comment\n{said}"),
+    }
+}
+
+/// What a round's words begin with when they have an earlier round's too.
+const STILL_TO_DO: &str = "## Still to do from before\n";
+
+/// Whether a round's words, as the record has them, begin with what an earlier
+/// round was asked.
+pub(crate) fn took_up(words: &str) -> bool {
+    let words = words.strip_prefix(SUMMARY).unwrap_or(words);
+    words.starts_with(STILL_TO_DO)
+}
+
+/// The pull request's comments couldn't be read, and the round goes on with
+/// what else it was asked.
+async fn say_unread(state: &WorkerState, msg: &FeedbackMessage) {
+    let line = "The comments on the pull request couldn't be read, so this round didn't look at \
+                them. The next comment or new look reads them again.";
+    super::add_progress_note(state, &msg.team_id, &msg.run_id, line).await;
+}
+
+/// A person's Resume (or re-review) that finds nothing to do: the run goes
+/// back to where it was, and says why. A round that didn't finish stays on it.
+async fn nothing_to_go_on_with(
+    state: &WorkerState,
+    msg: &FeedbackMessage,
+    unfinished: Option<&common::run_round::Incomplete>,
+    conflicts_pushed: bool,
+) {
+    info!(run_id = %msg.run_id, "Set running for this round, and nothing is left to answer");
+    let why = "No comment on the pull request waits for an answer, so nothing was changed.";
+    let line = match unfinished {
+        Some(inc) => format!(
+            "{} {why} To have more done, say it in a comment on the pull request.",
+            inc.status_line()
+        ),
+        None => why.to_string(),
+    };
+    if conflicts_pushed {
+        // The checks run on what was merged in.
+        wait_for_ci_again(state, msg).await;
+    } else if !finish_without_change(state, msg).await {
+        return;
+    }
+    super::add_progress_note(state, &msg.team_id, &msg.run_id, &line).await;
+}
+
+/// The request of `msg` as a round's words: the comment that began it and the
+/// review comments that came with it, without what `had` already says. Empty
+/// when nothing is left.
+pub(crate) fn ask_of(msg: &FeedbackMessage, had: &str) -> String {
+    use super::round::says;
+    let new = |t: &str| !t.trim().is_empty() && !says(had, t);
+    let said = match new(&msg.review_body) {
+        true => msg.review_body.trim(),
+        false => "",
+    };
+    let theirs = |c: &&ReviewComment| !c.is_context && new(&c.body);
+    let comments: Vec<ReviewComment> = msg.comments.iter().filter(theirs).cloned().collect();
+    match said.is_empty() && comments.is_empty() {
+        true => String::new(),
+        false => format_review_comments(said, &comments),
+    }
+}
+
+/// How often a comment comes back while the run or its branch can't be read,
+/// or another step writes: about half an hour at two minutes each, past the
+/// time a step may hold the run.
+const MAX_FEEDBACK_DEFERS: u32 = 15;
+
+/// What the run has of earlier work can't be read: nothing begins over it, and
+/// the comment comes back in a while. When it can't be sent on, or came back
+/// too often, the run keeps it for Resume and says so; the queue does when the
+/// run can't be written either. `has_slot`: this step is the run's writer.
+async fn comes_later(
+    state: &WorkerState,
+    msg: &FeedbackMessage,
+    e: Box<dyn std::error::Error + Send + Sync>,
+    has_slot: bool,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    warn!(run_id = %msg.run_id, error = %e, "What the run has can't be read; the comment comes back");
+    if wait_for_github(state, msg, &*e).await {
+        return Ok(());
+    }
+    if msg.defer_count < MAX_FEEDBACK_DEFERS && send_delayed_feedback(state, msg, 120).await {
+        return Ok(());
+    }
+    let (team, run_id) = (&msg.team_id, &msg.run_id);
+    let error = common::run_fail::error_text(&*e);
+    let why = format!("what is there of earlier work couldn't be read: {error}");
+    // Another step may be at work on the run: its round isn't ended here.
+    let holder = format!("feedback-ends#{}", chrono::Utc::now().timestamp_micros());
+    let slot = match has_slot {
+        true => None,
+        false => super::acquire_run_writer_guard(state, team, run_id, &holder).await,
+    };
+    if has_slot || slot.is_some() {
+        let kind = common::run_round::Kind::Feedback;
+        let kept =
+            super::round::leaves_unfinished(state, team, run_id, kind, &why, Some(msg)).await;
+        if kept == Some(true) {
+            let line = "What was asked is kept on the run. Press Resume to have it answered.";
+            let said = format!("ask_kept_line_{}", msg.review_id);
+            super::add_progress_note_once(state, team, run_id, &said, line).await;
+            return Ok(());
+        }
+    }
+    let line = format!("A comment couldn't be answered yet: {why}. Its message is kept.");
+    let said = format!("ask_unread_line_{}", msg.review_id);
+    super::add_progress_note_once(state, team, run_id, &said, &line).await;
+    Err(super::comes_back::NotKept::new(why).into())
+}
+
 /// The reply of a comment round whose last step was cut off before it gave
 /// its own account: what it changed is on the pull request's commit.
 const CUT_ACCOUNT: &str = "The changes for these comments are in the commit pushed to this pull \
                            request; the step's time ended before it wrote its own summary.";
 
+/// The same when the step that checks it pushed nothing.
+const CUT_WITHOUT_PUSH: &str = "The step's time ended before it wrote its own summary. CoderHelm \
+                                pushed nothing for these comments in its last step.";
+
+/// The reply of a comment round when nobody can say whether its own quotes
+/// what somebody wrote to the run.
+pub(crate) const PLAIN_ACCOUNT: &str =
+    "This round is over. Anything it changed is in the commits of this \
+                             pull request.";
+
+/// The next step's coder mends what the checks found in the round's work, which
+/// stays on its branch. `false`: the round may not continue, or the step
+/// couldn't be sent.
+async fn back_to_the_coder(
+    state: &WorkerState,
+    msg: &FeedbackMessage,
+    round: &common::run_round::Round,
+    found: &str,
+) -> bool {
+    if !round.may_continue() {
+        return false;
+    }
+    let (team, run_id) = (&msg.team_id, &msg.run_id);
+    super::round::record(state, team, run_id, round).await;
+    let mut next = msg.clone();
+    next.round_attempt = round.attempt;
+    next.checks_only.clear();
+    next.checks_found = common::head_tail_str(found, MAX_FOUND).to_string();
+    if !send_delayed_feedback(state, &next, 5).await {
+        return false;
+    }
+    let line = "CoderHelm's checks found problems in the round's changes, so nothing is pushed yet. The next step mends them.";
+    super::add_progress_note(state, team, run_id, line).await;
+    true
+}
+
+/// The most of what the checks found that goes to the next step.
+const MAX_FOUND: usize = 20_000;
+
+/// The round after a step whose work still has to be checked and landed.
+fn after_its_coder(
+    msg: &FeedbackMessage,
+    round: &common::run_round::Round,
+) -> common::run_round::Round {
+    let mut round = round.clone();
+    if msg.checks_only.trim().is_empty() {
+        // Its coder worked in this step: only the checks count from here on.
+        round.idle = 0;
+    }
+    round.stepped("")
+}
+
+/// The round's next step checks its work and lands it with the `account` its
+/// coder gave: no model is asked again. `false`: the round may not continue, or
+/// the step couldn't be sent.
+async fn checks_next(
+    state: &WorkerState,
+    msg: &FeedbackMessage,
+    round: &common::run_round::Round,
+    account: &str,
+    delay_seconds: i32,
+) -> bool {
+    if !round.may_continue() {
+        return false;
+    }
+    super::round::record(state, &msg.team_id, &msg.run_id, round).await;
+    let mut next = msg.clone();
+    next.round_attempt = round.attempt;
+    next.checks_only = match account.trim().is_empty() {
+        true => PLAIN_ACCOUNT.to_string(),
+        false => account.to_string(),
+    };
+    next.checks_found.clear();
+    send_delayed_feedback(state, &next, delay_seconds).await
+}
+
+/// What the round wrote can't be read, so nothing of it is checked or landed.
+/// It is read again in a step of its own, on the branch that keeps the work,
+/// with the account the coder gave: no model is asked again. A second read that
+/// fails ends the round unfinished, and so does work whose coder left what the
+/// checks found (no `account`).
+async fn left_unread(
+    state: &WorkerState,
+    msg: &FeedbackMessage,
+    pr: &super::round::Pr<'_>,
+    (round, account): (&common::run_round::Round, Option<&str>),
+    why: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (team, run_id) = (&msg.team_id, &msg.run_id);
+    let round = &after_its_coder(msg, round);
+    if let Some(account) = account {
+        if checks_next(state, msg, round, account, 60).await {
+            let line = format!(
+                "The round's changes on branch `{}` couldn't be read from GitHub. CoderHelm reads them again in a minute.",
+                round.wip_branch
+            );
+            super::add_progress_note(state, team, run_id, &line).await;
+            return Ok(());
+        }
+    }
+    let why = format!(
+        "its changes on branch `{}` couldn't be read from GitHub ({why})",
+        round.wip_branch
+    );
+    super::round::finish_incomplete(state, team, run_id, pr, round, &why).await;
+    super::webhooks::emit_run(state, team, run_id, "completed").await;
+    Ok(())
+}
+
 /// A comment addressed to the person who asked, when one did.
 /// Work an earlier round left held or unfinished on the run's pull request
 /// (common::held_work): the unfinished round on the run record when its
-/// WIP branch is still there, else a WIP branch with changes the pull
+/// WIP branch has work the pull request lacks, else a WIP branch with changes the pull
 /// request lacks (a round held before the record kept held rounds), whose
-/// requests are the last review a person submitted before it stopped.
+/// requests are the last review a person submitted before it stopped. `Err`:
+/// the run or its branch couldn't be read, which is never "nothing is left".
 async fn outstanding_work(
     state: &WorkerState,
     github: &GitHubClient,
     msg: &FeedbackMessage,
-) -> Option<common::held_work::Outstanding> {
-    let item = state
-        .dynamo
-        .get_item()
-        .table_name(&state.config.runs_table_name)
-        .key(
-            "team_id",
-            aws_sdk_dynamodb::types::AttributeValue::S(msg.team_id.clone()),
-        )
-        .key(
-            "run_id",
-            aws_sdk_dynamodb::types::AttributeValue::S(msg.run_id.clone()),
-        )
-        .send()
-        .await
-        .ok()?
-        .item?;
-    // A round being worked or parked owns its WIP branch.
-    if common::run_round::Round::from_item(&item).is_some() {
-        return None;
+) -> Result<Option<common::held_work::Outstanding>, Box<dyn std::error::Error + Send + Sync>> {
+    let item = super::token_room::run_item(state, &msg.team_id, &msg.run_id).await?;
+    let branch = item.get("branch").and_then(|v| v.as_s().ok());
+    let branch = branch.map_or("", String::as_str);
+    // This round has the run's writer slot, so nobody works on the one that is
+    // on the record: its work and its ask are taken up, never written over.
+    if let Some(round) = common::run_round::Round::from_item(&item) {
+        let pr = super::round::Pr {
+            state,
+            run: (&msg.team_id, &msg.run_id),
+            github,
+            owner: &msg.repo_owner,
+            repo: &msg.repo_name,
+            branch,
+        };
+        if branch.is_empty() || !super::round::has_work(&pr, &round.wip_branch).await {
+            return Ok(None);
+        }
+        let why = "another comment came first";
+        let left = common::run_round::Incomplete::of(&round, why, &round.started_at);
+        return Ok(common::held_work::Outstanding::from_incomplete(&left));
+    }
+    if branch.is_empty() {
+        return Ok(None);
     }
     if let Some(w) = common::run_round::Incomplete::from_item(&item)
         .as_ref()
         .and_then(common::held_work::Outstanding::from_incomplete)
     {
-        if github
-            .get_ref(&msg.repo_owner, &msg.repo_name, &w.wip_branch)
-            .await
-            .is_ok()
-        {
-            return Some(w);
+        let pr = super::round::Pr {
+            state,
+            run: (&msg.team_id, &msg.run_id),
+            github,
+            owner: &msg.repo_owner,
+            repo: &msg.repo_name,
+            branch,
+        };
+        // A round that wrote nothing left only what it was asked
+        // (`ask_left_on_the_run`).
+        if super::round::has_work(&pr, &w.wip_branch).await {
+            return Ok(Some(w));
         }
     }
-    let branch = item.get("branch").and_then(|v| v.as_s().ok())?;
-    if branch.is_empty() {
-        return None;
-    }
+    let (owner, repo) = (&msg.repo_owner, &msg.repo_name);
     let wip = common::run_round::wip_branch(branch);
-    let compare = github
-        .get_diff(&msg.repo_owner, &msg.repo_name, branch, &wip)
-        .await
-        .ok()?;
-    let mut w = common::held_work::Outstanding::from_wip_compare(&wip, &compare)?;
+    // Without either branch there is no such work.
+    for needed in [branch, wip.as_str()] {
+        if !github.ref_exists(owner, repo, needed).await? {
+            return Ok(None);
+        }
+    }
+    let pr = super::round::Pr {
+        state,
+        run: (&msg.team_id, &msg.run_id),
+        github,
+        owner,
+        repo,
+        branch,
+    };
+    // None: the branch shares none of the last commits. The next round puts it
+    // aside before it begins (`round::open_wip`).
+    let Some(compare) = super::round::compared(&pr, &wip).await? else {
+        return Ok(None);
+    };
+    let Some(mut w) = common::held_work::Outstanding::from_wip_compare(&wip, &compare) else {
+        return Ok(None);
+    };
+    if super::local_run::sent_work::is_on(&item, &wip) {
+        w.held = false;
+        w.reason = "it began on a person's machine".into();
+        return Ok(Some(w));
+    }
     if let Ok(reviews) = github
         .list_pr_reviews(&msg.repo_owner, &msg.repo_name, msg.pr_number)
         .await
     {
         w.requests = common::held_work::requests_from_reviews(&reviews, &w.since);
     }
-    Some(w)
+    Ok(Some(w))
 }
 
 /// The ticket and pull request a round's replies may name.
@@ -4965,6 +5834,7 @@ async fn finish_branch_update(
         .filter(|c| !c.is_context)
         .find_map(|c| c.comment_id);
     let replier = super::conversation::Replier::new(state, &msg.team_id);
+    super::words::answered(state, &msg.team_id, &msg.run_id, &msg.asked).await;
     // The update's line is the whole answer: posted as written.
     let facts = reply_facts(msg, ticket)
         .state(if pushed {
@@ -5019,10 +5889,16 @@ async fn finish_branch_update(
         finish_without_change(state, msg).await;
         return Ok(());
     }
-    // The pushed update runs CI: the run waits for it like any feedback push.
+    wait_for_ci_again(state, msg).await;
+    Ok(())
+}
+
+/// The pushed update runs CI: the run waits for it like any feedback push.
+/// Only a run that really ended has nothing left to look at.
+pub(crate) async fn wait_for_ci_again(state: &WorkerState, msg: &FeedbackMessage) {
     use aws_sdk_dynamodb::types::AttributeValue as A;
     let now = chrono::Utc::now().to_rfc3339();
-    let _ = state
+    let waits = state
         .dynamo
         .update_item()
         .table_name(&state.config.runs_table_name)
@@ -5041,7 +5917,8 @@ async fn finish_branch_update(
         .expression_attribute_values(":t", A::S(now))
         .send()
         .await;
-    if !state.config.ci_fix_queue_url.is_empty() {
+    let ended = waits.is_err_and(|e| common::run_fail::is_condition_failed(&e));
+    if !ended && !state.config.ci_fix_queue_url.is_empty() {
         let resume = serde_json::json!({
             "type": "resume",
             "team_id": msg.team_id,
@@ -5057,7 +5934,6 @@ async fn finish_branch_update(
             .send()
             .await;
     }
-    Ok(())
 }
 
 /// Pure: the PR comment that answers a person's top-level comment or review
@@ -5099,6 +5975,7 @@ pub(crate) fn lockfile_write_refusal(path: &str) -> Option<String> {
 #[cfg(test)]
 mod description_request_tests {
     use super::{description_reply, update_description_tool, DescriptionRequests};
+    use crate::passes::description::Landed;
 
     #[test]
     fn a_person_with_write_access_gets_the_description_changed_without_code() {
@@ -5115,21 +5992,72 @@ mod description_request_tests {
                 "fix the secret name to `/app/prod/db-password`".to_string(),
             ]
         );
-        // What changed goes on the reply, one line each.
-        let changed = vec![
-            "Removed the warning banner; its items are Open items at the bottom".to_string(),
-            "Added Not in this PR: allowlist (network team), grant (data team)".to_string(),
-        ];
-        let reply = description_reply(&d.taken(), Some(&changed));
+    }
+
+    /// The reply says what the description shows, and nothing else.
+    #[test]
+    fn the_reply_says_what_the_description_shows() {
+        let some = |s: &str| vec![s.to_string()];
+        let read = |added: &[String], out: &[String], missing: &[String]| {
+            Landed::Read(common::asked_words::Done {
+                added: added.to_vec(),
+                taken_out: out.to_vec(),
+                missing: missing.to_vec(),
+                no_room: vec![],
+            })
+        };
+        let (monday, friday) = (some("It starts on Monday."), some("It starts on Friday."));
         assert_eq!(
-            reply,
-            "\n\nUpdated the description:\n- Removed the warning banner; its items are Open items at the bottom\n- Added Not in this PR: allowlist (network team), grant (data team)"
+            description_reply(1, Some(&read(&friday, &monday, &[]))),
+            "\n\nUpdated the description:\n- Added: It starts on Friday.\n- Taken out: It starts on Monday."
         );
-        assert_eq!(
-            description_reply(&d.taken(), Some(&[])),
-            "\n\nUpdated the description as asked."
+        // One of two is there.
+        let half = description_reply(2, Some(&read(&friday, &[], &[])));
+        assert!(half.contains("- Added: It starts on Friday."), "{half}");
+        assert!(half.contains("What isn't listed here"), "{half}");
+        for landed in [
+            read(&[], &[], &[]),
+            read(&[], &[], &monday),
+            Landed::NotSaved,
+            Landed::Unread,
+        ] {
+            let reply = description_reply(1, Some(&landed));
+            assert!(!reply.contains("Updated"), "{reply}");
+            assert!(reply.contains("description"), "{reply}");
+        }
+        let out = description_reply(1, Some(&read(&[], &[], &monday)));
+        assert!(out.contains("- Left out: It starts on Monday."), "{out}");
+        // What has no room is named, and not said to be there.
+        let full = Landed::Read(common::asked_words::Done {
+            no_room: monday.clone(),
+            ..Default::default()
+        });
+        let out = description_reply(1, Some(&full));
+        assert!(out.contains("- No room: It starts on Monday."), "{out}");
+        assert!(
+            !out.contains("there already") && !out.contains("Updated"),
+            "{out}"
         );
-        assert!(description_reply(&d.taken(), None).contains("couldn't update the description"));
+        assert!(description_reply(1, Some(&Landed::Unread)).contains("can't confirm"));
+    }
+
+    /// What one step of a round recorded, the next one has.
+    #[test]
+    fn requests_go_along_to_the_rounds_next_step() {
+        // The access is asked anew.
+        let d = DescriptionRequests::new(true);
+        d.ask("Remove the banner.");
+        let next = DescriptionRequests::new(true).with(&d.asks());
+        assert_eq!(next.taken(), d.taken());
+        assert!(!next.taken().is_empty());
+        assert!(DescriptionRequests::new(false)
+            .with(&d.asks())
+            .taken()
+            .is_empty());
+        let own = DescriptionRequests::for_round(false, false);
+        own.ask("The versions are old.");
+        let next = DescriptionRequests::for_round(false, false).with(&own.asks());
+        assert!(next.wants_rebuild());
     }
 
     #[test]
@@ -5140,7 +6068,7 @@ mod description_request_tests {
         assert!(d.taken().is_empty());
         // No request went through: the reply says nothing about the
         // description, and a rewrite after code changes stays unannounced.
-        assert_eq!(description_reply(&d.taken(), Some(&["x".to_string()])), "");
+        assert_eq!(description_reply(d.taken().len(), None), "");
         let tool = update_description_tool();
         assert_eq!(tool.name, "update_pr_description");
         assert!(tool.description.contains("write access"));
@@ -5247,6 +6175,29 @@ mod graph_tests {
             assert!(tools.iter().any(|t| t.name == name), "{name}");
         }
         assert!(system.contains("graph_callers"));
+    }
+}
+
+/// A run its person gave back goes on with this round once the cloud has
+/// it: nothing sends the round again. Before that this is somebody else's
+/// comment, and the run still has to go on.
+pub(crate) async fn given_back_goes_on(
+    state: &WorkerState,
+    team: &str,
+    run: &str,
+    item: &std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue>,
+) {
+    let given = common::local_runs::given::BRANCH;
+    let on_run = |k: &str| item.get(k).and_then(|v| v.as_s().ok());
+    if on_run(given).is_some_and(|b| !b.is_empty())
+        && on_run("executor").is_some_and(|e| e == "cloud")
+    {
+        let none = [(
+            given,
+            aws_sdk_dynamodb::types::AttributeValue::S(String::new()),
+        )];
+        let t = super::local_run::tables(state);
+        let _ = t.set_run(team, run, &none).await;
     }
 }
 

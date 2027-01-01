@@ -745,10 +745,10 @@ pub(crate) async fn plan_written(
     };
     let yeses = p.yeses(team, voyage_id).await;
     let gate = match gates::plan_gate(&v, it, shape, &yeses) {
-        // A new approach always waits for a yes.
+        // A new approach always waits for a yes, as does a plan nobody saw.
         PlanGate::Go { .. } if force => PlanGate::Ask {
             covers: Vec::new(),
-            covers_text: "A new approach: your yes covers this item only.".into(),
+            covers_text: "A new plan: your yes covers this item only.".into(),
             drift: Vec::new(),
         },
         g => g,

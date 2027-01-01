@@ -91,6 +91,9 @@ pub trait Repo: Sync {
         tree: &str,
         parents: &[String],
     ) -> Result<String, Error>;
+    /// Why the commits in `base...head` aren't all CoderHelm's own; `None`
+    /// when they are.
+    async fn not_own(&self, base: &str, head: &str) -> Result<Option<&'static str>, Error>;
     /// Moves the branch to `to` only if it still points at `lease`.
     async fn move_branch(&self, branch: &str, lease: &str, to: &str) -> Result<bool, Error>;
     /// The paths that differ between two commits; `None` when there are
@@ -439,6 +442,15 @@ async fn attempt<R: Repo, M: Merger>(
         repo.between(from, &lease)
     })
     .await?;
+    // The rebuilt commit takes the place of all of them: never of one
+    // somebody else made.
+    let theirs = retry(READ, "reading who made the branch's commits", || {
+        repo.not_own(from, &lease)
+    })
+    .await?;
+    if let Some(why) = theirs {
+        return Err(Halt::Failed(format!("`{}` {why}", job.branch)));
+    }
     let own = own_commits(&listed, copies);
     let Some(first) = own.first() else {
         return Err(Halt::Failed(
@@ -701,6 +713,9 @@ pub async fn after_forced_push(
     let mut usage = crate::models::TokenUsage::default();
     let known = BTreeMap::new();
     let gh = Gh {
+        state,
+        team: &msg.team_id,
+        ticket: None,
         github: &github,
         owner,
         repo,
@@ -718,6 +733,12 @@ pub async fn after_forced_push(
                 .as_deref(),
             Ok("ahead") | Ok("identical")
         ) {
+            continue;
+        }
+        if let Err(e) =
+            super::shared_branch::check(state, &github, &msg.team_id, owner, repo, head).await
+        {
+            info!(pr = number, why = %e, "A stacked pull request's branch stays where it is");
             continue;
         }
         let subject = github
@@ -811,6 +832,10 @@ pub async fn after_forced_push(
 /// [`Repo`] on GitHub. `known` holds commits' files already read (the
 /// copy check reads every commit's).
 pub struct Gh<'a> {
+    pub state: &'a crate::WorkerState,
+    pub team: &'a str,
+    /// The ticket whose branch moves, before a pull request says whose it is.
+    pub ticket: Option<&'a crate::models::TicketMessage>,
     pub github: &'a GitHubClient,
     pub owner: &'a str,
     pub repo: &'a str,
@@ -837,6 +862,10 @@ impl Repo for Gh<'_> {
             .iter()
             .filter_map(Listed::from_json)
             .collect())
+    }
+
+    async fn not_own(&self, base: &str, head: &str) -> Result<Option<&'static str>, Error> {
+        self.github.not_own(self.owner, self.repo, base, head).await
     }
 
     async fn files(&self, sha: &str) -> Result<Vec<CommitFile>, Error> {
@@ -906,6 +935,13 @@ impl Repo for Gh<'_> {
     }
 
     async fn move_branch(&self, branch: &str, lease: &str, to: &str) -> Result<bool, Error> {
+        let (state, team, gh) = (self.state, self.team, self.github);
+        match self.ticket {
+            Some(t) => super::shared_branch::check_for(state, gh, t, branch).await?,
+            None => {
+                super::shared_branch::check(state, gh, team, self.owner, self.repo, branch).await?
+            }
+        }
         self.github
             .move_with_lease(self.owner, self.repo, branch, lease, to)
             .await
@@ -1004,6 +1040,10 @@ mod tests {
         /// Writing a tree is refused for a missing permission.
         forbid_trees: bool,
         moves: u32,
+        /// Commits a person made.
+        theirs: BTreeSet<String>,
+        /// The push `push_on_move` makes is a person's.
+        push_is_theirs: bool,
     }
 
     fn text_sha(t: &[u8]) -> String {
@@ -1161,6 +1201,14 @@ mod tests {
             Ok(out.into_iter().map(|(_, l)| l).collect())
         }
 
+        async fn not_own(&self, base: &str, head: &str) -> Result<Option<&'static str>, Error> {
+            let i = self.inner.lock().unwrap();
+            let before = Fake::ancestors(&i, base);
+            let ahead = Fake::ancestors(&i, head);
+            let theirs = ahead.difference(&before).any(|c| i.theirs.contains(c));
+            Ok(theirs.then_some(crate::clients::github::NOT_OWN))
+        }
+
         async fn files(&self, sha: &str) -> Result<Vec<CommitFile>, Error> {
             let i = self.inner.lock().unwrap();
             let (tree, parents, _, _) = &i.commits[sha];
@@ -1278,8 +1326,12 @@ mod tests {
             };
             if let Some((b, path, text)) = pushed {
                 let head = self.inner.lock().unwrap().branches[&b].clone();
-                let c = self.commit_on(&[&head], &[(&path, Some(&text))], "A person's push");
+                let c = self.commit_on(&[&head], &[(&path, Some(&text))], "Pushed meanwhile");
                 self.set(&b, &c);
+                let mut i = self.inner.lock().unwrap();
+                if i.push_is_theirs {
+                    i.theirs.insert(c);
+                }
             }
             let mut i = self.inner.lock().unwrap();
             if i.branches[branch] != lease {
@@ -1680,6 +1732,42 @@ mod tests {
             s.repo.file("coderhelm/feature-b", "web/late.ts").as_deref(),
             Some("pushed meanwhile")
         );
+    }
+
+    /// Never over a person's commit: not one that was there, nor one pushed
+    /// while the branch was being rebuilt.
+    #[tokio::test]
+    async fn a_branch_with_a_persons_commit_is_left_as_it_is() {
+        for meanwhile in [false, true] {
+            let s = stack(3);
+            let tip = s.repo.inner.lock().unwrap().branches["coderhelm/feature-b"].clone();
+            if meanwhile {
+                let mut i = s.repo.inner.lock().unwrap();
+                i.push_is_theirs = true;
+                i.push_on_move = Some((
+                    "coderhelm/feature-b".into(),
+                    "web/late.ts".into(),
+                    "theirs".into(),
+                ));
+            } else {
+                let late = [("web/late.ts", Some("theirs"))];
+                let c = s.repo.commit_on(&[&tip], &late, "By hand");
+                s.repo.set("coderhelm/feature-b", &c);
+                s.repo.inner.lock().unwrap().theirs.insert(c);
+            }
+            let own = Own::NotCopies {
+                base: "main",
+                copies: &s.copies,
+            };
+            let h = rebuild(&s.repo, &mut NoMerger, &job(own)).await;
+            let why = "`coderhelm/feature-b` has commits CoderHelm didn't make";
+            assert_eq!(h, Err(Halt::Failed(why.into())), "{meanwhile}");
+            let late = s.repo.file("coderhelm/feature-b", "web/late.ts");
+            assert_eq!(late.as_deref(), Some("theirs"), "{meanwhile}");
+            let i = s.repo.inner.lock().unwrap();
+            let head = &i.branches["coderhelm/feature-b"];
+            assert_eq!(i.commits[head].1, [tip], "their commit is still on top");
+        }
     }
 
     #[tokio::test]

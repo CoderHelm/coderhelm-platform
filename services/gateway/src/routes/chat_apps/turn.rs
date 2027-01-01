@@ -7,9 +7,10 @@
 //! as that member through the API router ([`caller::call`]). Anything
 //! refused is said to that person alone.
 //!
-//! A turn can come twice. A start is one run by its key; a message, answer
-//! or press is taken once ([`Turning::once`]) and given back only when it
-//! failed in a way that can pass.
+//! A turn can come twice. A start is one run by its key, and a message is
+//! one by its own, which the run keeps ([`Turning::tell`]); an answer or a
+//! press is taken once ([`Turning::once`]) and given back only when it failed
+//! in a way that can pass.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -24,11 +25,14 @@ use common::chat_apps::store::{self, Conn, Stage, Status, Thread};
 use common::chat_apps::turn::{self, From, Turn, What};
 use common::chat_apps::{answer_field, answer_of, Platform};
 use common::plugins::kv::{Dynamo, KvError};
+use common::run_questions::{Answer, Question};
 use common::run_status as rs;
 use common::start_work::{Ask, Context, Origin};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
+use super::super::run_answer::person_has;
 use super::caller::{self, ChatCaller};
 use super::place::{Human, Place};
 use super::slack_api::Fail;
@@ -95,8 +99,9 @@ pub async fn take(state: &Arc<AppState>, api: &McpApi, t: Turn) -> Result<(), La
             platform,
             app,
             workspace,
+            at,
         } => {
-            mark_removed(state, team, *platform, app, workspace).await;
+            mark_removed(state, team, *platform, app, workspace, *at).await;
             return Ok(());
         }
         What::Team { .. } => return set_group(state, team, &t.what).await.map_err(Later),
@@ -126,7 +131,15 @@ pub async fn take(state: &Arc<AppState>, api: &McpApi, t: Turn) -> Result<(), La
     let place = match open(state, team, p, &conn, rev).await {
         Ok(s) => s,
         Err(e) if e.gone() => {
-            mark_removed(state, team, p, &conn.app_id, &conn.workspace).await;
+            mark_removed(
+                state,
+                team,
+                p,
+                &conn.app_id,
+                &conn.workspace,
+                conn.made_at(),
+            )
+            .await;
             return Ok(());
         }
         Err(e) => return Err(Later(e.word().into())),
@@ -160,7 +173,15 @@ pub async fn take(state: &Arc<AppState>, api: &McpApi, t: Turn) -> Result<(), La
     };
     match done {
         Err(Stop::Gone) => {
-            mark_removed(state, team, p, &conn.app_id, &conn.workspace).await;
+            mark_removed(
+                state,
+                team,
+                p,
+                &conn.app_id,
+                &conn.workspace,
+                conn.made_at(),
+            )
+            .await;
             Ok(())
         }
         Err(Stop::Later(l)) => Err(l),
@@ -341,6 +362,55 @@ impl Turning<'_> {
         }
     }
 
+    /// Sends a run a message. The run itself knows one it has by `key`, so a
+    /// try that stopped anywhere is made again, at the run the first one
+    /// named.
+    async fn tell(
+        &self,
+        f: &From,
+        w: &Who,
+        key: &str,
+        run: &str,
+        words: &str,
+    ) -> Result<Value, Stop> {
+        let caller = ChatCaller {
+            key: key.to_string(),
+            ..w.caller.clone()
+        };
+        let uri = format!("/api/runs/{run}/messages");
+        match caller::call(self.api, &caller, &uri, json!({ "text": words })).await {
+            Ok(v) => Ok(v),
+            Err(e) if e.status >= 500 => Err(Stop::Later(Later(e.message))),
+            Err(e) => {
+                self.refused(f, w, e).await?;
+                Err(Stop::Done)
+            }
+        }
+    }
+
+    /// Says who has the run, when a person took it over: nothing is done to
+    /// it from here then. Its page asks first and can still close it.
+    async fn theirs(&self, f: &From, t: &Thread, run: &Item) -> Result<bool, Stop> {
+        let Some(why) = person_has(run) else {
+            return Ok(false);
+        };
+        let url = self.run_url(&text_of(run, "run_id"));
+        let link = Some(("Open the run", url.as_str()));
+        if let Err(e) = self.place.whisper(f, &why, link).await {
+            info!(error = e.word(), "A private note wasn't shown in a chat");
+        }
+        self.show(&t.key(), true).await?;
+        Ok(true)
+    }
+
+    fn run_url(&self, run: &str) -> String {
+        format!(
+            "{}/runs/detail/?id={}",
+            app_url(self.state),
+            urlencoding::encode(run)
+        )
+    }
+
     async fn refused(&self, f: &From, w: &Who, e: CallError) -> Result<(), Stop> {
         // Their sessions ended since they linked (a role change, a reset
         // second factor): they prove who they are again.
@@ -359,6 +429,10 @@ impl Turning<'_> {
     // ── Someone wrote ───────────────────────────────────────────────────
 
     async fn said(&self, f: &From, message: &str, text: &str, mentioned: bool) -> Result<(), Stop> {
+        let sk = store::thread_sk(self.p().key(), &f.workspace, &f.conversation, &f.root);
+        if f.external {
+            self.now_shared(&sk).await?;
+        }
         let f = &From {
             // A reply counts only in a thread that passed this already.
             external: if mentioned {
@@ -378,7 +452,6 @@ impl Turning<'_> {
             }
             return Ok(());
         }
-        let sk = store::thread_sk(self.p().key(), &f.workspace, &f.conversation, &f.root);
         let t = store::thread(&self.kv, self.team, &sk).await?;
         let Some((t, rev)) = t else {
             if !mentioned {
@@ -388,7 +461,7 @@ impl Turning<'_> {
             return self.new_work(f, message, text, &w).await;
         };
         let w = self.who(f, mentioned).await?;
-        if t.asked_in == message {
+        if t.asked_in == message || chose(&t, f) {
             // This very message, come back after a stop halfway.
             return match t.stage {
                 Stage::Asked => self.start(f, t, rev, &w).await,
@@ -401,7 +474,12 @@ impl Turning<'_> {
             // again is the same run, and then this is a reply to it.
             Stage::Asked => {
                 if t.user == f.user {
+                    // The repository's name once more says nothing new.
+                    let named = pick(&t.offered, &words).is_some();
                     self.start(f, t, rev, &w).await?;
+                    if named {
+                        return Ok(());
+                    }
                 }
                 Err(Stop::Later(Later("the thread's work is starting".into())))
             }
@@ -477,8 +555,17 @@ impl Turning<'_> {
 
     /// Starts the thread's work, or shows the repositories to choose from.
     /// `leaving` is set when it moves from another run, which is stopped
-    /// once the new one stands.
+    /// once the new one stands. Nothing starts beside a person who has it.
     async fn start(&self, f: &From, mut t: Thread, rev: u64, w: &Who) -> Result<(), Stop> {
+        if !t.leaving.is_empty() {
+            if let Some(run) = self.item(&t.leaving).await? {
+                if person_has(&run).is_some() {
+                    self.back_out(t.clone(), rev).await?;
+                    self.theirs(f, &t, &run).await?;
+                    return Ok(());
+                }
+            }
+        }
         let channel = self
             .conn
             .channels
@@ -600,6 +687,7 @@ impl Turning<'_> {
         }
         t.repo = repo.into();
         t.stage = Stage::Asked;
+        t.switched_by = f.event.clone();
         let rev = store::save_thread(&self.kv, self.team, &t, Some(rev)).await?;
         self.start(f, t, rev, w).await
     }
@@ -629,34 +717,25 @@ impl Turning<'_> {
         if words.is_empty() {
             return Ok(());
         }
+        // A message that was on its way goes on, whatever the run asks by now.
+        let key = self.message_key(f, message);
+        if let Some(run) = self.sent_to(f, &key).await? {
+            return self.pass_on(f, &t, &key, &run, message, words, w).await;
+        }
         let Some(run) = self.run_of(&t.run).await? else {
             return Ok(());
         };
         let id = text_of(&run, "run_id");
-        let low = words
-            .trim()
-            .trim_end_matches(['.', '!'])
-            .to_ascii_lowercase();
-        if matches!(low.as_str(), "stop" | "cancel" | "stop it") {
+        if matches!(bare(words).as_str(), "stop" | "cancel" | "stop it") {
             return self.stop(f, &t, &run, w).await;
         }
         let asked = super::super::api::run_asked(&run)
-            .filter(|a| text_of(&run, "status") == rs::NEEDS_INPUT && !a.questions.is_empty());
+            .filter(|a| text_of(&run, "status") == rs::NEEDS_INPUT && !a.questions.is_empty())
+            .filter(|_| person_has(&run).is_none());
         let answers = match &asked {
             None => None,
             Some(a) if a.questions.len() == 1 => {
-                let q = &a.questions[0];
-                let plan = q.question.trim() == common::foryou::PLAN_QUESTION;
-                let yes = matches!(
-                    low.as_str(),
-                    "approve" | "approved" | "yes" | "go" | "go ahead" | "looks good" | "lgtm"
-                );
-                let answer = if plan && yes {
-                    common::foryou::PLAN_APPROVE.to_string()
-                } else {
-                    words.to_string()
-                };
-                Some(vec![(q.id.clone(), answer)])
+                Some(vec![(a.questions[0].id.clone(), words.to_string())])
             }
             Some(a) => match card::numbered(words, a.questions.len()) {
                 Some(given) => Some(
@@ -673,23 +752,72 @@ impl Turning<'_> {
                 }
             },
         };
-        match answers {
-            Some(a) => self.answer(f, &t, &id, a, w).await?,
-            None => {
-                let v = self
-                    .act(
-                        f,
-                        w,
-                        &format!("/api/runs/{id}/messages"),
-                        json!({ "text": words }),
-                    )
-                    .await?;
-                let next = v["followup_run_id"].as_str().unwrap_or("").to_string();
-                self.follow(&t, &next).await?;
-            }
+        if let (Some(a), Some(asked)) = (answers, &asked) {
+            self.answer(f, &t, &id, &asked.questions, a, w).await?;
+            self.place.seen(f, message, true).await;
+            return self.show(&t.key(), false).await;
         }
-        self.place.seen(f, message, true).await;
+        // A repository's name alone chooses one; it is no message to a run.
+        let mut names = t.offered.clone();
+        names.push(t.repo.clone());
+        names.sort();
+        names.dedup();
+        if let Some(repo) = pick(&names, words) {
+            if repo != t.repo {
+                let how = "To move this to another repository, choose it under Change repository \
+                           on the message above, while it has no pull request.";
+                self.whisper(f, how).await;
+            }
+            return self.show(&t.key(), false).await;
+        }
+        self.paced(f, w, "chat_act", ACTS).await?;
+        let run = self.goes_to(f, &key, &id).await?;
+        self.pass_on(f, &t, &key, &run, message, words, w).await
+    }
+
+    /// The message `key` to `run`, and what came of it in the thread.
+    #[allow(clippy::too_many_arguments)]
+    async fn pass_on(
+        &self,
+        f: &From,
+        t: &Thread,
+        key: &str,
+        run: &str,
+        message: &str,
+        words: &str,
+        w: &Who,
+    ) -> Result<(), Stop> {
+        // Passed on whole already: whatever the run does by now, it isn't
+        // asked again.
+        let done = format!("told:{key}");
+        if self.sent_to(f, &done).await?.is_none() {
+            let v = self.tell(f, w, key, run, words).await?;
+            let next = v["followup_run_id"].as_str().unwrap_or("");
+            self.follow(t, next).await?;
+            self.goes_to(f, &done, run).await?;
+            self.place.seen(f, message, true).await;
+        }
         self.show(&t.key(), false).await
+    }
+
+    /// What a message is known by: where it is and its own id there, which
+    /// stay the same however often it is sent.
+    fn message_key(&self, f: &From, message: &str) -> String {
+        let parts = [self.p().key(), &f.workspace, &f.conversation, message];
+        hex::encode(Sha256::digest(parts.join("\u{1f}").as_bytes()))
+    }
+
+    /// Keeps the run `key` goes to; the one it was given first, if any.
+    async fn goes_to(&self, f: &From, key: &str, run: &str) -> Result<String, Stop> {
+        let table = &self.state.config.settings_table_name;
+        let db = &self.state.dynamo;
+        Ok(store::send_to(db, table, self.team, self.p(), &f.workspace, key, run).await?)
+    }
+
+    async fn sent_to(&self, f: &From, key: &str) -> Result<Option<String>, Stop> {
+        let table = &self.state.config.settings_table_name;
+        let db = &self.state.dynamo;
+        Ok(store::sent_to(db, table, self.team, self.p(), &f.workspace, key).await?)
     }
 
     async fn answer(
@@ -697,14 +825,31 @@ impl Turning<'_> {
         f: &From,
         t: &Thread,
         run: &str,
+        asked: &[Question],
         given: Vec<(String, String)>,
         w: &Who,
     ) -> Result<(), Stop> {
-        let approved = given.iter().any(|(_, a)| a == common::foryou::PLAN_APPROVE);
+        let sent: Vec<Answer> = given
+            .into_iter()
+            .filter_map(|(id, words)| {
+                let q = asked.iter().find(|q| q.id == id)?;
+                let answer = match q.question.trim() == common::foryou::PLAN_QUESTION {
+                    true => plan_answer(&words),
+                    false => words,
+                };
+                Some(Answer {
+                    question_id: id,
+                    question: q.question.clone(),
+                    answer,
+                    ..Default::default()
+                })
+            })
+            .collect();
+        let approved = common::foryou::plan_approved(&sent);
         let body = json!({
-            "answers": given
+            "answers": sent
                 .iter()
-                .map(|(q, a)| json!({ "question_id": q, "answer": a }))
+                .map(|a| json!({ "question_id": a.question_id, "answer": a.answer }))
                 .collect::<Vec<_>>(),
         });
         let v = self
@@ -721,6 +866,9 @@ impl Turning<'_> {
     }
 
     async fn stop(&self, f: &From, t: &Thread, run: &Item, w: &Who) -> Result<(), Stop> {
+        if self.theirs(f, t, run).await? {
+            return Ok(());
+        }
         let id = text_of(run, "run_id");
         if !self.once(f, &format!("done:{}", f.event)).await? {
             return Ok(());
@@ -746,6 +894,23 @@ impl Turning<'_> {
         .await;
         let done = match first {
             Err(e) if e.status == 400 => {
+                // It may be a person's since it was looked at.
+                match self.item(run).await {
+                    Ok(now) => {
+                        if let Some(message) = now.as_ref().and_then(person_has) {
+                            return Some(CallError {
+                                status: 409,
+                                message,
+                            });
+                        }
+                    }
+                    Err(_) => {
+                        return Some(CallError {
+                            status: 503,
+                            message: "the run wasn't read".into(),
+                        })
+                    }
+                }
                 let uri = format!("/api/runs/{run}/close");
                 caller::call(
                     self.api,
@@ -803,11 +968,19 @@ impl Turning<'_> {
             ..f.clone()
         };
         let w = self.who(f, true).await?;
-        if t.stage == Stage::Asked && t.switched_by == f.event {
-            return self.start(f, t, rev, &w).await;
+        if chose(&t, f) {
+            // This very press, come back after a stop halfway.
+            return match t.stage {
+                Stage::Asked => self.start(f, t, rev, &w).await,
+                _ => self.show(&t.key(), false).await,
+            };
         }
         if t.stage != Stage::Started {
             let repo = fields.get(&Press::Repo.id()).cloned().unwrap_or_default();
+            // Its start stopped halfway and nothing else came for it.
+            if press == Press::Repo && t.stage == Stage::Asked && t.user == f.user {
+                return self.start(f, t, rev, &w).await;
+            }
             if press == Press::Repo && t.stage == Stage::Choosing && t.offered.contains(&repo) {
                 return self.choose(f, t, rev, &repo, &w).await;
             }
@@ -826,6 +999,9 @@ impl Turning<'_> {
             self.follow(&t, &now).await?;
             return self.show(&t.key(), true).await;
         }
+        if self.theirs(f, &t, &item).await? {
+            return Ok(());
+        }
         let asked = super::super::api::run_asked(&item)
             .map(|a| a.questions)
             .unwrap_or_default();
@@ -843,7 +1019,7 @@ impl Turning<'_> {
                     return self.show(&t.key(), true).await;
                 };
                 let a = vec![(q.id.clone(), common::foryou::PLAN_APPROVE.to_string())];
-                self.answer(f, &t, &now, a, &w).await?;
+                self.answer(f, &t, &now, &asked, a, &w).await?;
             }
             Press::Suggest { question, choice } => {
                 let Some(text) = asked
@@ -854,7 +1030,7 @@ impl Turning<'_> {
                     return self.show(&t.key(), true).await;
                 };
                 let a = vec![(question.clone(), text.clone())];
-                self.answer(f, &t, &now, a, &w).await?;
+                self.answer(f, &t, &now, &asked, a, &w).await?;
             }
             Press::Answers => {
                 let a: Vec<(String, String)> = asked
@@ -869,7 +1045,7 @@ impl Turning<'_> {
                     self.whisper(f, "Answer at least one question first.").await;
                     return Ok(());
                 }
-                self.answer(f, &t, &now, a, &w).await?;
+                self.answer(f, &t, &now, &asked, a, &w).await?;
             }
         }
         self.show(&t.key(), false).await
@@ -911,7 +1087,30 @@ impl Turning<'_> {
             return Ok(());
         };
         self.follow(&t, run).await?;
+        // The channel may be off since, or shared with another company.
+        if !self.conn.channel_on(&t.conversation, t.external) {
+            return Ok(());
+        }
         self.show(&t.key(), false).await
+    }
+
+    /// The thread's channel is shared with another company, maybe only since
+    /// its work began: from here on it counts as one.
+    async fn now_shared(&self, sk: &str) -> Result<(), Stop> {
+        for _ in 0..4 {
+            let Some((mut t, rev)) = store::thread(&self.kv, self.team, sk).await? else {
+                return Ok(());
+            };
+            if t.external {
+                return Ok(());
+            }
+            t.external = true;
+            match store::save_thread(&self.kv, self.team, &t, Some(rev)).await {
+                Err(KvError::Conflict) => continue,
+                r => return r.map(|_| ()).map_err(Stop::from),
+            }
+        }
+        Err(Stop::Later(Later("the thread kept changing".into())))
     }
 
     /// The thread's run is the newest of its ticket.
@@ -937,18 +1136,7 @@ impl Turning<'_> {
     async fn run_of(&self, run: &str) -> Result<Option<Item>, Stop> {
         let mut id = run.to_string();
         for _ in 0..10 {
-            let got = self
-                .state
-                .dynamo
-                .get_item()
-                .table_name(&self.state.config.runs_table_name)
-                .key("team_id", AttributeValue::S(self.team.into()))
-                .key("run_id", AttributeValue::S(id.clone()))
-                .consistent_read(true)
-                .send()
-                .await
-                .map_err(|e| Later(aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string()))?;
-            let Some(item) = got.item else {
+            let Some(item) = self.item(&id).await? else {
                 return Ok(None);
             };
             let next = text_of(&item, "continued_run_id");
@@ -956,8 +1144,7 @@ impl Turning<'_> {
                 return Ok(Some(item));
             }
             // The next run's record is written when it starts.
-            let there = self.exists(&next).await?;
-            if !there {
+            if self.item(&next).await?.is_none() {
                 return Ok(Some(item));
             }
             id = next;
@@ -965,7 +1152,8 @@ impl Turning<'_> {
         Ok(None)
     }
 
-    async fn exists(&self, run: &str) -> Result<bool, Stop> {
+    /// The run's record as it is now.
+    async fn item(&self, run: &str) -> Result<Option<Item>, Stop> {
         let r = self
             .state
             .dynamo
@@ -977,7 +1165,7 @@ impl Turning<'_> {
             .send()
             .await
             .map_err(|e| Later(aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string()))?;
-        Ok(r.item.is_some())
+        Ok(r.item)
     }
 
     async fn card(&self, t: &Thread) -> Result<Card, Stop> {
@@ -994,11 +1182,7 @@ impl Turning<'_> {
             .unwrap_or_default();
         let text = |k: &str| files.get(k).and_then(Value::as_str).unwrap_or_default();
         let plan = common::plan_view::parse(text("tasks"), text("design"));
-        let url = format!(
-            "{}/runs/detail/?id={}",
-            app_url(self.state),
-            urlencoding::encode(&id)
-        );
+        let url = self.run_url(&id);
         let asked = super::super::api::run_asked(&item);
         Ok(card::of_run(t, &item, asked.as_ref(), &plan, &url))
     }
@@ -1103,6 +1287,46 @@ fn wants_plan(text: &str) -> bool {
     .any(|p| t.contains(p))
 }
 
+/// Whether this very press or message is the one that chose the repository.
+fn chose(t: &Thread, f: &From) -> bool {
+    !f.event.is_empty() && t.switched_by == f.event
+}
+
+/// Words without what they end on, for comparing them whole.
+fn bare(words: &str) -> String {
+    let w = words.trim().trim_end_matches(['.', '!']).replace(',', " ");
+    let w: Vec<&str> = w.split_whitespace().collect();
+    w.join(" ").to_lowercase()
+}
+
+/// What a person's words answer a plan that waits for a yes. Only a yes and
+/// nothing else approves it; anything more is a change, in their words, put
+/// so that it can't be read as a yes.
+fn plan_answer(words: &str) -> String {
+    use common::foryou::{PLAN_APPROVE, PLAN_CHANGE};
+    const YES: [&str; 10] = [
+        "approve",
+        "approved",
+        "yes",
+        "yes please",
+        "yes go",
+        "yes go ahead",
+        "go",
+        "go ahead",
+        "looks good",
+        "lgtm",
+    ];
+    let said = bare(words);
+    if YES.contains(&said.as_str()) || said == PLAN_APPROVE.to_lowercase() {
+        return PLAN_APPROVE.to_string();
+    }
+    let words = words.trim();
+    if words.starts_with(PLAN_CHANGE) {
+        return words.to_string();
+    }
+    format!("{PLAN_CHANGE}: {words}")
+}
+
 /// The offered repository a reply names: whole, or by its own name.
 fn pick(offered: &[String], words: &str) -> Option<String> {
     let w = words.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -1129,6 +1353,34 @@ mod tests {
         assert_eq!(pick(&o, "fernway/api.").as_deref(), Some("fernway/api"));
         assert_eq!(pick(&o, "api"), None, "two of them");
         assert_eq!(pick(&o, "the web one"), None);
+    }
+
+    #[test]
+    fn only_a_yes_and_nothing_else_approves_a_plan() {
+        let approves = |words: &str| {
+            let answer = plan_answer(words);
+            let a = Answer {
+                question: common::foryou::PLAN_QUESTION.into(),
+                answer: answer.clone(),
+                ..Default::default()
+            };
+            (common::foryou::plan_approved(&[a]), answer)
+        };
+        for yes in ["yes", "Yes!", " LGTM. ", "Yes, go ahead", "Approve"] {
+            assert!(approves(yes).0, "{yes}");
+        }
+        assert!(approves(common::foryou::PLAN_APPROVE).0, "the button");
+        for more in [
+            "Yes, but use Postgres instead",
+            "Approve? Not until Dana looks",
+            "yes\nand rename the field",
+            "approved by whom",
+            "no",
+        ] {
+            let (yes, answer) = approves(more);
+            assert!(!yes, "{more}");
+            assert!(answer.ends_with(more), "{answer}");
+        }
     }
 
     #[test]

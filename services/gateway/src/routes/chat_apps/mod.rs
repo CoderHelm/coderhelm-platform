@@ -294,13 +294,29 @@ fn with_token(mut s: Secrets, v: &Value, now: i64) -> Secrets {
     s
 }
 
-/// Marks the connection ended by the platform; its token is dropped.
-pub async fn mark_removed(state: &AppState, team: &str, p: Platform, app: &str, workspace: &str) {
+/// Marks the connection ended by the platform; its token is dropped. `at` is
+/// when it ended, in seconds: a connection made after that is another one.
+pub async fn mark_removed(
+    state: &AppState,
+    team: &str,
+    p: Platform,
+    app: &str,
+    workspace: &str,
+    at: Option<i64>,
+) {
     let kv = kv(state);
     let Ok(Some((c, rev))) = store::conn(&kv, team, p).await else {
         return;
     };
     if c.app_id != app || c.workspace != workspace || c.status != Status::Connected {
+        return;
+    }
+    if at.zip(c.made_at()).is_some_and(|(at, made)| at < made) {
+        info!(
+            team_id = team,
+            platform = p.key(),
+            "The chat ended an earlier connection; the one made since stays"
+        );
         return;
     }
     let mut s = secrets(state, team, p, &c).await.unwrap_or_default();

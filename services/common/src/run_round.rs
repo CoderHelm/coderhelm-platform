@@ -203,6 +203,45 @@ impl Kind {
     }
 }
 
+/// How far the rounds for planned work came: the last one's number, and how
+/// many in a row before it made no progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct Tried {
+    pub number: u32,
+    pub stalled: u32,
+}
+
+/// What the earlier rounds were for that a comment's round took up, where the
+/// kind asks for something once the round is done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct TookUp {
+    /// A security fix: the security check runs again.
+    pub security: bool,
+    /// Planned work: its round is owed again when nothing was pushed.
+    pub planned: Option<Tried>,
+}
+
+impl TookUp {
+    /// This and a round of `kind`.
+    fn with(mut self, kind: Option<Kind>, tried: Tried) -> TookUp {
+        match kind {
+            Some(Kind::SecurityFix) => self.security = true,
+            Some(Kind::PlannedWork) => self.planned = Some(tried),
+            _ => {}
+        }
+        self
+    }
+
+    fn to_attr(self) -> AttributeValue {
+        s(&serde_json::to_string(&self).unwrap_or_default())
+    }
+
+    fn from_map(m: &HashMap<String, AttributeValue>) -> TookUp {
+        serde_json::from_str(&get_s(m, "took_up")).unwrap_or_default()
+    }
+}
+
 /// Whether the round is being worked or waits for a fresh invocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum State {
@@ -212,7 +251,7 @@ pub enum State {
 }
 
 impl State {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             State::Running => "running",
             State::Pending => "pending",
@@ -271,6 +310,13 @@ pub struct Round {
     pub checkpoint: String,
     /// What the last step changed, for the round's one status line.
     pub last_progress: String,
+    /// The requests on the run (`crate::steer`) the round is to answer: a round
+    /// that takes its work up answers them too.
+    pub asked: Vec<String>,
+    /// The review comments its last coder had. `None` when it isn't known.
+    pub comments: Option<Vec<String>>,
+    /// What a comment's round took up from earlier rounds.
+    pub took_up: TookUp,
 }
 
 /// The branch a round on `pr_branch` keeps its checkpoints on: a branch of
@@ -320,9 +366,65 @@ fn get_n(m: &HashMap<String, AttributeValue>, k: &str) -> u32 {
         .unwrap_or(0)
 }
 
+fn list_of(l: &[String]) -> AttributeValue {
+    AttributeValue::L(l.iter().map(|v| s(v)).collect())
+}
+
+fn get_list(m: &HashMap<String, AttributeValue>, k: &str) -> Vec<String> {
+    let list = m.get(k).and_then(|v| v.as_l().ok());
+    let texts = list.into_iter().flatten().filter_map(|v| v.as_s().ok());
+    texts.cloned().collect()
+}
+
+/// Starts the CI logs inside a round's instructions.
+const LOGS_START: &str = "\n\nFull logs:\n";
+/// Ends them: what stands after it is instructions again.
+const LOGS_END: &str = "\n(End of the full logs.)";
+
+/// CI's `logs` as a part of a round's instructions, with its own end: a later
+/// step leaves out the logs, never what is said after them.
+pub fn logs_part(logs: &str) -> String {
+    format!("{LOGS_START}{}{LOGS_END}", logs.replace(LOGS_END, ""))
+}
+
+/// A round's instructions as (before the logs, the logs, after them). Logs
+/// with no end of their own (an earlier version wrote none) go up to the
+/// first section CoderHelm keeps in place.
+fn around_logs(text: &str) -> Option<(&str, &str, &str)> {
+    let (before, rest) = text.split_once(LOGS_START)?;
+    Some(match rest.split_once(LOGS_END) {
+        Some((logs, after)) => (before, logs, after),
+        None => {
+            let (logs, after) = rest.split_at(sections_at(rest));
+            (before, logs, after)
+        }
+    })
+}
+
+/// A round's instructions without CI's logs, in two parts: what stands before
+/// them, and what was said after them. Without logs the second part is the
+/// sections CoderHelm keeps in place.
+pub fn without_logs(text: &str) -> (&str, &str) {
+    match around_logs(text) {
+        Some((before, _, after)) => (before, after),
+        None => text.split_at(sections_at(text)),
+    }
+}
+
 /// A round's instructions as the record keeps them (at most
-/// [`MAX_FEEDBACK_CHARS`]).
+/// [`MAX_FEEDBACK_CHARS`]): what is too much comes off the end of the logs,
+/// never off what is said after them.
 pub fn cut_feedback(text: &str) -> String {
+    if text.len() <= MAX_FEEDBACK_CHARS {
+        return text.to_string();
+    }
+    if let Some((before, logs, after)) = around_logs(text) {
+        let rest = before.len() + LOGS_START.len() + LOGS_END.len() + after.len();
+        if rest < MAX_FEEDBACK_CHARS {
+            let logs = crate::truncate_str(logs, MAX_FEEDBACK_CHARS - rest);
+            return format!("{before}{LOGS_START}{logs}{LOGS_END}{after}");
+        }
+    }
     cut(text, MAX_FEEDBACK_CHARS)
 }
 
@@ -349,7 +451,7 @@ impl Round {
             started_at: now.to_rfc3339(),
             deadline_at: (now + chrono::Duration::seconds(BUDGET_SECS as i64)).to_rfc3339(),
             base_sha: base_sha.to_string(),
-            feedback: cut(feedback, MAX_FEEDBACK_CHARS),
+            feedback: cut_feedback(feedback),
             scoped,
             wip_branch: String::new(),
             stalled: 0,
@@ -360,7 +462,17 @@ impl Round {
             ci_only: String::new(),
             checkpoint: String::new(),
             last_progress: String::new(),
+            asked: Vec::new(),
+            comments: None,
+            took_up: TookUp::default(),
         }
+    }
+
+    /// What a round has to see to that takes this one up.
+    pub fn hands_on(&self) -> TookUp {
+        let (number, stalled) = (self.number, self.stalled);
+        self.took_up
+            .with(Some(self.kind), Tried { number, stalled })
     }
 
     /// This round, picked up by a fresh invocation now.
@@ -421,7 +533,7 @@ impl Round {
     }
 
     pub fn to_attr(&self) -> AttributeValue {
-        AttributeValue::M(HashMap::from([
+        let mut m = HashMap::from([
             ("kind".to_string(), s(self.kind.as_str())),
             ("number".to_string(), n(self.number)),
             ("attempt".to_string(), n(self.attempt)),
@@ -449,7 +561,13 @@ impl Round {
                 "last_progress".to_string(),
                 s(&cut(&self.last_progress, 300)),
             ),
-        ]))
+            ("asked".to_string(), list_of(&self.asked)),
+            ("took_up".to_string(), self.took_up.to_attr()),
+        ]);
+        if let Some(ids) = &self.comments {
+            m.insert("comments".to_string(), list_of(ids));
+        }
+        AttributeValue::M(m)
     }
 
     pub fn from_attr(v: &AttributeValue) -> Option<Round> {
@@ -477,14 +595,13 @@ impl Round {
             last_head: get_s(m, "last_head"),
             idle: get_n(m, "idle"),
             failing: get_s(m, "failing"),
-            open: m
-                .get("open")
-                .and_then(|v| v.as_l().ok())
-                .map(|l| l.iter().filter_map(|f| f.as_s().ok().cloned()).collect())
-                .unwrap_or_default(),
+            open: get_list(m, "open"),
             ci_only: get_s(m, "ci_only"),
             checkpoint: get_s(m, "checkpoint"),
             last_progress: get_s(m, "last_progress"),
+            asked: get_list(m, "asked"),
+            comments: m.contains_key("comments").then(|| get_list(m, "comments")),
+            took_up: TookUp::from_map(m),
         })
     }
 
@@ -526,6 +643,12 @@ pub struct Incomplete {
     /// The round finished its work but CoderHelm's checks held it from
     /// landing; the work waits on `wip_branch`, whole.
     pub held: bool,
+    /// The requests the round was to answer ([`Round::asked`]).
+    pub asked: Vec<String>,
+    /// [`Round::stalled`].
+    pub stalled: u32,
+    /// [`Round::took_up`].
+    pub took_up: TookUp,
 }
 
 impl Incomplete {
@@ -543,7 +666,16 @@ impl Incomplete {
             wip_branch: round.wip_branch.clone(),
             base_sha: round.base_sha.clone(),
             held: false,
+            asked: round.asked.clone(),
+            stalled: round.stalled,
+            took_up: round.took_up,
         }
+    }
+
+    /// What a round has to see to that takes this one up.
+    pub fn hands_on(&self) -> TookUp {
+        let (number, stalled) = (self.number, self.stalled);
+        self.took_up.with(self.kind, Tried { number, stalled })
     }
 
     /// The round, finished but held from landing for `reason`.
@@ -586,14 +718,14 @@ impl Incomplete {
             ("pushed".to_string(), AttributeValue::L(pushed)),
             ("files".to_string(), AttributeValue::L(files)),
             ("at".to_string(), s(&self.at)),
-            (
-                "feedback".to_string(),
-                s(&cut(&self.feedback, MAX_FEEDBACK_CHARS)),
-            ),
+            ("feedback".to_string(), s(&cut_feedback(&self.feedback))),
             ("scoped".to_string(), AttributeValue::Bool(self.scoped)),
             ("wip_branch".to_string(), s(&self.wip_branch)),
             ("base_sha".to_string(), s(&self.base_sha)),
             ("held".to_string(), AttributeValue::Bool(self.held)),
+            ("asked".to_string(), list_of(&self.asked)),
+            ("stalled".to_string(), n(self.stalled)),
+            ("took_up".to_string(), self.took_up.to_attr()),
         ]))
     }
 
@@ -635,6 +767,9 @@ impl Incomplete {
                 .and_then(|v| v.as_bool().ok())
                 .copied()
                 .unwrap_or(false),
+            asked: get_list(m, "asked"),
+            stalled: get_n(m, "stalled"),
+            took_up: TookUp::from_map(m),
         })
     }
 
@@ -652,6 +787,8 @@ impl Incomplete {
             now,
         );
         r.wip_branch = self.wip_branch.clone();
+        r.asked = self.asked.clone();
+        r.took_up = self.took_up;
         Some(r.parked(false))
     }
 
@@ -748,30 +885,87 @@ pub fn may_resume_kept(status: &str, pr_number: u64, inc: &Incomplete) -> bool {
             && matches!(status, "needs_input" | "failed"))
 }
 
-/// Set on a run when a person's Retry sends it back to its red check: the
-/// worker gives the fix loop a fresh count of cycles and stalls once, and
-/// removes it. What the earlier fixes learned (`held_fix`) stays.
+/// Set on a run when a person's Retry sends it back to its red check, or to
+/// the CI fix round that ended with its fix held: the worker gives the fix
+/// loop a fresh count of cycles and stalls once, and removes it. What the
+/// earlier fixes learned (`held_fix`) stays.
 pub const RETRY_RED_CI_FIELD: &str = "ci_retry_fresh";
 
 /// What a person's Retry of a red CI stop removes from the run record, so
 /// its fix loop counts afresh, as Retry promises: the run's CI ending, the
 /// signature of the last failure the stall rule compares with (kept, the
 /// first cycle after Retry counted as a repeat and one push with the same
-/// error ended it), and the fixes pushed per failing test (the test
-/// ledger, which stops a test after its count of pushes). What the earlier
+/// error ended it), the fixes pushed per failing test (the test ledger,
+/// which stops a test after its count of pushes), and the rounds run again
+/// after a fault. What the earlier
 /// fixes learned (`held_fix`) stays: Retry goes on from it.
-pub const RETRY_RED_CI_REMOVES: [&str; 3] = ["ci_end", "last_error_sig", "ci_test_fixes"];
+pub const RETRY_RED_CI_REMOVES: [&str; 4] = [
+    "ci_end",
+    "last_error_sig",
+    "ci_test_fixes",
+    "round_redrives",
+];
 
-/// The update a person's Retry of a red CI stop makes on the run record:
-/// waiting on CI again, the push, stall and cycle counts afresh
-/// ([`RETRY_RED_CI_FIELD`]) and [`RETRY_RED_CI_REMOVES`] gone. Its names
-/// and values: `#s`, `#fresh`, `:s`, `:sri`, `:p`, `:t`, `:zero`, `:no`.
-pub fn retry_red_ci_update() -> String {
-    format!(
-        "SET #s = :s, status_run_id = :sri, current_pass = :p, updated_at = :t, #fresh = :t, \
-         auto_fix_pushes = :zero, stall_count = :zero, last_fix_noop = :no REMOVE {}",
-        RETRY_RED_CI_REMOVES.join(", ")
-    )
+/// What a person's Retry of a CI fix writes on the run record: the fields it
+/// sets and those it removes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RetryUpdate {
+    pub set: Vec<(&'static str, AttributeValue)>,
+    pub remove: Vec<&'static str>,
+}
+
+/// A run that stopped on red CI, or on a CI fix it held, waits on CI again:
+/// the push, stall and cycle counts afresh ([`RETRY_RED_CI_FIELD`]) and
+/// [`RETRY_RED_CI_REMOVES`] gone. `round`: the held round, which goes on
+/// first in place of its ending.
+pub fn retry_ci_fix(run_id: &str, now: &str, round: Option<&Round>) -> RetryUpdate {
+    let mut set = vec![
+        ("status", s("awaiting_ci")),
+        (
+            "status_run_id",
+            crate::run_ending::working(crate::run_ending::Working::AwaitingCi, run_id).sri_attr(),
+        ),
+        ("current_pass", s("awaiting_ci")),
+        ("updated_at", s(now)),
+        (RETRY_RED_CI_FIELD, s(now)),
+        ("auto_fix_pushes", n(0)),
+        ("stall_count", n(0)),
+        ("last_fix_noop", AttributeValue::Bool(false)),
+    ];
+    let mut remove = RETRY_RED_CI_REMOVES.to_vec();
+    if let Some(r) = round {
+        set.push((FIELD, r.to_attr()));
+        remove.push(INCOMPLETE_FIELD);
+    }
+    RetryUpdate { set, remove }
+}
+
+impl RetryUpdate {
+    /// The update expression, over [`RetryUpdate::names`] and
+    /// [`RetryUpdate::values`].
+    pub fn expression(&self) -> String {
+        let set: Vec<String> = (0..self.set.len())
+            .map(|i| format!("#set{i} = :set{i}"))
+            .collect();
+        let gone: Vec<String> = (0..self.remove.len())
+            .map(|i| format!("#gone{i}"))
+            .collect();
+        format!("SET {} REMOVE {}", set.join(", "), gone.join(", "))
+    }
+
+    pub fn names(&self) -> Vec<(String, String)> {
+        let set = self.set.iter().enumerate();
+        let gone = self.remove.iter().enumerate();
+        set.map(|(i, (k, _))| (format!("#set{i}"), k.to_string()))
+            .chain(gone.map(|(i, k)| (format!("#gone{i}"), k.to_string())))
+            .collect()
+    }
+
+    pub fn values(&self) -> Vec<(String, AttributeValue)> {
+        let set = self.set.iter().enumerate();
+        set.map(|(i, (_, v))| (format!(":set{i}"), v.clone()))
+            .collect()
+    }
 }
 
 /// Whether Retry goes straight back to the red check on the run's own pull
@@ -851,7 +1045,47 @@ pub fn landed_note(files: usize) -> String {
 const SETTLED_START: &str = "\n\n## Settled by the steps before\n";
 /// The heading of the section a step too short to run its checks leaves
 /// (`implement::owed_first`).
-const OWED_HEADING: &str = "\n\n## Owed from the step before\n";
+pub const OWED_HEADING: &str = "\n\n## Owed from the step before\n";
+/// The heading of what holds a round's fix (`held_fix::held_first`).
+pub const HELD_HEADING: &str = "\n\n## What held this fix\n";
+/// The heading of the fixes pushed before (`held_fix::tried_first`).
+pub const TRIED_HEADING: &str = "\n\n## Fixes already pushed on this pull request\n";
+
+/// The sections CoderHelm keeps in place in a round's instructions, each
+/// written anew by the step that knows better. They stand after the rest.
+const SECTIONS: [&str; 4] = [SETTLED_START, OWED_HEADING, HELD_HEADING, TRIED_HEADING];
+
+/// Where the first of [`SECTIONS`] begins in `text`, its end when none does.
+fn sections_at(text: &str) -> usize {
+    let at = SECTIONS.iter().filter_map(|h| text.find(h));
+    at.min().unwrap_or(text.len())
+}
+
+/// `text` around its section `heading`: before it, the section's own text,
+/// and what follows it.
+fn around_section<'a>(text: &'a str, heading: &str) -> Option<(&'a str, &'a str, &'a str)> {
+    let (before, rest) = text.split_once(heading)?;
+    let (own, after) = rest.split_at(sections_at(rest));
+    Some((before, own, after))
+}
+
+/// `feedback` with `section` (its `heading` and text, or "" for none) in
+/// place of the one it had. The other sections stay as they are.
+pub fn with_section(feedback: &str, heading: &str, section: &str) -> String {
+    match around_section(feedback, heading) {
+        Some((before, _, after)) => format!("{before}{section}{after}"),
+        None => format!("{feedback}{section}"),
+    }
+}
+
+/// `feedback` with `note` among its instructions: ahead of the sections, so
+/// none of them takes the note with it when it is written anew.
+pub fn with_note(feedback: &str, note: &str) -> String {
+    let from = feedback.len() - without_logs(feedback).1.len();
+    let (_, after) = feedback.split_at(from);
+    let (head, sections) = feedback.split_at(from + sections_at(after));
+    format!("{head}\n\n{note}{sections}")
+}
 
 /// The files a step's tool calls wrote and put back (`log`: its
 /// conversation), newest decision per file.
@@ -900,18 +1134,18 @@ pub fn step_trail(log: &[serde_json::Value]) -> (Vec<String>, Vec<String>) {
 /// before had put back on purpose, then putting it back again. Replaces an
 /// earlier such section, keeping what it said.
 pub fn settled_first(feedback: &str, log: &[serde_json::Value]) -> String {
-    // The section sits before the "owed" one (`implement::owed_first`, which
-    // keeps what comes before its own heading).
+    // The section sits before the "owed" one (`implement::owed_first`): what
+    // is to run first is read last.
     let (head, owed) = match feedback.find(OWED_HEADING) {
         Some(i) => feedback.split_at(i),
         None => (feedback, ""),
     };
-    let (base, mut written, mut restored) = match head.find(SETTLED_START) {
-        Some(i) => {
-            let (w, r) = settled_of(&head[i + SETTLED_START.len()..]);
-            (&head[..i], w, r)
+    let (base, mut written, mut restored, after) = match around_section(head, SETTLED_START) {
+        Some((before, own, after)) => {
+            let (w, r) = settled_of(own);
+            (before, w, r, after)
         }
-        None => (head, Vec::new(), Vec::new()),
+        None => (head, Vec::new(), Vec::new(), ""),
     };
     let (w, r) = step_trail(log);
     for p in w {
@@ -927,7 +1161,7 @@ pub fn settled_first(feedback: &str, log: &[serde_json::Value]) -> String {
         }
     }
     if written.is_empty() && restored.is_empty() {
-        return format!("{base}{owed}");
+        return format!("{base}{after}{owed}");
     }
     let list = |v: &[String]| {
         v.iter()
@@ -949,6 +1183,7 @@ pub fn settled_first(feedback: &str, log: &[serde_json::Value]) -> String {
             list(&restored)
         ));
     }
+    out.push_str(after);
     out.push_str(owed);
     out
 }
@@ -981,20 +1216,36 @@ mod tests {
     /// same run; any other stop starts the ticket over as before.
     #[test]
     fn a_retry_counts_the_fix_loop_afresh_and_keeps_what_was_learned() {
-        let u = retry_red_ci_update();
-        let removes = &u[u.find(" REMOVE ").expect("removes") + 8..];
-        for field in ["ci_end", "last_error_sig", "ci_test_fixes"] {
-            assert!(removes.split(", ").any(|f| f == field), "{field}: {u}");
+        let round = Round::start(Kind::CiFix, 1, "abc", "Fix CI.", true, now());
+        for held in [None, Some(&round)] {
+            let u = retry_ci_fix("r1", "t", held);
+            for field in RETRY_RED_CI_REMOVES {
+                assert!(u.remove.contains(&field), "{field}: {u:?}");
+            }
+            for (field, starts) in [
+                ("auto_fix_pushes", n(0)),
+                ("stall_count", n(0)),
+                ("last_fix_noop", AttributeValue::Bool(false)),
+                (RETRY_RED_CI_FIELD, s("t")),
+            ] {
+                assert!(u.set.contains(&(field, starts)), "{field}: {u:?}");
+            }
+            assert_eq!(u.remove.contains(&INCOMPLETE_FIELD), held.is_some());
+            assert_eq!(u.set.iter().any(|(k, _)| *k == FIELD), held.is_some());
+            // What the earlier fixes learned is never touched.
+            let names = u.names();
+            assert!(!names.iter().any(|(_, field)| field == "ci_held_fix"));
+            // The table refuses a name or a value the expression doesn't use.
+            let said = format!("{} ", u.expression().replace(',', " "));
+            let values = u.values();
+            for used in names
+                .iter()
+                .map(|(k, _)| k)
+                .chain(values.iter().map(|(k, _)| k))
+            {
+                assert!(said.contains(&format!("{used} ")), "{used}: {said}");
+            }
         }
-        for counted in [
-            "auto_fix_pushes = :zero",
-            "stall_count = :zero",
-            "last_fix_noop = :no",
-        ] {
-            assert!(u.contains(counted), "{counted}: {u}");
-        }
-        // What the earlier fixes learned is never removed.
-        assert!(!u.contains("ci_held_fix"), "{u}");
     }
 
     #[test]
@@ -1022,6 +1273,26 @@ mod tests {
         assert!(may_resume_kept("completed", 7, &left));
         let resumed = kept.resume_round(now).expect("a round");
         assert_eq!(resumed.wip_branch, "coderhelm-wip/feat/cart");
+    }
+
+    /// Whoever takes up a round's work answers what the round was asked.
+    #[test]
+    fn a_round_keeps_which_requests_it_answers() {
+        let mut round = Round::start(Kind::Feedback, 1, "abc", "Say it shorter.", false, now());
+        round.wip_branch = wip_branch("feat/cart");
+        round.asked = vec!["review-comment-31".into(), "said-t-0".into()];
+        let back = Round::from_attr(&round.parked(true).to_attr()).unwrap();
+        assert_eq!(back.asked, round.asked);
+        assert_eq!(back.comments, None);
+        round.comments = Some(Vec::new());
+        let back = Round::from_attr(&round.to_attr()).unwrap();
+        assert_eq!(back.comments, round.comments);
+        let left = Incomplete::of(&back, "out of time", "t");
+        let left = Incomplete::from_attr(&left.to_attr()).unwrap();
+        assert_eq!(left.asked, round.asked);
+        assert_eq!(left.resume_round(now()).unwrap().asked, round.asked);
+        let work = crate::held_work::Outstanding::from_incomplete(&left).unwrap();
+        assert_eq!(work.asked, round.asked);
     }
 
     use super::*;
@@ -1056,6 +1327,39 @@ mod tests {
             BUDGET_SECS as i64
         );
         assert_eq!(again.base_sha, "abc");
+    }
+
+    /// What a comment's round took up is known to whoever takes that one up.
+    #[test]
+    fn a_round_hands_on_what_it_took_up() {
+        let mut planned = Round::start(Kind::PlannedWork, 2, "", "Build it.", false, now());
+        planned.stalled = 1;
+        let tried = Tried {
+            number: 2,
+            stalled: 1,
+        };
+        let left = Incomplete::of(&planned, "out of time", "t");
+        let left = Incomplete::from_attr(&left.to_attr()).unwrap();
+        assert_eq!(left.hands_on(), planned.hands_on());
+        assert_eq!(left.hands_on().planned, Some(tried));
+
+        let mut round = Round::start(Kind::Feedback, 0, "", "Say it shorter.", false, now());
+        assert_eq!(round.hands_on(), TookUp::default());
+        round.took_up = left.hands_on();
+        let back = Round::from_attr(&round.parked(true).to_attr()).unwrap();
+        assert_eq!(back.hands_on(), round.took_up);
+        let mut left = Incomplete::of(&back, "out of time", "t");
+        left.kind = Some(Kind::SecurityFix);
+        let left = Incomplete::from_attr(&left.to_attr()).unwrap();
+        let both = TookUp {
+            security: true,
+            planned: Some(tried),
+        };
+        assert_eq!(left.hands_on(), both);
+        // A record from before this was kept.
+        let old = HashMap::from([("kind".to_string(), s("feedback"))]);
+        let old = Round::from_attr(&AttributeValue::M(old)).unwrap();
+        assert_eq!(old.took_up, TookUp::default());
     }
 
     #[test]
@@ -1276,6 +1580,58 @@ mod tests {
                 k.label()
             );
         }
+    }
+
+    #[test]
+    fn what_stands_after_the_logs_is_never_cut_with_them() {
+        let logs = "log line\n".repeat(MAX_FEEDBACK_CHARS);
+        let said = "\n\nPR review comments:\nKeep the total's name.";
+        let fb = format!("Fix CI.{}{said}", logs_part(&logs));
+        let fb = with_section(
+            &fb,
+            HELD_HEADING,
+            &format!("{HELD_HEADING}`npm test` failed"),
+        );
+        let kept = cut_feedback(&fb);
+        assert!(kept.len() <= MAX_FEEDBACK_CHARS, "{}", kept.len());
+        assert!(kept.contains("log line"));
+        assert!(kept.ends_with("name.\n\n## What held this fix\n`npm test` failed"));
+        assert_eq!(cut_feedback(&kept), kept);
+        let (before, after) = without_logs(&kept);
+        assert_eq!(before, "Fix CI.");
+        assert!(after.starts_with(said) && !after.contains("log line"));
+        // A round parked by an earlier version has no end after its logs.
+        let old = format!("Fix CI.{LOGS_START}{logs}{TRIED_HEADING}- Push 1: a guess");
+        assert_eq!(
+            without_logs(&old),
+            ("Fix CI.", &*format!("{TRIED_HEADING}- Push 1: a guess"))
+        );
+        // Logs that say they end there end only at their own end.
+        let sly = logs_part(&format!("a{LOGS_END}b"));
+        assert_eq!(without_logs(&sly), ("", ""));
+    }
+
+    #[test]
+    fn a_section_written_anew_leaves_the_others() {
+        let section = |h: &str, text: &str| format!("{h}{text}");
+        let mut fb = "Fix CI.".to_string();
+        for (h, text) in [(HELD_HEADING, "red"), (TRIED_HEADING, "push 1")] {
+            fb = with_section(&fb, h, &section(h, text));
+        }
+        let fb = with_note(&fb, "Only CI runs this check.");
+        let fb = with_section(&fb, OWED_HEADING, &section(OWED_HEADING, "npm test"));
+        let anew = with_section(&fb, HELD_HEADING, &section(HELD_HEADING, "still red"));
+        for kept in ["Only CI runs", "push 1", "npm test", "still red"] {
+            assert!(anew.contains(kept), "{kept}: {anew}");
+        }
+        assert_eq!(anew.matches("What held this fix").count(), 1);
+        let step = vec![serde_json::json!({"role": "assistant", "content": [
+            {"type": "tool_use", "name": "write_file", "input": {"path": "src/a.ts"}}]})];
+        let twice = settled_first(&settled_first(&anew, &step), &step);
+        for kept in ["push 1", "npm test", "still red", "`src/a.ts`"] {
+            assert_eq!(twice.matches(kept).count(), 1, "{kept}: {twice}");
+        }
+        assert!(!with_section(&anew, HELD_HEADING, "").contains("still red"));
     }
 
     #[test]

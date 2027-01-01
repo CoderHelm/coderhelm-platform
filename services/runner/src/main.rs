@@ -8,6 +8,11 @@ fn main() {
         eprintln!("CoderHelm runs need WSL2 on Windows. Run: wsl --install, then the same command inside WSL.");
         std::process::exit(1);
     }
+    // Before anything else: a question about a command never runs it.
+    if let Some(words) = cli::help_asked(cmd, rest) {
+        print!("{words}");
+        return;
+    }
     if preflight::is_root()
         && !matches!(cmd, "help" | "--help" | "-h" | "completion" | "__complete")
     {
@@ -25,6 +30,13 @@ fn main() {
     if wide != path {
         std::env::set_var("PATH", &wide);
     }
+    if !matches!(
+        cmd,
+        "daemon" | "mcp" | "completion" | "__complete" | "__renew"
+    ) {
+        coderhelm_runner::window::note_terminal();
+    }
+    coderhelm_runner::renew::apart();
     let code = match cmd {
         "" => coderhelm_runner::repos_cli::bare(),
         "setup" => cli::setup(rest),
@@ -41,6 +53,10 @@ fn main() {
         "pause" => cli::pause(true),
         "resume" => cli::pause(false),
         "start" => cli::start(rest),
+        // What a window the run page opened runs.
+        "takeover" if rest.len() == 1 && rest[0] == "--asked" => {
+            coderhelm_runner::window::cmd_asked()
+        }
         "takeover" => coderhelm_runner::handover::cmd_takeover(rest),
         "giveback" | "give-back" => coderhelm_runner::handover::cmd_giveback(rest),
         "move" => coderhelm_runner::moves::cmd_move(rest),
@@ -53,16 +69,18 @@ fn main() {
         },
         "runs" => coderhelm_runner::steer_cli::cmd_runs(rest),
         "say" => coderhelm_runner::steer_cli::cmd_say(rest),
+        "talk" => coderhelm_runner::talk::cmd_talk(rest),
         "cancel" => coderhelm_runner::steer_cli::cmd_cancel(rest),
         "interrupt" => coderhelm_runner::steer_cli::cmd_interrupt(rest),
         "continue" => coderhelm_runner::steer_cli::cmd_continue(rest),
         "retry" => coderhelm_runner::steer_cli::cmd_retry(rest),
         "show" => coderhelm_runner::one::cmd_show(rest),
+        "answer" => coderhelm_runner::one::cmd_answer(rest),
         "wait" => coderhelm_runner::one::cmd_wait(rest),
         "diff" => coderhelm_runner::steer_cli::cmd_diff(rest),
         "stop" => coderhelm_runner::steer_cli::cmd_stop(rest),
         "attach" => coderhelm_runner::steer_cli::cmd_attach(rest),
-        "asks" => asks::list_cmd(),
+        "asks" => asks::list_cmd(rest),
         "allow" => asks::allow_cmd(rest),
         "watch" => runs::cmd_watch(rest),
         "diagnose" | "doctor" | "report" => cli::diagnose(rest),
@@ -75,7 +93,11 @@ fn main() {
         "data" => cli::data(rest),
         "project" | "projects" => coderhelm_runner::project_cli::run(rest),
         "safe" => cli::safe(rest),
+        coderhelm_runner::renew::COMMAND => coderhelm_runner::renew::cmd(rest),
         "daemon" => daemon::daemon(rest.iter().any(|a| a == "--once")),
+        "tickets" => coderhelm_runner::own_tickets::cmd(rest),
+        "claude-tools" => coderhelm_runner::my_mcp::cmd(rest),
+        "mcp" if rest.iter().any(|a| a == "--mine") => coderhelm_runner::my_mcp::serve(),
         "mcp" => {
             let get = |n: &str| {
                 rest.iter()

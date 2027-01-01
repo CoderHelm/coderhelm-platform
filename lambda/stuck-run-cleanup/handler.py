@@ -62,6 +62,8 @@ SWEPT_STATUSES = ("running", "awaiting_ci")
 # Runs waiting on a person. Mirrors services/common/src/run_wait.rs (a test
 # there reads these lines).
 NEEDS_INPUT = "needs_input"
+COMPLETED = "completed"
+FAILED = "failed"
 WAITING_ON_FIELD = "waiting_on"
 REMINDED_FIELD = "wait_reminded_at"
 WAIT_REMIND_AFTER_HOURS = 24
@@ -485,6 +487,58 @@ def round_in_budget(run, now):
     return now < deadline + timedelta(seconds=ROUND_SWEEP_GRACE_SECONDS)
 
 
+def round_is_dead(run, now):
+    """True when a round that has a branch for its work can't go on by
+    itself: it is past its budget, or it was parked and nothing came for it
+    in as long as a step may be queued. While a round of the run is with a
+    machine it never is, however long that machine sleeps or stays offline:
+    only the worker's local-run check ends that wait."""
+    if run.get("executor") == "local" and (run.get("local_state") or "") not in LOCAL_OVER_STATES:
+        return False
+    rnd = run.get(ROUND_FIELD) or {}
+    if not isinstance(rnd, dict) or not rnd.get("wip_branch") or round_in_budget(run, now):
+        return False
+    moved = max(
+        (t for t in map(_parse_time, (rnd.get("started_at"), run.get("updated_at"))) if t),
+        default=None,
+    )
+    quiet = timedelta(hours=MAX_STEP_QUEUED_HOURS)
+    if moved is None or (rnd.get("state") == "pending" and now < moved + quiet):
+        return False
+    return _epoch(run.get("writer_until")) < int(now.timestamp())
+
+
+def leave_dead_round(runs_table, run, now):
+    """A fix waits for a round that can't go on by itself, on a run that has
+    ended: the run says that the round didn't finish, with the branch its work
+    is on, and its page offers Retry. Before that nothing would ever clear the
+    round, and the fix waited for good."""
+    waits = run.get("local_follow_next") or "[]"
+    if waits == "[]" or run.get(INCOMPLETE_FIELD) or not round_is_dead(run, now):
+        return
+    try:
+        runs_table.update_item(
+            Key={"team_id": run["team_id"], "run_id": run["run_id"]},
+            UpdateExpression="SET #inc = :inc REMOVE #round",
+            ConditionExpression="#s = :status AND #round = :round AND attribute_not_exists(#inc) "
+            "AND (attribute_not_exists(writer_until) OR writer_until < :secs)",
+            ExpressionAttributeNames={
+                "#s": "status", "#inc": INCOMPLETE_FIELD, "#round": ROUND_FIELD,
+            },
+            ExpressionAttributeValues={
+                ":inc": incomplete_record(run, last_known_pass(run), now.isoformat()),
+                ":status": run["status"],
+                ":round": run[ROUND_FIELD],
+                ":secs": int(now.timestamp()),
+            },
+        )
+        logger.warning(f"Run {run['run_id']}: its last round can't go on; left to Retry")
+    except _db().meta.client.exceptions.ConditionalCheckFailedException:
+        logger.info(f"Run {run['run_id']}: its round moved on")
+    except Exception as e:
+        logger.error(f"Run {run['run_id']}: its dead round stays: {e}")
+
+
 def step_queued(run, now):
     """True while the run's next step is queued and hasn't started yet.
 
@@ -530,13 +584,60 @@ LOCAL_WAITING_STATES = (
     "checking",
     "limit",
     "needs_answer",
+    "interrupted",
+    "held_files",
 )
 # Past its fallback time or lease, the worker's check is given this long to
 # move the run before the sweep treats it as stuck.
 LOCAL_GRACE_SECONDS = 30 * 60
-# A run waiting on a person's answer or their Claude plan's reset is left
-# for at most this long without moving.
+# A run that waits for a person with no time for the cloud to take it is left
+# for at most this long without moving (PERSON_WAIT_SECS in
+# services/common/src/local_runs/store.rs: a test there reads this file).
 LOCAL_PERSON_WAIT_HOURS = 72
+
+
+# Set on a run this sweep ends after such a wait (`RunRecord::wait_ended`).
+WAIT_ENDED_FIELD = "local_wait_ended"
+# No machine has a round of the run any more.
+LOCAL_OVER_STATES = ("", "pushed", "moved_to_cloud")
+LOCAL_PERSON_STATES = ("limit", "needs_answer", "awaiting_start", "held_files")
+
+
+def person_wait_ending(run):
+    """Why a run ends that waited for its person as long as it may, and where
+    its work is, or None. Its Retry goes on with the same run
+    (`retry_wait` in services/gateway/src/routes/api.rs)."""
+    if run.get("executor") != "local" or _epoch(run.get("lease_until")):
+        return None
+    state = run.get("local_state") or ""
+    updated = _parse_time(run.get("updated_at") or run.get("created_at"))
+    if updated is None or _epoch(run.get("local_fallback_at")) and state != "held_files":
+        return None
+    waited = f"This run waited {LOCAL_PERSON_WAIT_HOURS // 24} days for someone to"
+    if state == "held_files":
+        return (
+            f"{waited} keep or drop its files, and nobody did. Nothing was removed: its work "
+            "is kept, and Retry asks about the files again."
+        )
+    if state in ("queued", "offered"):
+        # Somebody pressed Start, and the machine stayed away.
+        waited = f"This run waited {LOCAL_PERSON_WAIT_HOURS // 24} days for its machine to take it, and it never did."
+    elif state == "awaiting_start":
+        waited = f"{waited} start it again on its machine or in the cloud, and nobody did."
+    else:
+        return None
+    if run.get("local_round_kind") == "plan":
+        kept = "It was still planning, and Retry plans it in CoderHelm's cloud."
+    elif has_pull_request(run):
+        kept = "Nothing on its pull request was removed, and Retry does this round in CoderHelm's cloud."
+    elif run.get("local_checkpoint"):
+        kept = (
+            "Nothing was removed: the work it sent from the machine is kept, and Retry goes on "
+            "from it in CoderHelm's cloud."
+        )
+    else:
+        kept = "It had sent no work from the machine yet, and Retry goes on in CoderHelm's cloud."
+    return f"{waited} {kept}"
 
 
 def _epoch(value):
@@ -544,6 +645,233 @@ def _epoch(value):
         return int(value or 0)
     except (TypeError, ValueError):
         return 0
+
+
+# Finished work from a person's machine on its way to its branch: the landing
+# is kept on the run (`local_landing`) until it is done, and sent again when
+# nothing has worked on it for this long. A landing that is being worked on
+# renews its lease, and one sent twice lands once (`local_runs::landing`).
+LANDING_QUIET_SECONDS = 10 * 60
+LANDING_MAX_SENDS = 5
+# While somebody's comment waits for it, it is sent some more after that: this
+# long after the one before.
+LANDING_SLOW_SECONDS = [3600, 86400, 86400, 86400]
+
+
+def pending_landing(run):
+    """The kept landing of the run's current round, or None."""
+    # The cloud has the run and its work is still kept: it stopped on its way
+    # there.
+    moving = run.get("executor") == "cloud"
+    if not moving and run.get("executor") != "local":
+        return None
+    try:
+        landing = json.loads(run.get("local_landing") or "")
+    except ValueError:
+        return None
+    if not isinstance(landing, dict) or not landing.get("upload_key"):
+        return None
+    # Whoever moved the run on without it is done with it.
+    if run.get("local_landing_epoch") is None or _epoch(run["local_landing_epoch"]) != _epoch(
+        run.get("lease_epoch")
+    ):
+        return None
+    # An earlier round's work comes back when its machine didn't check it
+    # again (`cloud` says why).
+    this_round = _epoch(run.get("local_round")) == landing.get("round")
+    if not moving and not this_round and not landing.get("cloud"):
+        return None
+    return landing
+
+
+def land_again(runs_table, run, now):
+    """True while the run's finished work is still being landed; sends the
+    landing again when it went quiet. False once that was tried enough: the
+    run then ends as any stuck one, and its Retry lands the work. While a
+    comment waits for it, it is still sent now and then."""
+    landing = pending_landing(run)
+    if landing is None:
+        return False
+    if step_queued(run, now):
+        # The step that goes on from it waits in the queue, and takes the
+        # landing off the run when it starts.
+        return True
+    ts = int(now.timestamp())
+    last = max(_epoch(run.get("lease_until")), _epoch(run.get("local_landing_sent_at")))
+    if ts < last + LANDING_QUIET_SECONDS:
+        return True
+    if _epoch(run.get("local_landing_sends")) >= LANDING_MAX_SENDS or not TICKET_QUEUE_URL:
+        keep_trying(runs_table, run, landing, ts, last)
+        return False
+    send_landing(runs_table, run, landing, ts)
+    return True
+
+
+def send_landing(runs_table, run, landing, ts):
+    try:
+        runs_table.update_item(
+            Key={"team_id": run["team_id"], "run_id": run["run_id"]},
+            UpdateExpression="SET local_landing_sent_at = :now ADD local_landing_sends :one",
+            ConditionExpression="local_landing = :landing AND #s = :status",
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues={
+                ":now": ts,
+                ":one": 1,
+                ":landing": run["local_landing"],
+                ":status": run.get("status", ""),
+            },
+        )
+        _queue().send_message(
+            QueueUrl=TICKET_QUEUE_URL, MessageBody=json.dumps({**landing, "type": "LocalLand"})
+        )
+        logger.info(f"Run {run['run_id']}: its finished work is sent to land again")
+    except _db().meta.client.exceptions.ConditionalCheckFailedException:
+        logger.info(f"Run {run['run_id']}: its landing moved on")
+    except Exception as e:
+        logger.error(f"Landing of {run['run_id']} not sent again: {e}")
+
+
+def keep_trying(runs_table, run, landing, ts, last):
+    """Comments wait for work that isn't on its branch: it is sent again after
+    an hour, then a day apart, and the worker tells who wrote them
+    (`fix_route::tell_not_landed`). After that it needs a person."""
+    waits = run.get("local_follow_next") or "[]"
+    if waits == "[]" or not TICKET_QUEUE_URL:
+        return
+    slow = _epoch(run.get("local_landing_sends")) - LANDING_MAX_SENDS
+    over = slow >= len(LANDING_SLOW_SECONDS)
+    if not over and ts >= last + LANDING_SLOW_SECONDS[slow]:
+        send_landing(runs_table, run, landing, ts)
+        return
+    key = landing["upload_key"]
+    told = run.get("local_told_landing") or ""
+    if told == f"{key}#over" or (told == key and not over):
+        return
+    # A run that still counts as working has no button to name yet; and what
+    # nobody could be told in a day isn't asked for any more.
+    if run.get("status") == SWEPT_STATUSES[0] or ts >= last + 86400:
+        return
+    if not a_person_waits(waits):
+        return
+    try:
+        _send_given_back(run)
+    except Exception as e:
+        logger.error(f"Run {run['run_id']}: who waits for its work wasn't told: {e}")
+
+
+def a_person_waits(waits):
+    """Whether one of the kept messages is a person's comment: only they are
+    answered."""
+    try:
+        by = [(n.get("message") or {}).get("trigger_author") for n in json.loads(waits)]
+    except (ValueError, AttributeError, TypeError):
+        return False
+    return any(b and not b.endswith("[bot]") for b in by)
+
+
+def leave_to_retry(runs_table, run, now):
+    """A run that is completed or waits for a person, and whose finished
+    round never landed, says so: its page then offers Retry, which lands the
+    work."""
+    if run.get(INCOMPLETE_FIELD):
+        return
+    try:
+        runs_table.update_item(
+            Key={"team_id": run["team_id"], "run_id": run["run_id"]},
+            UpdateExpression="SET #inc = :inc",
+            ConditionExpression="#s = :status AND local_landing = :landing",
+            ExpressionAttributeNames={"#s": "status", "#inc": INCOMPLETE_FIELD},
+            ExpressionAttributeValues={
+                ":inc": incomplete_record(run, last_known_pass(run), now.isoformat()),
+                ":status": run["status"],
+                ":landing": run["local_landing"],
+            },
+        )
+        logger.warning(f"Run {run['run_id']}: its finished round never landed; left to Retry")
+    except _db().meta.client.exceptions.ConditionalCheckFailedException:
+        logger.info(f"Run {run['run_id']}: its landing moved on")
+    except Exception as e:
+        logger.error(f"Run {run['run_id']} not marked for Retry: {e}")
+
+
+# A run its person gave back with their work on its branch: the branch is
+# kept on the run (`local_given_branch`, services/common/src/local_runs/given.rs)
+# until the worker went on from it. The message that starts it is sent again
+# when nothing happened for this long; one sent twice starts the run once.
+GIVEN_QUIET_SECONDS = 10 * 60
+GIVEN_MAX_SENDS = 36
+
+
+def _send_given_back(run):
+    _queue().send_message(
+        QueueUrl=TICKET_QUEUE_URL,
+        MessageBody=json.dumps(
+            {
+                "type": "LocalTick",
+                "team_id": run["team_id"],
+                "run_id": run["run_id"],
+                "round": _epoch(run.get("local_round")),
+                "tick": {"what": "given_back"},
+            }
+        ),
+    )
+
+
+def release_waiting(run):
+    """A given-back run was ended here: the worker looks at what was said
+    while its person had it."""
+    if not run.get("local_given_branch") or not TICKET_QUEUE_URL:
+        return
+    try:
+        _send_given_back(run)
+    except Exception as e:
+        logger.error(f"Run {run['run_id']}: what waited for it wasn't sent: {e}")
+
+
+def given_back_again(runs_table, run, now):
+    """True while a given-back run still has to go on from its branch: the
+    sweep sends it again and never ends it. False when there is no such
+    branch, or once it was sent often enough."""
+    branch = run.get("local_given_branch") or ""
+    if not branch or run.get("status") not in SWEPT_STATUSES or run.get("local_state") == "taken_over":
+        return False
+    if step_queued(run, now):
+        # Its next step waits in the queue.
+        return True
+    ts = int(now.timestamp())
+    if ts < _epoch(run.get("local_given_sent_at")) + GIVEN_QUIET_SECONDS:
+        return True
+    if _epoch(run.get("local_given_sends")) >= GIVEN_MAX_SENDS or not TICKET_QUEUE_URL:
+        return False
+    try:
+        runs_table.update_item(
+            Key={"team_id": run["team_id"], "run_id": run["run_id"]},
+            UpdateExpression="SET local_given_sent_at = :now ADD local_given_sends :one",
+            ConditionExpression="local_given_branch = :branch AND #s = :status",
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues={
+                ":now": ts, ":one": 1, ":branch": branch, ":status": run["status"],
+            },
+        )
+        _send_given_back(run)
+        logger.info(f"Run {run['run_id']}: given back, and told to go on again")
+    except _db().meta.client.exceptions.ConditionalCheckFailedException:
+        logger.info(f"Run {run['run_id']}: it went on from its branch")
+    except Exception as e:
+        logger.error(f"Given-back run {run['run_id']} not sent again: {e}")
+    return True
+
+
+def given_back_ending(run):
+    """Why a given-back run that never went on ends, with where the work is.
+    Empty for any other run."""
+    branch = run.get("local_given_branch") or ""
+    if not branch or run.get("local_state") == "taken_over":
+        return ""
+    return (
+        f"CoderHelm couldn't go on after you gave this run back. Your work is on `{branch}`; "
+        "nothing was removed."
+    )
 
 
 def local_wait(run, now):
@@ -560,7 +888,8 @@ def local_wait(run, now):
         return True
     if _epoch(run.get("local_fallback_at")) + LOCAL_GRACE_SECONDS >= ts:
         return True
-    if state in ("limit", "needs_answer", "awaiting_start"):
+    untimed = state in ("queued", "offered") and not _epoch(run.get("local_fallback_at"))
+    if untimed or state in LOCAL_PERSON_STATES:
         updated = _parse_time(run.get("updated_at") or run.get("created_at"))
         return updated is not None and now < updated + timedelta(hours=LOCAL_PERSON_WAIT_HOURS)
     return False
@@ -689,16 +1018,25 @@ def incomplete_reason(kind, pass_name):
     return f"the {label} stopped{where} without reporting back (time limit)"
 
 
+def refused_ending(run):
+    """Why a run ends whose machine sent work that CoderHelm refused, or None."""
+    if run.get("executor") != "local" or run.get("local_state") != "refused":
+        return None
+    return "CoderHelm refused the work its machine sent, and nothing of it was pushed"
+
+
 def incomplete_record(run, pass_name, now_iso):
-    """The `round_incomplete` map for a stuck run whose pull request is open."""
-    rnd = run.get(ROUND_FIELD) or {}
+    """The `round_incomplete` map for a stuck run whose pull request is open.
+    A run without a round on it was resuming the unfinished one it already
+    names: what that one was asked, and its work, stay with it."""
+    rnd = run.get(ROUND_FIELD) or run.get(INCOMPLETE_FIELD) or {}
     if not isinstance(rnd, dict):
         rnd = {}
-    kind = round_kind(run, pass_name)
+    kind = round_kind({ROUND_FIELD: rnd}, pass_name)
     return {
         "kind": kind,
         "number": rnd.get("number", 0),
-        "reason": incomplete_reason(kind, pass_name),
+        "reason": refused_ending(run) or incomplete_reason(kind, pass_name),
         "pushed": [],
         "files": [],
         "at": now_iso,
@@ -707,11 +1045,15 @@ def incomplete_record(run, pass_name, now_iso):
         # The round's work so far stays on its WIP branch, never the PR's.
         "wip_branch": rnd.get("wip_branch", ""),
         "base_sha": rnd.get("base_sha", ""),
+        "held": bool(rnd.get("held")),
+        "asked": rnd.get("asked") or [],
+        "stalled": rnd.get("stalled", 0),
+        "took_up": rnd.get("took_up", ""),
     }
 
 
 def status_line(reason):
-    return f"Pull request open; the last fix round didn't finish: {reason}."
+    return f"Pull request open; the last fix round didn't finish: {reason.rstrip('.')}."
 
 
 def _checkpoint_pass(team_id, run_id):
@@ -764,6 +1106,7 @@ def _hand_off_over_ceiling(runs_table, run, code, what, now):
             ExpressionAttributeValues=values,
             ConditionExpression="#s = :orig",
         )
+        release_waiting(run)
         return True
     except _db().meta.client.exceptions.ConditionalCheckFailedException:
         logger.info(f"Run {run_id} already resolved (race condition)")
@@ -811,18 +1154,30 @@ def handler(event, context):
     over_count = 0
     waiting = {"named": 0, "explained": 0, "reminded": 0, "defaulted": 0}
     scan_kwargs = {
-        "FilterExpression": "#s = :running OR #s = :awaiting OR #s = :ni",
+        # A fix round lands on a run that is completed otherwise, and a
+        # comment can wait for the finished work of one that failed. A fix
+        # can also wait for a round that will never go on.
+        "FilterExpression": "#s = :running OR #s = :awaiting OR #s = :ni "
+        "OR ((#s = :done OR #s = :failed) AND (local_landing > :none "
+        "OR (attribute_exists(#round) AND local_follow_next > :none)))",
         "ExpressionAttributeNames": {"#s": "status"},
         "ExpressionAttributeValues": {
             ":running": SWEPT_STATUSES[0],
             ":awaiting": SWEPT_STATUSES[1],
             ":ni": NEEDS_INPUT,
+            ":done": COMPLETED,
+            ":failed": FAILED,
+            ":none": "",
         },
         "ProjectionExpression": (
             "team_id, run_id, created_at, updated_at, title, current_pass, pass_history, #s, "
             "step_queued_at, plan_owed, ceil_passes, ceil_continuations, ceil_worked_secs, ceil_spend_usd, ceil_tokens, tokens_in, tokens_out, ceil_day, ceil_day_tokens, ceil_limit_run, ceil_limit_day, "
             "#round, pr_number, pr_url, error_message, #q, #w, #r, #oc, #notes, "
             "executor, local_state, lease_until, local_fallback_at, "
+            "local_round, local_round_kind, local_landing, local_landing_sends, local_landing_sent_at, "
+            "local_landing_epoch, lease_epoch, round_incomplete, "
+            "local_follow_next, local_told_landing, writer_until, "
+            "local_checkpoint, local_given_branch, local_given_sent_at, local_given_sends, "
             + ", ".join(WAIT_FIELDS)
         ),
     }
@@ -838,12 +1193,37 @@ def handler(event, context):
         for item in resp.get("Items", []):
             updated = item.get("updated_at", item.get("created_at", ""))
             status = item.get("status", "")
+            if status == COMPLETED:
+                # Only its finished work is looked at: sent again, or Retry
+                # lands it.
+                if pending_landing(item) and not land_again(runs_table, item, now):
+                    leave_to_retry(runs_table, item, now)
+                elif not pending_landing(item):
+                    leave_dead_round(runs_table, item, now)
+                continue
+            if status == FAILED:
+                # Its page offers Retry, which lands the work. While somebody's
+                # comment waits for that work, it is still sent.
+                if (item.get("local_follow_next") or "[]") != "[]":
+                    if not land_again(runs_table, item, now) and not pending_landing(item):
+                        leave_dead_round(runs_table, item, now)
+                continue
+            if status == NEEDS_INPUT and pending_landing(item):
+                if land_again(runs_table, item, now):
+                    continue
+                leave_to_retry(runs_table, item, now)
+                # Its person is still reminded, but a question's default
+                # would start work in the place of the finished work.
+                item = {k: v for k, v in item.items() if k != "ask_deadline"}
             if status == NEEDS_INPUT:
                 # Waiting on a person: never failed or completed here, only
                 # named when it names nothing, and reminded once.
                 done = settle_waiting(runs_table, item, now)
                 if done:
                     waiting[done] += 1
+                continue
+            if item.get("local_state") == "taken_over":
+                # Its person has it, for as long as they need.
                 continue
             cutoff = running_cutoff if status == "running" else awaiting_cutoff
             # First, whatever else is true of the run: its ceiling isn't a
@@ -852,6 +1232,12 @@ def handler(event, context):
             if over:
                 if _hand_off_over_ceiling(runs_table, item, over[0], over[1], now):
                     over_count += 1
+                continue
+            if land_again(runs_table, item, now):
+                # Its finished work is on its way to its branch.
+                continue
+            if given_back_again(runs_table, item, now):
+                # Its person's work is on its branch, and it goes on from there.
                 continue
             if local_wait(item, now):
                 # A person's machine has it, or it waits for one: the
@@ -904,6 +1290,7 @@ def handler(event, context):
             f"(last updated: {run.get('updated_at', 'N/A')})"
         )
 
+        waited = person_wait_ending(run)
         names = {"#s": "status"}
         values = {":now": datetime.now(timezone.utc).isoformat(), ":orig": orig_status}
         # A stuck "running" run is a hard failure, unless its pull request is
@@ -913,6 +1300,8 @@ def handler(event, context):
         if orig_status == "running" and has_pull_request(run):
             now_iso = datetime.now(timezone.utc).isoformat()
             record = incomplete_record(run, pass_name, now_iso)
+            if waited:
+                record["reason"] = waited
             names["#round"] = ROUND_FIELD
             names["#inc"] = INCOMPLETE_FIELD
             update = (
@@ -943,10 +1332,27 @@ def handler(event, context):
                     ":run_ending": run_ending(
                         "done", "pr", "completed", f"pull request {run.get('pr_url') or run.get('pr_number')}"
                     ),
-                    ":err": "CI did not conclude within 26h — finalized for human review (auto-cleanup)",
+                    ":err": given_back_ending(run)
+                    or waited
+                    or refused_ending(run)
+                    or "CI did not conclude within 26h — finalized for human review (auto-cleanup)",
                 }
             )
+            dead = round_is_dead(run, now)
+            if dead:
+                names["#round"] = ROUND_FIELD
+            if pending_landing(run) or waited or dead:
+                # Its finished fix round never landed, or nobody went on with
+                # it: Retry does.
+                names["#inc"] = INCOMPLETE_FIELD
+                update += ", #inc = :inc"
+                values[":inc"] = incomplete_record(run, pass_name, values[":now"])
+                if waited:
+                    values[":inc"]["reason"] = waited
+            if dead:
+                update += " REMOVE #round"
         else:
+            why = given_back_ending(run) or waited or refused_ending(run) or failure_message(pass_name)
             update = (
                 "SET #s = :new, status_run_id = :sri, run_ending = :run_ending, "
                 "error_message = :err, failed_pass = :pass, updated_at = :now"
@@ -956,12 +1362,32 @@ def handler(event, context):
                     ":new": "failed",
                     ":sri": f"failed#{run_id}",
                     ":run_ending": run_ending(
-                        "stopped", "error:transient", "failed", failure_message(pass_name)
+                        "stopped", "error:transient", "failed", why
                     ),
-                    ":err": failure_message(pass_name),
+                    ":err": why,
                     ":pass": pass_name or BEFORE_FIRST_PASS,
                 }
             )
+
+        if waited:
+            # Retry goes on with this run, and no machine is offered it.
+            head, removed, tail = update.partition(" REMOVE ")
+            update = f"{head}, {WAIT_ENDED_FIELD} = :now{removed}{tail}"
+
+        # Only while it is as it was read: it may have finished, or its person
+        # or a machine may have gone on with it since.
+        still = ["#s = :orig"]
+        # A round that has just begun, or any other step, moves `updated_at`.
+        for field, name in (
+            ("local_state", ":was_state"),
+            ("lease_epoch", ":was_epoch"),
+            ("updated_at", ":was"),
+        ):
+            if run.get(field) is None:
+                still.append(f"attribute_not_exists({field})")
+            else:
+                still.append(f"{field} = {name}")
+                values[name] = run[field]
 
         try:
             runs_table.update_item(
@@ -969,11 +1395,10 @@ def handler(event, context):
                 UpdateExpression=update,
                 ExpressionAttributeNames=names,
                 ExpressionAttributeValues=values,
-                # Only update if still in the original stuck state (avoid racing
-                # with normal completion).
-                ConditionExpression="#s = :orig",
+                ConditionExpression=" AND ".join(still),
             )
             failed_count += 1
+            release_waiting(run)
         except _db().meta.client.exceptions.ConditionalCheckFailedException:
             logger.info(f"Run {run_id} already resolved (race condition)")
         except Exception as e:

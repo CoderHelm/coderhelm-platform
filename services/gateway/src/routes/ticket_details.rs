@@ -365,10 +365,10 @@ pub async fn gather(state: &Arc<AppState>, team: &str, key: &str) -> Read {
     match jira.app.as_ref() {
         Some(app) => {
             read.site = app.site.clone();
-            let http = common::mcp_remote::http::GuardedHttps;
+            let http = super::team_jira::http_for(team);
             let keys = [key.to_string()];
             let (asked, board, runs, repos) = tokio::join!(
-                super::chat_work_tickets::ask_jira(&http, app, &keys, None),
+                super::chat_work_tickets::ask_jira(&*http, app, &keys, None),
                 board_issue(state, team, app, key),
                 runs,
                 repos

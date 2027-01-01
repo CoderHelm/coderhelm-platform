@@ -304,6 +304,10 @@ const TRANSIENT_MARKS: &[&str] = &[
 /// carries them (`hybrid::client::CallError` writes its code in brackets).
 const OUTAGE_CODES: &[&str] = &["(broker_unavailable)", "(broker_unreachable)"];
 
+/// After the name of a branch whose commits a run goes on from, when GitHub
+/// doesn't have it any more (the worker's `kept_work`).
+pub const WORK_GONE: &str = "which has the work this run goes on from, isn't on GitHub any more";
+
 /// Reads an error (its text with its causes, `run_fail::error_text`).
 pub fn classify(text: &str) -> Classified {
     let raw = text.trim();
@@ -334,6 +338,12 @@ pub fn classify(text: &str) -> Classified {
             plain: format!("{}{detail}", crate::push_gate::outgoing::STOP_LEAD),
             signature: signature(raw, None),
         };
+    }
+
+    // The person's commits the run builds on are gone: only they can put
+    // them back, and nothing is planned without them.
+    if raw.contains(WORK_GONE) {
+        return mk(Kind::NeedsPerson, None, Some(HumanOnly::PersonAction));
     }
 
     // The team's monthly token limit refused a model call, in either
@@ -1093,6 +1103,8 @@ fn needs_person(c: &Classified) -> NeedsYou {
     // A push the gate stopped for a secret: the person checks the line.
     let action = if crate::push_gate::outgoing::stopped_in(&c.plain).is_some() {
         crate::push_gate::outgoing::stop_action()
+    } else if c.plain.contains(WORK_GONE) {
+        "Push the branch again, then press Retry on the run in CoderHelm".to_string()
     } else {
         person_action_for(why, &c.plain)
     };

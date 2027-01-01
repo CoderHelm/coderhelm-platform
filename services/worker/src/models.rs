@@ -333,6 +333,7 @@ mod tests {
             first_attempt_ms: 0,
             resume_from: None,
             retry_of_run: false,
+            plan_yes: None,
             model_retries: 0,
             ticket_type: None,
             ticket_update_note: None,
@@ -341,6 +342,7 @@ mod tests {
             team_instructions: String::new(),
             coder_learning: String::new(),
             person_direction: None,
+            words: Vec::new(),
             answers: Vec::new(),
             related: Vec::new(),
             new_run_id: None,
@@ -357,6 +359,7 @@ mod tests {
             // A new run: the one step settles who it is for.
             route_from: None,
             started_by: None,
+            recorded: false,
             origin: None,
         });
         let json = serde_json::to_string(&msg).unwrap();
@@ -383,6 +386,8 @@ mod tests {
                 comment_id: None,
                 node_id: None,
                 is_context: false,
+                at: String::new(),
+                author_type: String::new(),
             }],
             trigger_author: "alice".into(),
             defer_count: 2,
@@ -390,6 +395,11 @@ mod tests {
             security_ticket: String::new(),
             round_attempt: 1,
             checks_only: String::new(),
+            checks_found: String::new(),
+            checks_open: Default::default(),
+            description_asks: Default::default(),
+            asked: vec![],
+            said: vec![],
         });
         let json = serde_json::to_string(&msg).unwrap();
         let parsed: WorkerMessage = serde_json::from_str(&json).unwrap();

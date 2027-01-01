@@ -145,6 +145,7 @@ pub fn event(v: &Value, bot_user: &str) -> Option<What> {
             platform: Platform::Slack,
             app,
             workspace,
+            at: v["event_time"].as_i64(),
         });
     }
     if kind == "tokens_revoked" {
@@ -153,6 +154,7 @@ pub fn event(v: &Value, bot_user: &str) -> Option<What> {
             platform: Platform::Slack,
             app,
             workspace,
+            at: v["event_time"].as_i64(),
         });
     }
     if !e["bot_id"].is_null() || !e["edited"].is_null() {
@@ -569,6 +571,23 @@ mod tests {
         assert!(!gone(
             json!({"type":"tokens_revoked","tokens":{"oauth":["U1"],"bot":[]}})
         ));
+    }
+
+    #[test]
+    fn a_removed_app_says_when_if_slack_did() {
+        let mut v = envelope(json!({"type":"app_uninstalled"}));
+        let at = |v: &Value| match event(v, "UBOT") {
+            Some(What::Gone { at, .. }) => at,
+            _ => panic!("not read"),
+        };
+        v["event_time"] = json!(1_700_000_000);
+        assert_eq!(at(&v), Some(1_700_000_000));
+        v.as_object_mut().unwrap().remove("event_time");
+        assert_eq!(at(&v), None);
+        // One queued before it carried a time.
+        let old = json!({"kind":"gone","platform":"slack","app":"A1","workspace":"T1"});
+        let old: What = serde_json::from_value(old).unwrap();
+        assert!(matches!(old, What::Gone { at: None, .. }));
     }
 
     #[test]

@@ -534,7 +534,15 @@ pub(crate) async fn finish(run: Run<'_>, plan: &super::plan::PlanResult, usage: 
 
     // The open pull request this run was continuing: read it, decide it,
     // and close it when it is no longer needed.
-    let open = open_pr_now(github, msg, history).await;
+    // One whose run a person has is left as it is.
+    let mut open = open_pr_now(github, msg, history).await;
+    if let Some((pr, _)) = &open {
+        let person = super::pr_holder::person_on(state, &msg.team_id, &pr.repo, pr.number).await;
+        if let Some(why) = person {
+            info!(run_id, pr = pr.number, %why, "The open pull request is left as it is");
+            open = None;
+        }
+    }
     let verdict = match &open {
         Some(_) if machine => said,
         Some((pr, body)) => judge(provider, usage, &reason, pr, body).await,

@@ -259,6 +259,8 @@ pub async fn update_config(
     )
     .map_err(|e| match e {
         common::review_config::Reject::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+        // The page asks for the extra yes and sends it with the save.
+        common::review_config::Reject::UnreviewedMerges => StatusCode::CONFLICT,
         common::review_config::Reject::Bad(_) => StatusCode::BAD_REQUEST,
     })?;
     for (k, v) in common::notify::store::save_attrs(

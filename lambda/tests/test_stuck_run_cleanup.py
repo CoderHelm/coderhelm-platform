@@ -203,6 +203,27 @@ class Rounds(unittest.TestCase):
         self.assertTrue(line.startswith("Pull request open; the last fix round didn't finish:"))
         self.assertNotIn("failed", line.lower())
 
+    def test_a_stuck_resume_keeps_what_the_unfinished_round_was_asked(self):
+        left = {
+            "kind": "feedback",
+            "feedback": "Say it shorter",
+            "scoped": False,
+            "wip_branch": "coderhelm-wip/feature/x",
+            "base_sha": "abc",
+            "held": True,
+            "asked": ["m2"],
+            "stalled": 1,
+            "took_up": '{"security":true,"planned":null}',
+        }
+        run = {"pr_number": 4, "current_pass": "feedback", "round_incomplete": left}
+        rec = sweep.incomplete_record(run, "feedback", "2026-10-26T15:00:00+00:00")
+        self.assertEqual({k: rec[k] for k in left}, left)
+        # A round of its own on the run is the one that stopped.
+        run["round"] = {"kind": "review_fix", "feedback": "Add the button"}
+        rec = sweep.incomplete_record(run, "feedback", "2026-10-26T15:00:00+00:00")
+        self.assertEqual((rec["kind"], rec["feedback"]), ("review_fix", "Add the button"))
+        self.assertFalse(rec["held"])
+
     def test_the_round_kind_falls_back_to_the_pass(self):
         self.assertEqual(sweep.round_kind({}, "ci_fix:2"), "ci_fix")
         self.assertEqual(sweep.round_kind({}, "feedback"), "feedback")
@@ -279,10 +300,505 @@ class LocalWait(unittest.TestCase):
         old = {"executor": "local", "local_state": "needs_answer", "updated_at": self.at(60 * 80)}
         self.assertFalse(sweep.local_wait(old, self.NOW))
 
+    def test_an_interrupted_run_is_left_until_the_cloud_takes_it(self):
+        run = {
+            "executor": "local", "local_state": "interrupted", "lease_until": self.ts(2),
+            "local_fallback_at": 0, "updated_at": self.at(300),
+        }
+        self.assertTrue(sweep.local_wait(run, self.NOW))
+        quiet = {**run, "lease_until": self.ts(-90), "local_fallback_at": self.ts(240)}
+        self.assertTrue(sweep.local_wait(quiet, self.NOW))
+        self.assertFalse(sweep.local_wait({**quiet, "local_fallback_at": self.ts(-60)}, self.NOW))
+
+    def test_a_started_run_with_no_time_waits_for_its_machine(self):
+        run = {
+            "executor": "local", "local_state": "offered", "local_fallback_at": 0,
+            "updated_at": self.at(180),
+        }
+        self.assertTrue(sweep.local_wait(run, self.NOW))
+        self.assertFalse(sweep.local_wait({**run, "updated_at": self.at(60 * 73)}, self.NOW))
+
     def test_a_run_that_finished_or_moved_is_not_waiting(self):
         for state in ("pushed", "moved_to_cloud", "check_failed", "refused"):
             run = {"executor": "local", "local_state": state, "lease_until": self.ts(5)}
             self.assertFalse(sweep.local_wait(run, self.NOW), state)
+
+
+class Landing(unittest.TestCase):
+    """Finished work from a machine is landed again, never failed first."""
+
+    LANDING = {
+        "team_id": "T", "run_id": "R", "round": 1, "epoch": 3,
+        "upload_key": "local-runs/T/R/1/upload-1.json", "regenerate": [], "flags": [],
+    }
+
+    def sweep_one(self, **more):
+        import datetime as dt
+        import json
+
+        now = dt.datetime.now(dt.timezone.utc)
+        run = {
+            "team_id": "T", "run_id": "R", "status": "running", "executor": "local",
+            "local_state": "checking", "local_round": 1, "lease_until": 0,
+            "lease_epoch": 4, "local_landing_epoch": 4,
+            "local_fallback_at": 0, "local_landing": json.dumps(self.LANDING),
+            "updated_at": (now - dt.timedelta(hours=3)).isoformat(), **more,
+        }
+        updates, sent = [], []
+
+        class Table:
+            def scan(self, **kw):
+                return {"Items": [run]}
+
+            def update_item(self, **kw):
+                updates.append(kw)
+
+            def query(self, **kw):
+                return {"Items": []}
+
+            def get_item(self, **kw):
+                return {}
+
+        class Db:
+            class meta:
+                class client:
+                    class exceptions:
+                        ConditionalCheckFailedException = KeyError
+
+            def Table(self, _name):
+                return Table()
+
+        class Queue:
+            def send_message(self, **kw):
+                sent.append(json.loads(kw["MessageBody"]))
+
+        before = (sweep._dynamodb, sweep._sqs, sweep.TICKET_QUEUE_URL)
+        sweep._dynamodb, sweep._sqs, sweep.TICKET_QUEUE_URL = Db(), Queue(), "q"
+        try:
+            sweep.handler({}, None)
+        finally:
+            sweep._dynamodb, sweep._sqs, sweep.TICKET_QUEUE_URL = before
+        failed = [u for u in updates if u["ExpressionAttributeValues"].get(":new") == "failed"]
+        self.updates = updates
+        return sent, failed
+
+    def ago(self, minutes):
+        import time
+
+        return int(time.time()) - minutes * 60
+
+    def test_a_refused_upload_is_named_when_its_run_ends(self):
+        said = "CoderHelm refused the work its machine sent"
+        for more in ({"pr_number": 7}, {}):
+            self.sweep_one(local_state="refused", local_landing="", **more)
+            (ended,) = self.updates
+            values = ended["ExpressionAttributeValues"]
+            why = values[":inc"]["reason"] if more else values[":err"]
+            self.assertIn(said, why)
+            self.assertNotIn("time limit", why)
+        # Its round went to the cloud since.
+        self.sweep_one(executor="cloud", local_state="refused", local_landing="", pr_number=7)
+        (ended,) = self.updates
+        self.assertIn("time limit", ended["ExpressionAttributeValues"][":inc"]["reason"])
+
+    def test_only_a_run_that_didnt_move_since_it_was_read_is_ended(self):
+        self.sweep_one(executor="cloud", local_state="", local_landing="", pr_number=7)
+        (ended,) = self.updates
+        was = ended["ExpressionAttributeValues"][":was"]
+        self.assertIn("updated_at = :was", ended["ConditionExpression"])
+        self.assertTrue(was)
+        # A run that never said when it moved is ended as one that still doesn't.
+        created = "2026-10-26T10:00:00+00:00"
+        self.sweep_one(
+            executor="cloud", local_state="", local_landing="", updated_at=None, created_at=created
+        )
+        for u in self.updates:
+            self.assertIn("attribute_not_exists(updated_at)", u["ConditionExpression"])
+
+    def test_a_move_to_the_cloud_with_work_goes_on(self):
+        sent, _ = self.sweep_one(
+            executor="cloud", local_state="moved_to_cloud", local_round=2
+        )
+        self.assertEqual(sent, [{**self.LANDING, "type": "LocalLand"}])
+        sent, _ = self.sweep_one(executor="cloud", local_landing="")
+        self.assertEqual(sent, [])
+
+    def test_a_queued_step_that_goes_on_from_it_is_waited_for(self):
+        import datetime as dt
+
+        queued = dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=30)
+        sent, updates = self.sweep_one(
+            local_state="pushed", step_queued_at=queued.isoformat()
+        )
+        self.assertEqual((sent, updates), ([], []))
+
+    def test_a_quiet_landing_is_sent_again(self):
+        sent, failed = self.sweep_one(local_landing_sent_at=self.ago(20))
+        self.assertEqual(sent, [{**self.LANDING, "type": "LocalLand"}])
+        self.assertEqual(failed, [])
+
+    def test_one_just_queued_or_being_worked_on_is_left_alone(self):
+        for more in (
+            {"local_landing_sent_at": self.ago(2)},
+            {"local_landing_sent_at": self.ago(60), "lease_until": self.ago(-2)},
+        ):
+            self.assertEqual(self.sweep_one(**more), ([], []))
+
+    def test_a_run_nobody_started_again_ends_and_says_where_its_work_is(self):
+        import datetime as dt
+
+        now = dt.datetime.now(dt.timezone.utc)
+        for more, says in (
+            ({"local_checkpoint": "k"}, "Nothing was removed: the work it sent"),
+            ({}, "It had sent no work"),
+            ({"local_state": "held_files"}, "Nothing was removed: its work is kept"),
+            ({"pr_number": 7}, "Nothing on its pull request was removed"),
+            ({"status": "awaiting_ci", "pr_number": 7}, "Nothing on its pull request was removed"),
+            ({"local_checkpoint": "k", "local_round_kind": "plan"}, "It was still planning"),
+            ({"local_state": "queued"}, "for its machine to take it"),
+            ({"local_state": "offered", "local_checkpoint": "k"}, "the work it sent"),
+        ):
+            waits = {"local_state": "awaiting_start", "local_landing": "", **more}
+            day = {**waits, "updated_at": (now - dt.timedelta(hours=24)).isoformat()}
+            self.assertEqual(self.sweep_one(**day), ([], []), says)
+            late = {**waits, "updated_at": (now - dt.timedelta(hours=73)).isoformat()}
+            self.sweep_one(**late)
+            self.assertEqual(len(self.updates), 1, says)
+            values = self.updates[0]["ExpressionAttributeValues"]
+            why = values.get(":err") or values[":inc"]["reason"]
+            self.assertIn("waited 3 days", why)
+            self.assertIn(says, why)
+            self.assertIn("Retry", why)
+            update = self.updates[0]["UpdateExpression"].split(" REMOVE ")
+            self.assertIn("local_wait_ended = :now", update[0])
+
+    def test_a_run_that_went_on_since_it_was_read_is_not_ended(self):
+        import datetime as dt
+
+        old = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=73)
+        waits = {"local_state": "awaiting_start", "local_landing": "", "updated_at": old.isoformat()}
+        for epoch, says in ((4, "lease_epoch = :was_epoch"), (None, "attribute_not_exists(lease_epoch)")):
+            self.sweep_one(**waits, lease_epoch=epoch)
+            only = self.updates[0]["ConditionExpression"]
+            self.assertIn("local_state = :was_state", only)
+            self.assertIn(says, only)
+            values = self.updates[0]["ExpressionAttributeValues"]
+            self.assertEqual((values[":was_state"], values.get(":was_epoch")), ("awaiting_start", epoch))
+
+    def test_another_stop_says_nothing_of_a_wait(self):
+        _, failed = self.sweep_one(local_state="running", local_landing="")
+        self.assertNotIn("waited", failed[0]["ExpressionAttributeValues"][":err"])
+        self.assertNotIn("local_wait_ended", failed[0]["UpdateExpression"])
+
+    def test_after_enough_tries_the_run_ends_and_keeps_its_landing(self):
+        sent, failed = self.sweep_one(
+            local_landing_sent_at=self.ago(60), local_landing_sends=sweep.LANDING_MAX_SENDS
+        )
+        self.assertEqual(sent, [])
+        self.assertEqual(len(failed), 1)
+        self.assertNotIn("local_landing", failed[0]["UpdateExpression"])
+
+    def test_an_earlier_rounds_landing_is_not_sent(self):
+        import json
+
+        sent, _ = self.sweep_one(local_round=2)
+        self.assertEqual(sent, [])
+        # Unless it came back for the cloud's checks.
+        back = {**self.LANDING, "cloud": "it was asleep"}
+        sent, _ = self.sweep_one(local_round=2, local_landing=json.dumps(back))
+        self.assertEqual(sent, [{**back, "type": "LocalLand"}])
+
+    def test_a_landing_the_run_moved_on_without_is_not_sent(self):
+        for more in (
+            {"lease_epoch": 5},
+            {"local_landing_epoch": None},
+            {"executor": "cloud", "lease_epoch": 6},
+        ):
+            self.assertEqual(self.sweep_one(**more)[0], [], more)
+
+    def test_a_fix_round_of_a_completed_run_is_landed_or_left_to_retry(self):
+        sent, _ = self.sweep_one(status="completed", pr_number=7)
+        self.assertEqual(sent, [{**self.LANDING, "type": "LocalLand"}])
+        done = {
+            "status": "completed", "pr_number": 7,
+            "local_landing_sent_at": self.ago(60),
+            "local_landing_sends": sweep.LANDING_MAX_SENDS,
+        }
+        sent, failed = self.sweep_one(**done)
+        self.assertEqual((sent, failed), ([], []))
+        self.assertIn(":inc", self.updates[0]["ExpressionAttributeValues"])
+        # Said once, and a run with nothing left to land is never touched.
+        self.sweep_one(**done, round_incomplete={"kind": "ci_fix"})
+        self.assertEqual(self.updates, [])
+        self.sweep_one(status="completed", local_landing="")
+        self.assertEqual(self.updates, [])
+
+    def test_a_run_that_waits_for_a_person_is_landed_or_left_to_retry(self):
+        waits = {"status": "needs_input", "pr_number": 7, "waiting_on": '{"action": "Answer"}'}
+        sent, _ = self.sweep_one(**waits)
+        self.assertEqual(sent, [{**self.LANDING, "type": "LocalLand"}])
+        sent, failed = self.sweep_one(
+            **waits, local_landing_sent_at=self.ago(60),
+            local_landing_sends=sweep.LANDING_MAX_SENDS,
+        )
+        self.assertEqual(failed, [])
+        self.assertNotIn("LocalLand", [m["type"] for m in sent])
+        values = self.updates[0]["ExpressionAttributeValues"]
+        self.assertEqual((":inc" in values, values[":status"]), (True, "needs_input"))
+        # Its person has it: nothing lands.
+        sent, _ = self.sweep_one(**waits, local_state="taken_over", lease_epoch=5)
+        self.assertEqual(sent, [])
+
+    def a_round(self, minutes, **more):
+        import datetime as dt
+
+        now = dt.datetime.now(dt.timezone.utc)
+        return {
+            "kind": "feedback", "number": 2, "state": "running", "feedback": "Rename it",
+            "started_at": (now - dt.timedelta(minutes=minutes + 13)).isoformat(),
+            "deadline_at": (now - dt.timedelta(minutes=minutes)).isoformat(),
+            "wip_branch": "coderhelm-wip/fern-12", **more,
+        }
+
+    def test_a_dead_round_never_holds_back_a_fix_for_good(self):
+        parked = {"state": "pending"}
+        for clears, more in (
+            (True, {}),
+            (True, {"status": "failed"}),
+            # It works, or a worker still writes.
+            (False, {"round": self.a_round(-5)}),
+            (False, {"writer_until": self.ago(-5)}),
+            # Its next step can still come.
+            (False, {"round": self.a_round(30, **parked), "updated_at": ""}),
+            (True, {"round": self.a_round(500, **parked), "updated_at": ""}),
+            # Without a branch the fix takes its place; without a fix nothing waits.
+            (False, {"round": self.a_round(30, wip_branch="")}),
+            (False, {"local_follow_next": "[]"}),
+        ):
+            here = {"local_state": "pushed", "local_landing": ""}
+            run = {**self.waits(round=self.a_round(30), **here), **more}
+            del run["round_incomplete"]
+            self.sweep_one(**run)
+            self.assertEqual(len(self.updates), int(clears), more)
+            if clears:
+                self.assertIn("REMOVE #round", self.updates[0]["UpdateExpression"])
+                left = self.updates[0]["ExpressionAttributeValues"][":inc"]
+                self.assertEqual(
+                    (left["kind"], left["wip_branch"], left["feedback"]),
+                    ("feedback", "coderhelm-wip/fern-12", "Rename it"),
+                )
+
+    def test_a_machine_that_sleeps_never_makes_its_round_a_dead_one(self):
+        import datetime as dt
+
+        # Overnight, and over a long weekend: closed, offline, or waiting for
+        # its person, with every clock of the round long over.
+        for hours in (10, 100):
+            quiet = {
+                "updated_at": (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=hours)).isoformat(),
+                "lease_until": self.ago(hours * 60), "local_fallback_at": self.ago(hours * 60 - 10),
+                "local_landing": "", "executor": "local",
+            }
+            for state in (
+                "queued", "offered", "awaiting_start", "waiting_for_machine", "running", "uploading",
+                "checking", "stopped_reporting", "limit", "needs_answer", "held_files",
+                "interrupted", "taken_over",
+            ):
+                for parked in ("running", "pending"):
+                    run = self.waits(
+                        round=self.a_round(hours * 60, state=parked), local_state=state, **quiet
+                    )
+                    del run["round_incomplete"]
+                    self.sweep_one(**run)
+                    self.assertEqual(self.updates, [], (hours, state, parked))
+
+    def test_a_run_that_waited_for_ci_ends_without_its_dead_round(self):
+        import datetime as dt
+
+        old = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=40)).isoformat()
+        for dead, rnd in ((True, self.a_round(2000)), (False, None)):
+            self.sweep_one(
+                status="awaiting_ci", pr_number=7, updated_at=old, local_landing="",
+                local_state="", executor="cloud", round=rnd,
+            )
+            last = self.updates[-1]
+            self.assertEqual(last["ExpressionAttributeValues"][":new"], "completed")
+            for part in ("REMOVE #round", "#inc = :inc"):
+                self.assertEqual(part in last["UpdateExpression"], dead)
+            self.assertEqual("#round" in last["ExpressionAttributeNames"], dead)
+
+    def waits(self, by="sam", **more):
+        import json
+
+        said = [{"ids": ["4"], "message": {"type": "feedback", "trigger_author": by}}]
+        return {
+            "status": "completed", "pr_number": 7, "round_incomplete": {"kind": "ci_fix"},
+            "local_landing_sent_at": self.ago(30),
+            "local_landing_sends": sweep.LANDING_MAX_SENDS,
+            "local_follow_next": json.dumps(said), **more,
+        }
+
+    def test_who_waits_for_work_that_never_landed_is_told_once(self):
+        key = self.LANDING["upload_key"]
+        over = sweep.LANDING_MAX_SENDS + len(sweep.LANDING_SLOW_SECONDS)
+        for tells, more in (
+            (True, {}),
+            (False, {"local_told_landing": key}),
+            (False, {"local_follow_next": "[]"}),
+            (False, {"by": "checks[bot]"}),
+            (True, {"status": "failed"}),
+            # It ends as completed first, and is told then.
+            (False, {"status": "running"}),
+            # Nothing is left to try: once more.
+            (True, {"local_landing_sends": over, "local_told_landing": key}),
+            (False, {"local_landing_sends": over, "local_told_landing": f"{key}#over"}),
+            (False, {"local_landing_sends": over, "local_landing_sent_at": self.ago(2000)}),
+        ):
+            sent, _ = self.sweep_one(**self.waits(**more))
+            told = [{"what": "given_back"}] if tells else []
+            self.assertEqual([m.get("tick") for m in sent], told, more)
+
+    def test_finished_work_a_comment_waits_for_is_sent_for_days(self):
+        sends = sweep.LANDING_MAX_SENDS
+        for minutes in (60, 1440, 1440, 1440):
+            for ago, goes in ((minutes - 5, False), (minutes + 1, True)):
+                sent, _ = self.sweep_one(**self.waits(
+                    local_landing_sends=sends, local_landing_sent_at=self.ago(ago),
+                    local_told_landing=self.LANDING["upload_key"],
+                ))
+                land = [{**self.LANDING, "type": "LocalLand"}] if goes else []
+                self.assertEqual(sent, land, (sends, ago))
+            sends += 1
+        # The same on a run that failed; without a comment only Retry lands it.
+        late = {"status": "failed", "local_landing_sent_at": self.ago(61)}
+        for waits, lands in ((self.waits(**late), 1), ({**self.waits(**late), "local_follow_next": ""}, 0)):
+            sent, failed = self.sweep_one(**waits)
+            self.assertEqual(([m["type"] for m in sent], failed), (["LocalLand"] * lands, []))
+        # After about three days it needs a person; and with nobody waiting
+        # it is left to Retry at once.
+        for more in ({"local_landing_sends": sends}, {"local_follow_next": ""}):
+            sent, _ = self.sweep_one(**self.waits(**{"local_landing_sent_at": self.ago(9000), **more}))
+            self.assertEqual(sent, [], more)
+
+    def test_a_run_that_waited_for_ci_offers_retry_for_its_landing(self):
+        import datetime as dt
+
+        old = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=40)
+        self.sweep_one(
+            status="awaiting_ci", pr_number=7, updated_at=old.isoformat(),
+            local_landing_sent_at=self.ago(60), local_landing_sends=sweep.LANDING_MAX_SENDS,
+        )
+        self.assertIn("#inc = :inc", self.updates[-1]["UpdateExpression"])
+        self.assertEqual(self.updates[-1]["ExpressionAttributeValues"][":new"], "completed")
+
+    def test_the_scan_reads_what_it_needs(self):
+        source = HANDLER.read_text()
+        scan = source[source.index('"ProjectionExpression": ('):]
+        scan = scan[: scan.index("),")]
+        for field in ("local_round", "local_landing", "local_landing_sends", "local_landing_sent_at"):
+            self.assertIn(field, scan)
+        # DynamoDB refuses the whole scan when a field is named twice.
+        named = scan.split('": (', 1)[1].replace('"', "").replace("\n", " ")
+        fields = [f.strip() for f in named.split("+ ")[0].split(",") if f.strip()]
+        fields += sweep.WAIT_FIELDS
+        self.assertEqual(sorted(fields), sorted(set(fields)))
+
+
+class GivenBack(unittest.TestCase):
+    """A run given back by its branch is told to go on again, never ended."""
+
+    def sweep_one(self, **more):
+        import datetime as dt
+        import json
+
+        now = dt.datetime.now(dt.timezone.utc)
+        run = {
+            "team_id": "T", "run_id": "R", "status": "running", "executor": "local",
+            "local_state": "running", "local_round": 1, "lease_until": 0, "local_fallback_at": 0,
+            "local_given_branch": "fern-12", "local_given_sent_at": 0,
+            "updated_at": (now - dt.timedelta(hours=3)).isoformat(), **more,
+        }
+        updates, sent = [], []
+
+        class Table:
+            def scan(self, **kw):
+                return {"Items": [run]}
+
+            def update_item(self, **kw):
+                updates.append(kw)
+
+            def query(self, **kw):
+                return {"Items": []}
+
+            def get_item(self, **kw):
+                return {}
+
+        class Db:
+            class meta:
+                class client:
+                    class exceptions:
+                        ConditionalCheckFailedException = KeyError
+
+            def Table(self, _name):
+                return Table()
+
+        class Queue:
+            def send_message(self, **kw):
+                sent.append(json.loads(kw["MessageBody"]))
+
+        before = (sweep._dynamodb, sweep._sqs, sweep.TICKET_QUEUE_URL)
+        sweep._dynamodb, sweep._sqs, sweep.TICKET_QUEUE_URL = Db(), Queue(), "q"
+        try:
+            sweep.handler({}, None)
+        finally:
+            sweep._dynamodb, sweep._sqs, sweep.TICKET_QUEUE_URL = before
+        ended = [u for u in updates if ":new" in u["ExpressionAttributeValues"]]
+        return sent, ended
+
+    TICK = {"type": "LocalTick", "team_id": "T", "run_id": "R", "round": 1, "tick": {"what": "given_back"}}
+
+    def test_one_nobody_started_is_sent_again(self):
+        # Also when the worker stopped after it took the run, and with an
+        # open pull request.
+        for more in ({}, {"executor": "cloud", "local_state": "moved_to_cloud"}, {"pr_number": 7, "status": "awaiting_ci"}):
+            self.assertEqual(self.sweep_one(**more), ([self.TICK], []), more)
+
+    def test_one_just_sent_or_queued_is_left_alone(self):
+        import datetime as dt
+        import time
+
+        queued = dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=30)
+        for more in (
+            {"local_given_sent_at": int(time.time()) - 60},
+            {"step_queued_at": queued.isoformat()},
+        ):
+            self.assertEqual(self.sweep_one(**more), ([], []), more)
+
+    def test_it_ends_after_enough_tries_and_nothing_else_is_sent(self):
+        # The worker is told once more: what waited for the run comes then.
+        sent, ended = self.sweep_one(local_given_sends=sweep.GIVEN_MAX_SENDS)
+        self.assertEqual((sent, len(ended)), ([self.TICK], 1))
+        self.assertIn("on `fern-12`", ended[0]["ExpressionAttributeValues"][":err"])
+        sent, _ = self.sweep_one(local_given_branch="")
+        self.assertEqual(sent, [])
+
+    def test_a_run_its_person_has_is_never_ended(self):
+        import datetime as dt
+
+        long_ago = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=3)).isoformat()
+        for status in ("running", "awaiting_ci"):
+            taken = {
+                "status": status, "local_state": "taken_over", "local_given_branch": "",
+                "updated_at": long_ago, "pr_number": 7, "ceil_passes": 10**6,
+            }
+            self.assertEqual(self.sweep_one(**taken), ([], []), status)
+
+    def test_the_scan_reads_what_it_needs(self):
+        source = HANDLER.read_text()
+        scan = source[source.index('"ProjectionExpression": ('):]
+        scan = scan[: scan.index("),")]
+        for field in ("local_round", "local_given_branch", "local_given_sent_at", "local_given_sends"):
+            self.assertIn(field, scan)
 
 
 class PlanOwed(unittest.TestCase):

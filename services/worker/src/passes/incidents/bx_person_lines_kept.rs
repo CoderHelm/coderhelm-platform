@@ -149,9 +149,42 @@ fn the_persons_commit_counts_after_coderhelm_commits_on_top_of_it() {
         json!({"sha": "3333333", "author": {"login": "a-person", "type": "User"}, "parents": [{}, {}]}),
     ];
     assert_eq!(
-        person_commits(&commits),
+        person_commits(&commits, &Default::default()),
         vec![("abc4567b7e".to_string(), "a-person".to_string())]
     );
+}
+
+/// The commits CoderHelm wrote from a machine's work have the machine's person
+/// as their author. The run names them; whatever it doesn't name is a
+/// person's, also the same work written again by a rebase.
+#[test]
+fn a_machines_commits_are_told_by_the_runs_record() {
+    use crate::clients::github::machine_commits;
+    use common::local_runs::landing::Own;
+    let by_ana = |sha: &str, parents: &[&str]| {
+        let parents: Vec<_> = parents.iter().map(|p| json!({"sha": p})).collect();
+        json!({"sha": sha, "author": {"login": "ana", "type": "User"}, "parents": parents})
+    };
+    let own = |base: &str, tip: &str| Own {
+        repo: "fernway/shop".into(),
+        base: base.into(),
+        tip: tip.into(),
+    };
+    let commits = vec![
+        by_ana("m1", &["start"]),
+        by_ana("m2", &["m1"]),
+        by_ana("hers", &["m2"]),
+        by_ana("m3", &["hers"]),
+    ];
+    let named = [
+        own("start", "m2"),
+        own("hers", "m3"),
+        own("start", "rebased"),
+    ];
+    let ours = machine_commits(&commits, named.iter());
+    let people = person_commits(&commits, &ours);
+    assert_eq!(people, vec![("hers".to_string(), "ana".to_string())]);
+    assert_eq!(person_commits(&commits, &Default::default()).len(), 4);
 }
 
 #[test]
@@ -166,7 +199,7 @@ fn red_checks_never_roll_the_branch_back_over_a_persons_files() {
 #[test]
 fn every_write_is_held_and_a_persons_round_is_their_answer() {
     let gh = include_str!("../../clients/github.rs");
-    for f in ["pub async fn write_file(", "pub async fn batch_write("] {
+    for f in ["pub async fn write_file(", "async fn write_all("] {
         let at = gh.find(f).unwrap();
         let body = &gh[at..at + 1200];
         assert!(body.contains(".hold_for_people("), "{f}");

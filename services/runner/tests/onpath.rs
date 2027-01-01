@@ -52,6 +52,7 @@ impl Home {
             .env("PATH", self.path())
             .env("SHELL", "/bin/sh")
             .env("TERM", "dumb")
+            .env("CODERHELM_LINK_DIRS", "")
             .env("CODERHELM_KEYSTORE", "file")
             .env("CODERHELM_KEYSTORE_KEY", "onpath-test-key")
             .env("CODERHELM_NO_UNIT", "1")
@@ -202,4 +203,98 @@ fn status_says_when_a_second_runner_copy_is_on_path() {
             || doctor.contains("two different coderhelm copies"),
         "{doctor}\n{report}"
     );
+}
+
+/// The runner adds this machine's shared bin folders to its own PATH and
+/// links itself into them. So every test that starts it, or the installer,
+/// names other ones; a development build also stops before it links outside
+/// of a test's folder (src/onpath.rs).
+#[test]
+fn every_test_that_starts_the_runner_keeps_out_of_the_shared_folders() {
+    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = vec![here.join("../gateway/src/routes/local_runs/e2e.rs")];
+    for d in ["tests", "tests/watch_terminal"] {
+        let d = std::fs::read_dir(here.join(d)).unwrap();
+        files.extend(d.map(|f| f.unwrap().path()));
+    }
+    // Each environment a test gives the runner names the test key store.
+    let (gives, names) = (
+        concat!(".env(\"CODERHELM_", "KEYSTORE\", "),
+        concat!(".env(\"CODERHELM_", "LINK_DIRS\", "),
+    );
+    let mut seen = 0;
+    for f in files
+        .iter()
+        .filter(|f| f.extension().is_some_and(|e| e == "rs"))
+    {
+        let text = std::fs::read_to_string(f).unwrap();
+        let n = text.matches(gives).count();
+        assert_eq!(n, text.matches(names).count(), "{}", f.display());
+        let starts = concat!("CARGO_BIN_EXE_", "coderhelm");
+        assert!(n > 0 || !text.contains(starts), "{}", f.display());
+        seen += n;
+    }
+    assert!(seen >= 11, "only {seen} found");
+    let sh = include_str!("../../../scripts/runner/test_install.sh");
+    let runs = sh.matches("FAKE=\"$FAKE\"").count();
+    assert!(runs >= 2 && runs == sh.matches("CODERHELM_LINK_DIRS=\"\"").count());
+}
+
+#[test]
+fn an_update_typed_beside_a_running_one_changes_nothing() {
+    use std::os::fd::AsRawFd;
+    let h = Home::new("busy");
+    // A second copy on PATH, which an update makes a link to the installed one.
+    std::fs::create_dir_all(h.link().parent().unwrap()).unwrap();
+    std::fs::copy(h.installed(), h.link()).unwrap();
+    let state = h.dir.join(".coderhelm/state");
+    std::fs::create_dir_all(&state).unwrap();
+    let running = std::fs::File::create(state.join("update.lock")).unwrap();
+    // SAFETY: flock on a descriptor `running` owns.
+    let held = unsafe { libc::flock(running.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(held, 0);
+    for args in [&["update"][..], &["update", "--rollback"]] {
+        let o = h.runner(args);
+        assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+        assert_eq!(
+            text(&o).trim(),
+            "CoderHelm is already checking for or installing an update on this machine, so nothing was changed. Try again in a few minutes."
+        );
+        let copy = std::fs::symlink_metadata(h.link()).unwrap();
+        assert!(copy.is_file(), "the second copy was changed");
+    }
+}
+
+#[test]
+fn a_rollback_says_what_the_version_now_in_place_does_next() {
+    use std::os::unix::fs::PermissionsExt;
+    let waits = format!(
+        "\nCoderHelm doesn't install {} again by itself; it waits for a newer version. To install it all the same: coderhelm update",
+        env!("CARGO_PKG_VERSION")
+    );
+    for (before, next) in [
+        (
+            "echo coderhelm 0.1.35",
+            "\nThis older version (0.1.35) updates itself again soon.",
+        ),
+        ("echo coderhelm 0.1.36", waits.as_str()),
+        // It can't say its version: neither is said.
+        ("exit 1", ""),
+    ] {
+        let h = Home::new("back");
+        let prev = h.dir.join(".coderhelm/bin/coderhelm.previous");
+        std::fs::write(&prev, format!("#!/bin/sh\n{before}\n")).unwrap();
+        std::fs::set_permissions(&prev, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let o = h
+            .cmd(&h.installed())
+            .args(["update", "--rollback"])
+            .env("CODERHELM_LAUNCHCTL", "/usr/bin/false")
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", text(&o));
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout).trim(),
+            format!("Back on the previous version.{next}")
+        );
+    }
 }

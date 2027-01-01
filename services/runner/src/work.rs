@@ -9,7 +9,7 @@
 //! - Nothing here is sent anywhere.
 
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, Read, Seek, SeekFrom};
 use std::rc::Rc;
 
 use serde_json::Value;
@@ -28,6 +28,10 @@ pub enum State {
     Running,
     Done,
     Failed,
+    /// Its round ended before it answered.
+    Stopped,
+    /// It ran elsewhere, and how it went isn't told.
+    Told,
 }
 
 /// A line under a step.
@@ -72,6 +76,9 @@ pub struct Item {
     pub at: String,
     /// Which start of Claude Code it belongs to, from 1.
     pub start: usize,
+    /// Where the line it was read from starts in the run's stream, and which
+    /// of that line's items it is: the same however much of it is read.
+    pub place: (u64, usize),
     pub what: What,
 }
 
@@ -87,6 +94,10 @@ pub struct Work {
     /// When the stream last grew, as far as it says.
     pub last_at: String,
     from: u64,
+    /// Where the line that is read starts.
+    line_at: u64,
+    /// The first line read, when it isn't the stream's first.
+    first: Option<u64>,
     starts: usize,
     cwd: String,
     tools: HashMap<String, usize>,
@@ -96,7 +107,18 @@ pub struct Work {
     /// Calls that add or change one of its steps to do: the subject, or
     /// the step and its new state.
     pending: HashMap<String, Value>,
+    /// The calls that run tests, with the framework a command names.
+    tests: HashMap<String, &'static str>,
+    /// The id of Claude's newest answer.
+    answer: String,
 }
+
+/// Steps of a command that are no command themselves.
+pub const READS_OUTPUT: &str = "reads what a command wrote";
+pub const STOPS_COMMAND: &str = "stops a command";
+
+/// How many lines [`Work::read_end`] looks through for the copy's folder.
+const FIRST_LINES: usize = 20;
 
 fn scrub(s: &str) -> String {
     crate::secrets::scrub_text(&runner_api::scan::scrub(s))
@@ -206,6 +228,123 @@ fn past_cd(cmd: &str) -> &str {
     }
 }
 
+/// The most the server writes of a step in the cloud, less a character it
+/// wouldn't cut in two.
+const TOLD: usize = 97;
+
+/// "a short node script" for a command whose script goes on after what is
+/// told of it: its first line says nothing.
+fn script(cmd: &str) -> Option<String> {
+    // Where the quote opens that isn't closed, or the text for its input.
+    let mut open: Option<(usize, char)> = None;
+    for (i, c) in cmd.char_indices().filter(|(_, c)| matches!(c, '\'' | '"')) {
+        open = match open {
+            None => Some((i, c)),
+            Some((_, q)) if q == c => None,
+            o => o,
+        };
+    }
+    let at = open.map(|o| o.0).or_else(|| cmd.find("<<"))?;
+    let mut parts = cmd[..at].split([';', '|', '&']);
+    let runs = parts.next_back()?.split_whitespace().next()?;
+    ["node", "python", "python3", "bash", "sh"]
+        .contains(&runs)
+        .then(|| format!("a short {} script", runs.trim_end_matches('3')))
+}
+
+/// The pages a check names: the first without its scheme and query, and how
+/// many more. `cut` when there can be more than is told.
+fn pages(told: &str, cut: bool) -> String {
+    let all: Vec<&str> = told
+        .split(['"', ' ', ','])
+        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+        .collect();
+    let Some(first) = all.first() else {
+        return "a page".into();
+    };
+    let first = first.split_once("://").map_or(*first, |(_, r)| r);
+    let first = first.split(['?', '#']).next().unwrap_or(first);
+    let first = first.trim_end_matches(['/', '…']);
+    let more = match all.len() - 1 {
+        0 => String::new(),
+        n => format!(" +{n}"),
+    };
+    format!("{first}{more}{}", if cut { " …" } else { "" })
+}
+
+/// A step in CoderHelm's cloud, told as "Tool: read_file — path: src/a.ts",
+/// as the same step here. None for any other note.
+pub fn elsewhere(note: &str, at: &str, n: usize) -> Option<Item> {
+    let told = note.strip_prefix("Tool: ")?;
+    let (tool, said) = told.split_once(" — ").unwrap_or((told, ""));
+    let with = said;
+    // Cut by its length, or at the end of its first line inside a quote.
+    let open = |q: char| with.matches(q).count() % 2 == 1;
+    let cut = with.len() >= TOLD || (tool == "bash" && (open('\'') || open('"')));
+    let mut with = with.trim_end_matches('…').to_string();
+    if cut {
+        // Its last word may be half of one.
+        with.truncate(with.rfind(' ').unwrap_or(with.len()));
+        with.push_str(" …");
+    }
+    const KEYS: [&str; 5] = ["query", "pattern", "command", "url", "host"];
+    let asked = KEYS.iter().find_map(|k| {
+        let first = with.strip_prefix(&format!("{k}: "));
+        let after = || with.split_once(&format!(", {k}: ")).map(|(_, v)| v);
+        first.or_else(|| after().filter(|_| with.starts_with("path: ")))
+    });
+    let path = with.strip_prefix("path: ").map(|p| {
+        let end = ["start_line", "end_line"].iter().chain(&KEYS);
+        end.filter_map(|k| p.find(&format!(", {k}: ")))
+            .min()
+            .map_or(p, |i| &p[..i])
+    });
+    let (path, asked) = (path.unwrap_or(""), asked.unwrap_or(""));
+    let is = |verb: &str, on: String| (verb.to_string(), on, String::new());
+    let (verb, on, full) = match tool {
+        "read_file" | "read_file_lines" => is("Read", scrub(path)),
+        "edit_file" => is("Edit", scrub(path)),
+        "write_file" => is("Write", scrub(path)),
+        "restore_file" => is("Put back", scrub(path)),
+        "batch_write" => is("Write", "several files".into()),
+        "read_tree" | "list_directory" if path.is_empty() => is("List", "the files".into()),
+        "read_tree" | "list_directory" => is("List", scrub(path)),
+        "get_diff" => is("Read", "what changed so far".into()),
+        "run_checks" => is("Run", "the checks".into()),
+        "github_history" => is("Read", "the history on GitHub".into()),
+        "check_url" => is("Open", scrub(&pages(said, cut))),
+        "search_code" if path.is_empty() => is("Search", scrub(asked)),
+        "search_code" => is("Search", scrub(&format!("{asked} in {path}"))),
+        "bash" => match crate::plain::command(asked).filter(|_| !cut) {
+            Some(w) => ("Run".into(), w.does, scrub(asked)),
+            None => match script(said.strip_prefix("command: ").unwrap_or(said)) {
+                Some(s) => is("Run", s),
+                None => is("Run", scrub(past_cd(asked))),
+            },
+        },
+        t => {
+            let (verb, on) = own_tool(t, if asked.is_empty() { path } else { asked });
+            (verb, scrub(&on), String::new())
+        }
+    };
+    Some(Item {
+        id: format!("e{n} {at}"),
+        at: at.to_string(),
+        start: 0,
+        place: (0, 0),
+        what: What::Tool {
+            verb,
+            on,
+            state: State::Told,
+            short: String::new(),
+            lines: Vec::new(),
+            tail: false,
+            cut: 0,
+            full,
+        },
+    })
+}
+
 /// CoderHelm's own tools by what they look at, never by their names.
 fn own_tool(tool: &str, arg: &str) -> (String, String) {
     let big = |s: &str| {
@@ -227,6 +366,7 @@ fn own_tool(tool: &str, arg: &str) -> (String, String) {
                 String::new(),
             )
         }
+        "ask_coderhelm" => return ("Ask CoderHelm:".into(), question(&arg)),
         "ticket_details" => "Ticket",
         "logs_search" => "Logs",
         "db_query" | "my_db_query" => "Database",
@@ -261,6 +401,21 @@ fn own_tool(tool: &str, arg: &str) -> (String, String) {
         }
     }
     (big(&words(tool)), arg)
+}
+
+/// A question without what only tells CoderHelm which run asks ("For FERN-1
+/// (plan-1a2b): what is...").
+fn question(q: &str) -> String {
+    let rest = q
+        .strip_prefix("For ")
+        .and_then(|r| r.split_once(": "))
+        .filter(|(who, _)| who.len() <= 60 && who.chars().any(|c| c.is_ascii_digit()))
+        .map_or(q, |(_, r)| r);
+    let mut c = rest.trim().chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
 }
 
 /// A tool's answer in JSON as lines a person reads: "status: open". Any
@@ -305,12 +460,111 @@ fn reports(name: &str) -> bool {
             .any(|w| name.contains(w))
 }
 
+fn running(w: &What) -> bool {
+    matches!(
+        w,
+        What::Tool {
+            state: State::Running,
+            ..
+        }
+    )
+}
+
+/// How the tests of a run went, from what they wrote: "2 failed, 41 passed".
+fn tests_went(framework: &str, out: &str) -> Option<String> {
+    // A long output comes with its middle left out: then a sum is wrong.
+    if out.contains("truncated") {
+        return None;
+    }
+    let framework = if framework.is_empty() {
+        "vitest"
+    } else {
+        framework
+    };
+    let (passed, failed, _) = crate::stream::test_counts(framework, out)?;
+    match (passed, failed) {
+        (0, 0) => None,
+        (p, 0) => Some(format!("{p} passed")),
+        (0, f) => Some(format!("{f} failed")),
+        (p, f) => Some(format!("{f} failed, {p} passed")),
+    }
+}
+
 impl Work {
     /// Reads what was added to the run's stream. True when there is more
     /// to show.
     pub fn read(&mut self, run_id: &str) -> bool {
-        let p = runlog::stream_path(run_id);
-        let Ok(size) = std::fs::metadata(&p).map(|m| m.len()) else {
+        self.read_file(&runlog::stream_path(run_id))
+    }
+
+    /// Reads only the end of the run's stream, for who shows the newest
+    /// steps: at most `most` bytes, from the start of a line.
+    pub fn read_end(&mut self, run_id: &str, most: u64) {
+        self.end_of(&runlog::stream_path(run_id), most);
+    }
+
+    /// Reads the run's stream from the line that starts at `from` on. False
+    /// when none starts there: it isn't the same stream any more.
+    pub fn read_from(&mut self, run_id: &str, from: u64) -> bool {
+        self.file_from(&runlog::stream_path(run_id), from)
+    }
+
+    pub(crate) fn file_from(&mut self, p: &std::path::Path, from: u64) -> bool {
+        let size = std::fs::metadata(p).map_or(0, |m| m.len());
+        from <= size && self.start_at(p, from) && (from == 0 || self.first == Some(from))
+    }
+
+    /// Whether what is before the first line read was left out.
+    pub fn starts_late(&self) -> bool {
+        self.first.is_some()
+    }
+
+    /// Where the run's stream ends now, as far as it was read.
+    pub fn read_to(&self) -> u64 {
+        self.from
+    }
+
+    fn end_of(&mut self, p: &std::path::Path, most: u64) {
+        let size = std::fs::metadata(p).map_or(0, |m| m.len());
+        self.start_at(p, size.saturating_sub(most));
+    }
+
+    /// Reads from the first line that starts at `from` or later. False when
+    /// the stream can't be read there.
+    fn start_at(&mut self, p: &std::path::Path, from: u64) -> bool {
+        if from > 0 {
+            let Ok(f) = std::fs::File::open(p) else {
+                return false;
+            };
+            let mut f = std::io::BufReader::new(f);
+            // Its first lines say where the copy is, which paths go without.
+            let mut line = String::new();
+            for _ in 0..FIRST_LINES {
+                line.clear();
+                if !f.read_line(&mut line).is_ok_and(|n| n > 0) {
+                    break;
+                }
+                let v: Value = serde_json::from_str(&line).unwrap_or_default();
+                if v["type"] == "system" && v["subtype"] == "init" {
+                    self.feed(&line);
+                    break;
+                }
+            }
+            // The byte before tells whether a line starts right there.
+            let mut part = Vec::new();
+            if f.seek(SeekFrom::Start(from - 1)).is_err() || f.read_until(b'\n', &mut part).is_err()
+            {
+                return false;
+            }
+            self.from = from - 1 + part.len() as u64;
+            self.first = Some(self.from);
+        }
+        self.read_file(p);
+        true
+    }
+
+    fn read_file(&mut self, p: &std::path::Path) -> bool {
+        let Ok(size) = std::fs::metadata(p).map(|m| m.len()) else {
             return false;
         };
         if size < self.from {
@@ -322,7 +576,7 @@ impl Work {
         if size == self.from {
             return false;
         }
-        let Ok(mut f) = std::fs::File::open(&p) else {
+        let Ok(mut f) = std::fs::File::open(p) else {
             return false;
         };
         let mut b = Vec::new();
@@ -333,20 +587,27 @@ impl Work {
         let Some(end) = b.iter().rposition(|c| *c == b'\n').map(|i| i + 1) else {
             return false;
         };
+        self.line_at = self.from;
         self.from += end as u64;
         let was = (self.version, self.doing.clone());
-        for l in String::from_utf8_lossy(&b[..end]).lines() {
-            self.feed(l);
+        for l in b[..end].split_inclusive(|c| *c == b'\n') {
+            self.feed(String::from_utf8_lossy(l).trim_end_matches(['\n', '\r']));
+            self.line_at += l.len() as u64;
         }
         was != (self.version, self.doing.clone())
     }
 
     fn add(&mut self, id: String, at: &str, what: What) -> usize {
         self.version += 1;
+        let place = match self.items.last() {
+            Some(i) if i.place.0 == self.line_at => (self.line_at, i.place.1 + 1),
+            _ => (self.line_at, 0),
+        };
         self.items.push(Rc::new(Item {
             id,
             at: at.to_string(),
             start: self.starts,
+            place,
             what,
         }));
         self.items.len() - 1
@@ -356,6 +617,28 @@ impl Work {
         if let Some(it) = self.items.get_mut(i) {
             f(&mut Rc::make_mut(it).what);
             self.version += 1;
+        }
+    }
+
+    /// How many of Claude's own steps go on at once.
+    pub fn at_once(&self) -> usize {
+        self.tools
+            .values()
+            .filter(|n| self.items.get(**n).is_some_and(|i| running(&i.what)))
+            .count()
+    }
+
+    /// Nothing asked for so far goes on any more: it is `to` now.
+    fn settle(&mut self, to: State) {
+        let on: Vec<usize> = self.tools.values().copied().collect();
+        for n in on {
+            if self.items.get(n).is_some_and(|i| running(&i.what)) {
+                self.change(n, |w| {
+                    if let What::Tool { state, .. } = w {
+                        *state = to;
+                    }
+                });
+            }
         }
     }
 
@@ -372,6 +655,10 @@ impl Work {
                 let r = r.trim_start_matches('/');
                 return if r.is_empty() { ".".into() } else { r.into() };
             }
+        }
+        if p.contains("/.coderhelm/work/") {
+            // The run's own copy, wherever this start of Claude stands.
+            return crate::plain::short_path(&p);
         }
         let home = crate::home::user_home();
         match p.strip_prefix(&*home.to_string_lossy()) {
@@ -401,6 +688,7 @@ impl Work {
             ("system", "init") => {
                 self.cwd = v["cwd"].as_str().unwrap_or("").to_string();
                 self.starts += 1;
+                self.settle(State::Stopped);
                 self.now_does("Reading the task", &at);
             }
             ("system", "api_retry") => {
@@ -412,6 +700,13 @@ impl Work {
                 self.add(id, &at, What::Note(State::Done, t));
             }
             ("assistant", _) => {
+                // Claude answers again only once it has every result: what
+                // it asked for in the answer before is over.
+                let answer = v["message"]["id"].as_str().unwrap_or("");
+                if by.is_empty() && !answer.is_empty() && answer != self.answer {
+                    self.settle(State::Done);
+                    self.answer = answer.to_string();
+                }
                 for (n, b) in blocks(&v).iter().enumerate() {
                     match b["type"].as_str() {
                         Some("text") if by.is_empty() => {
@@ -439,6 +734,7 @@ impl Work {
             }
             ("result", _) => {
                 self.doing.clear();
+                self.settle(State::Stopped);
                 if v["is_error"].as_bool() == Some(true) {
                     let t = lines_of(v["result"].as_str().unwrap_or("")).join(" ");
                     let t = if t.trim().is_empty() {
@@ -507,9 +803,22 @@ impl Work {
                 let cmd = lines_of(s("command"));
                 let one = cmd.join(" ");
                 let what = scrub(s("description"));
+                let (class, framework) = crate::stream::classify_command(past_cd(&one));
+                if class == runner_api::progress::CommandClass::Test {
+                    self.tests.insert(id.clone(), framework);
+                }
                 if what.trim().is_empty() {
-                    let one = past_cd(&one).to_string();
-                    ("Run".into(), one.clone(), format!("Running {one}"))
+                    match crate::plain::command(&cmd.join("\n")) {
+                        Some(w) => {
+                            full = one;
+                            ("Run".into(), w.does, w.doing)
+                        }
+                        // What isn't certain stays the command it is.
+                        None => {
+                            let one = past_cd(&one).to_string();
+                            ("Run".into(), one.clone(), format!("Running {one}"))
+                        }
+                    }
                 } else {
                     full = one;
                     ("Run".into(), what.clone(), what)
@@ -517,12 +826,12 @@ impl Work {
             }
             "BashOutput" | "TaskOutput" => (
                 "Run".into(),
-                "reads what a command wrote".into(),
+                READS_OUTPUT.into(),
                 "Waiting for a command".into(),
             ),
             "KillShell" | "KillBash" | "TaskStop" => (
                 "Run".into(),
-                "stops a command".into(),
+                STOPS_COMMAND.into(),
                 "Stopping a command".into(),
             ),
             "Grep" => {
@@ -615,7 +924,11 @@ impl Work {
                 self.change(n, |w| {
                     if let What::Tool { lines, short, .. } = w {
                         if lines.len() < KIDS {
-                            lines.push(Under::Text(format!("{verb} {on}")));
+                            lines.push(Under::Text(if full.is_empty() {
+                                format!("{verb} {on}")
+                            } else {
+                                on.clone()
+                            }));
                         }
                         let n = short
                             .split(' ')
@@ -716,7 +1029,7 @@ impl Work {
             "steps".into(),
             at,
             What::Tool {
-                verb: "Steps".into(),
+                verb: "To do list".into(),
                 on: String::new(),
                 state: State::Done,
                 short: format!("{done} of {} done", lines.len()),
@@ -756,6 +1069,10 @@ impl Work {
         let as_is = matches!(&self.items[n].what,
             What::Tool { verb, .. } if verb == "Run" || verb == "Read");
         let text = if as_is { text } else { readable(&text) };
+        let went = self
+            .tests
+            .remove(id)
+            .and_then(|framework| tests_went(framework, &text));
         let mut got = lines_of(
             text.trim()
                 .trim_start_matches("<tool_use_error>")
@@ -779,7 +1096,7 @@ impl Work {
                 // What went wrong is what there is to read.
                 *tail = verb == "Run";
                 *short = if *tail {
-                    "failed".into()
+                    went.unwrap_or_else(|| "failed".into())
                 } else {
                     "didn't work".into()
                 };
@@ -807,6 +1124,7 @@ impl Work {
                             )
                         };
                     }
+                    "Run" if went.is_some() => *short = went.unwrap_or_default(),
                     "Run" if got.iter().all(|l| l.is_empty()) => *short = "no output".into(),
                     _ => {}
                 }
@@ -986,7 +1304,7 @@ mod tests {
         ]);
         assert_eq!(
             said(&w),
-            ["Read x [1 line] Done", "Steps  [1 of 2 done] Done"]
+            ["Read x [1 line] Done", "To do list  [1 of 2 done] Done"]
         );
         // The same list told one task at a time.
         let w = work(&[
@@ -998,7 +1316,7 @@ mod tests {
                 json!({"taskId": "7", "status": "completed"}),
             ),
         ]);
-        assert_eq!(said(&w), ["Steps  [1 of 1 done] Done"]);
+        assert_eq!(said(&w), ["To do list  [1 of 1 done] Done"]);
     }
 
     #[test]
@@ -1030,6 +1348,104 @@ mod tests {
     }
 
     #[test]
+    fn a_command_without_words_of_its_own_gets_them_where_it_is_certain() {
+        let w = work(&[
+            call("1", "Bash", json!({"command": "sed -n 10,20p src/cart.ts"})),
+            answer("1", "x", false),
+            call("2", "Bash", json!({"command": "check 99"})),
+            answer("2", "x", false),
+            call("3", "Bash", json!({"command": "npm test -- cart"})),
+            answer("3", " RUN  cart\n Tests  2 failed | 41 passed (43)", true),
+            call("4", "Bash", json!({"command": "npx vitest run"})),
+            answer("4", " Tests  43 passed (43)", false),
+            call(
+                "5",
+                "mcp__coderhelm__ask_coderhelm",
+                json!({"question": "For FERN-12 (plan-1a2b): which list is right?"}),
+            ),
+        ]);
+        assert_eq!(
+            said(&w),
+            [
+                "Run Read src/cart.ts, lines 10 to 20 [] Done",
+                "Run check 99 [] Done",
+                "Run Run the tests [2 failed, 41 passed] Failed",
+                "Run Run the tests [43 passed] Done",
+                "Ask CoderHelm: Which list is right? [] Running",
+            ]
+        );
+        let What::Tool { full, .. } = &w.items[0].what else {
+            panic!()
+        };
+        assert_eq!(full, "sed -n 10,20p src/cart.ts");
+    }
+
+    /// Results can come late, or never: a step before Claude's newest answer
+    /// doesn't look as if it still worked.
+    #[test]
+    fn a_step_is_over_once_claude_goes_on_or_its_round_ends() {
+        let asks = |answer: &str, id: &str| {
+            json!({"type": "assistant", "message": {"id": answer, "content": [
+                {"type": "tool_use", "id": id, "name": "Read", "input": {"file_path": id}}]}})
+            .to_string()
+        };
+        let mut w = work(&[asks("m1", "a"), asks("m1", "b")]);
+        assert_eq!(w.at_once(), 2);
+        w.feed(&asks("m2", "c"));
+        assert_eq!(
+            said(&w),
+            ["Read a [] Done", "Read b [] Done", "Read c [] Running"]
+        );
+        assert_eq!(w.at_once(), 1);
+        // The round was interrupted, or began again after a restart.
+        for end in [
+            r#"{"type":"result","subtype":"error_during_execution"}"#,
+            r#"{"type":"system","subtype":"init","cwd":"/w"}"#,
+        ] {
+            let mut w = work(&[asks("m1", "a")]);
+            w.feed(end);
+            assert_eq!(said(&w), ["Read a [] Stopped"]);
+        }
+    }
+
+    /// Only the end of a long stream is read, never half a line, and paths
+    /// still go without the copy's folder.
+    #[test]
+    fn the_newest_steps_come_from_the_end_of_the_stream() {
+        let p = std::env::temp_dir().join(format!("chr-end-{:08x}", rand::random::<u32>()));
+        let read = |n: usize| {
+            json!({"type": "assistant", "message": {"id": format!("m{n}"), "content": [
+                {"type": "tool_use", "id": format!("t{n}"), "name": "Read",
+                    "input": {"file_path": format!("/w/run-1/src/{n}.ts")}}]}})
+            .to_string()
+        };
+        let mut all = r#"{"type":"system","subtype":"init","cwd":"/w/run-1"}"#.to_string();
+        for n in 0..200 {
+            all.push('\n');
+            all.push_str(&read(n));
+        }
+        all.push('\n');
+        std::fs::write(&p, &all).unwrap();
+        let names = |most: u64| -> Vec<String> {
+            let mut w = Work::default();
+            w.end_of(&p, most);
+            w.items
+                .iter()
+                .map(|i| match &i.what {
+                    What::Tool { on, .. } => on.clone(),
+                    w => panic!("{w:?}"),
+                })
+                .collect()
+        };
+        let line = read(199).len() as u64 + 1;
+        // From the start of a line, and from one byte into it.
+        assert_eq!(names(3 * line), ["src/197.ts", "src/198.ts", "src/199.ts"]);
+        assert_eq!(names(3 * line - 1), ["src/198.ts", "src/199.ts"]);
+        assert_eq!(names(1 << 20).len(), 200);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
     fn it_reads_on_as_the_stream_grows() {
         let _h = crate::home::testenv::home("work-grows");
         let mut w = Work::default();
@@ -1041,5 +1457,79 @@ mod tests {
         runlog::raw("r1", &answer("1", "x", false));
         assert!(w.read("r1"));
         assert_eq!(said(&w), ["Read a.ts [1 line] Done"]);
+    }
+
+    /// A step in the cloud reads as the same step here.
+    #[test]
+    fn a_step_in_the_cloud_says_what_it_does() {
+        let of = |note: &str| match elsewhere(note, "2027-01-15T08:00:00Z", 3)?.what {
+            What::Tool { verb, on, full, .. } => Some((format!("{verb} {on}"), full)),
+            _ => None,
+        };
+        for (note, says) in [
+            ("read_file — path: src/cart.ts", "Read src/cart.ts"),
+            (
+                "read_file_lines — path: src/cart.ts, start_line: 4, end_line: 9",
+                "Read src/cart.ts",
+            ),
+            ("edit_file — path: src/cart.ts", "Edit src/cart.ts"),
+            ("get_diff — {}", "Read what changed so far"),
+            ("run_checks", "Run the checks"),
+            ("github_history — {}", "Read the history on GitHub"),
+            (
+                "check_url — url: https://fernway.example/",
+                "Open fernway.example",
+            ),
+            (
+                r#"check_url — {"urls":["https://fernway.example/cart?a=1","https://fernway.example/b","https://fernway.example/c"]}"#,
+                "Open fernway.example/cart +2 …",
+            ),
+            (
+                r#"check_url — {"urls":["https://fernway.example/a","https://fernway.example/b"]}"#,
+                "Open fernway.example/a +1",
+            ),
+            ("check_url — {}", "Open a page"),
+            (
+                "bash — command: cd shop && python3 - <<'EOF'",
+                "Run a short python script",
+            ),
+            (
+                r#"bash — command: node -e 'import { a } from "./a"; a("#,
+                "Run a short node script",
+            ),
+            (
+                r#"bash — command: git commit -m "Keep it; node"#,
+                r#"Run git commit -m "Keep it; …"#,
+            ),
+            ("read_tree — {}", "List the files"),
+            (
+                "search_code — path: src, query: saved list, path: b",
+                "Search saved list, path: b in src",
+            ),
+            ("search_code — query: saved list", "Search saved list"),
+            ("look_around — {\"deep\":true}", "Look around "),
+        ] {
+            assert_eq!(of(&format!("Tool: {note}")).unwrap().0, says);
+        }
+        // A command in words, with the command itself once it is open.
+        let cmd = "cd shop && git status";
+        let (says, full) = of(&format!("Tool: bash — command: {cmd}")).unwrap();
+        assert_eq!(
+            says,
+            format!("Run {}", crate::plain::command(cmd).unwrap().does)
+        );
+        assert_eq!(full, cmd);
+        // One that the server cut is no command any more: what is there of
+        // it, up to its last whole word.
+        let long = format!(
+            "command: cd shop && pnpm install && {}",
+            "check ".repeat(20)
+        );
+        let (says, _) = of(&format!("Tool: bash — {}", &long[..100])).unwrap();
+        assert!(says.starts_with("Run pnpm install && check"), "{says}");
+        assert!(says.ends_with("check …"), "{says}");
+        let (says, _) = of("Tool: bash — command: cd shop && node -e '").unwrap();
+        assert_eq!(says, "Run a short node script");
+        assert_eq!(of("Plan check: 3 of 3 planned tasks done"), None);
     }
 }

@@ -372,7 +372,7 @@ pub fn tools_list() -> Value {
     out.push(json!({
         "name": "ask",
         "title": "Ask a person",
-        "description": "Ask the person questions only they can answer (a product choice, a ticket that reads two ways). At most 8. The round ends after asking; it goes on once they answer.",
+        "description": "Ask the person questions only they can answer (a product choice, a ticket that reads two ways). At most 8. Ask as soon as you know that you need the answer, and never guess at one to keep your work. The round ends after asking, and a new run starts with the answer. It begins from the ticket, or from the pull request when one is open, and doesn't have what you wrote in this round.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -389,7 +389,7 @@ pub fn tools_list() -> Value {
                         "required": ["question"]
                     }
                 },
-                "kind": { "type": "string", "enum": ["product_decision", "ambiguous_ticket", "access"], "description": "access: the work needs access this run lacks (an AWS read was refused); CoderHelm asks for it in plain words with a grant button, and the run goes on by itself once it is granted" }
+                "kind": { "type": "string", "enum": ["product_decision", "ambiguous_ticket", "access"], "description": "access: the work needs access this run lacks (an AWS read was refused); CoderHelm asks for it in plain words with a grant button, and a new run starts by itself once it is granted" }
             },
             "required": ["questions"]
         }
@@ -801,6 +801,94 @@ pub async fn attach_voyage(state: &AppState, team: &str, run: &str, v: &mut Valu
     }
 }
 
+/// Where the plan's tasks stand once `task_id` is reported, for the run's
+/// record, with what the record says of them now. `None` for a round with
+/// tasks of its own (a fix, a plan), when a number stands for two tasks, and
+/// when the record can't be read.
+async fn marks_with(
+    t: &common::local_runs::store::Tables,
+    c: &RunClaims,
+    brief: Option<&runner_api::run::Brief>,
+    task_id: &str,
+    status: StepStatus,
+) -> Option<(Option<String>, common::run_state::TaskMarks)> {
+    use common::run_state::{read_marks, Said, TaskMarks};
+    use runner_api::run::RoundKind as K;
+    let b = brief.filter(|b| matches!(b.kind, K::Initial | K::Answer | K::Continue))?;
+    let ids: Vec<&str> = b.tasks().map(|t| t.id.as_str()).collect();
+    if runner_api::run::numbers_repeat(ids.iter().copied()) {
+        return None;
+    }
+    let n = ids.iter().position(|id| *id == task_id)? + 1;
+    let ticked: Vec<bool> = b.tasks().map(|t| t.done).collect();
+    let was = read_marks(&t.dynamo, &t.runs, &c.team_id, &c.run)
+        .await
+        .map_err(|e| warn!(error = %e, "The run's tasks weren't read"))
+        .ok()?;
+    let before = was.as_deref().and_then(TaskMarks::from_json);
+    let plan = common::run_state::plan_key(b.tasks().map(|t| t.title.as_str()));
+    let said = match status {
+        StepStatus::Started => Said::Started,
+        StepStatus::Done | StepStatus::Skipped => Said::Done,
+        StepStatus::Blocked => Said::Stuck,
+    };
+    let n = u32::try_from(n).ok()?;
+    let at = super::now();
+    let marks = TaskMarks::told(before, c.round, (&plan, &ticked), n, said, at);
+    Some((was, marks))
+}
+
+/// How often a report looks at the tasks again because another one, made at
+/// the same moment, wrote them first.
+const MARK_TRIES: usize = 6;
+
+/// Keeps under the lease that a task was reported and, with it, where the
+/// plan's tasks stand now. Two reports at once each keep theirs: the second
+/// is made from what the first one wrote.
+async fn keep_step(
+    t: &common::local_runs::store::Tables,
+    c: &RunClaims,
+    brief: Option<&runner_api::run::Brief>,
+    task_id: &str,
+    status: StepStatus,
+) -> Result<common::local_runs::store::Write, String> {
+    use common::local_runs::store::Write;
+    use common::run_state::TASKS_FIELD;
+    let holder = local_holder(&c.device);
+    let step = ("local_step_at", AttributeValue::N(super::now().to_string()));
+    let mut seen = None;
+    for _ in 0..MARK_TRIES {
+        let Some((was, marks)) = marks_with(t, c, brief, task_id, status).await else {
+            break;
+        };
+        // Nobody wrote them since: it is the lease that is over.
+        if seen.as_ref() == Some(&was) {
+            break;
+        }
+        seen = Some(was.clone());
+        let sets = [
+            step.clone(),
+            (TASKS_FIELD, AttributeValue::S(marks.to_json())),
+        ];
+        let same = match was {
+            Some(was) => (
+                "task_marks = :marks",
+                vec![(":marks", AttributeValue::S(was))],
+            ),
+            None => ("attribute_not_exists(task_marks)", Vec::new()),
+        };
+        let wrote = t
+            .fenced(&c.team_id, &c.run, &holder, c.epoch, &sets, Some(same))
+            .await?;
+        if matches!(wrote, Write::Done) {
+            return Ok(wrote);
+        }
+    }
+    // The run moved on, or the tasks can't be kept: this says which.
+    t.fenced(&c.team_id, &c.run, &holder, c.epoch, &[step], None)
+        .await
+}
+
 /// A plan task's progress, as a summary under the lease.
 async fn report_step(state: &AppState, call: &RunCall, id: &Value, args: &Value) -> Response {
     let c = &call.claims;
@@ -824,8 +912,8 @@ async fn report_step(state: &AppState, call: &RunCall, id: &Value, args: &Value)
         .await
         .unwrap_or(None);
     // A plan round's one step is the plan itself (task `plan`).
-    if !brief.is_some_and(|b| {
-        b.plan.iter().any(|p| p.id == task_id)
+    if !brief.as_ref().is_some_and(|b| {
+        b.tasks().any(|p| p.id == task_id)
             || (b.kind == runner_api::run::RoundKind::Plan && task_id == "plan")
     }) {
         return text_error(id, "That task isn't in this round's plan.");
@@ -841,17 +929,7 @@ async fn report_step(state: &AppState, call: &RunCall, id: &Value, args: &Value)
             note,
         },
     };
-    match t
-        .fenced(
-            &c.team_id,
-            &c.run,
-            &local_holder(&c.device),
-            c.epoch,
-            &[("local_step_at", AttributeValue::N(super::now().to_string()))],
-            None,
-        )
-        .await
-    {
+    match keep_step(&t, c, brief.as_ref(), &task_id, status).await {
         Ok(common::local_runs::store::Write::Done) => {}
         Ok(_) => {
             return refused(
@@ -1012,9 +1090,9 @@ async fn ask(state: &AppState, call: &RunCall, id: &Value, args: &Value) -> Resp
     )
     .await;
     let next = if grant.is_some() {
-        "End the round now: the run goes on by itself once the AWS access is granted."
+        "End the round now: a new run starts by itself once the AWS access is granted."
     } else {
-        "End the round now: the run goes on once the person answers."
+        "End the round now: a new run starts with the person's answer."
     };
     text_ok(id, json!({ "asked": questions.len(), "next": next }))
 }
@@ -1063,37 +1141,83 @@ fn about_access(q: &str) -> bool {
 }
 
 /// The run waits for the AWS access its question asks for, as a cloud run
-/// does (`needs_input`, missing access, through the one status gate), only
-/// while this machine still holds its lease: the access page's check and
-/// the worker's sweep start it again once the account grants it.
+/// does (`needs_input`, missing access): the access page's check and the
+/// worker's sweep start it again once the account grants it.
 async fn wait_for_grant(
     state: &AppState,
     c: &RunClaims,
     g: &common::aws_access::Grant,
 ) -> Result<(), String> {
-    use common::run_wait::{NeedsInput, WaitingOn};
     let question = g.question();
-    let wait = WaitingOn::fixed(
+    let wait = common::run_wait::WaitingOn::fixed(
         "Grant CoderHelm's AWS read",
         &question,
         &format!("/runs/detail/?id={}", c.run),
     );
     let why = common::handback::HandBack::aws_access(&question);
+    let held = (local_holder(&c.device), c.epoch);
+    needs_person(state, &c.team_id, &c.run, held, &wait, &why).await
+}
+
+/// The run `rec`, whose round ends on its question ([`ask`]), waits for the
+/// answer as a cloud run does. Nothing to do when it waits already.
+pub(super) async fn wait_for_answer(
+    state: &AppState,
+    c: &super::runner::Caller,
+    rec: &RunRecord,
+) -> Result<(), String> {
+    use common::handback::{HandBack, HumanOnly};
+    if rec.status == common::run_status::NEEDS_INPUT {
+        return Ok(());
+    }
+    let team = &c.device.team_id;
+    let item = super::dash::run_item(state, team, &rec.run_id)
+        .await
+        .map_err(|_| "the run's question couldn't be read".to_string())?;
+    let text = |k: &str| item.get(k).and_then(|v| v.as_s().ok()).map(String::as_str);
+    let asked: common::run_questions::Asked = text(common::run_questions::FIELD_QUESTIONS)
+        .and_then(|q| serde_json::from_str(q).ok())
+        .unwrap_or_default();
+    let page = format!("/runs/detail/?id={}", rec.run_id);
+    let wait = common::run_wait::WaitingOn::answer_or(
+        &asked.questions,
+        Some(&page),
+        common::run_wait::WaitingOn::fixed("Look at the run's page", "", &page),
+    );
+    let kind = text("local_handback").and_then(HumanOnly::from_code);
+    let kind = kind.unwrap_or(HumanOnly::AmbiguousTicket);
+    let need = asked.questions.first().map_or("", |q| q.question.as_str());
+    let why = HandBack::new(kind, need).unwrap_or_else(|| HandBack::of(kind));
+    let held = (c.holder(), rec.lease.epoch);
+    needs_person(state, team, &rec.run_id, held, &wait, &why).await
+}
+
+/// Writes that the run waits for a person, through the one status gate, only
+/// while the machine that asks still holds its lease (`held`: holder, epoch).
+async fn needs_person(
+    state: &AppState,
+    team: &str,
+    run: &str,
+    held: (String, u64),
+    wait: &common::run_wait::WaitingOn,
+    why: &common::handback::HandBack,
+) -> Result<(), String> {
+    use common::run_wait::NeedsInput;
     // The lease fence (`lease::FENCE_CONDITION`), written out so the status
     // gate's check reads every value the expressions use.
     state
         .dynamo
         .update_item()
         .table_name(&state.config.runs_table_name)
-        .key("team_id", AttributeValue::S(c.team_id.clone()))
-        .key("run_id", AttributeValue::S(c.run.clone()))
+        .key("team_id", AttributeValue::S(team.to_string()))
+        .key("run_id", AttributeValue::S(run.to_string()))
         .update_expression("SET #s = :s, status_run_id = :sri, waiting_on = :wo, updated_at = :t")
         .condition_expression("lease_epoch = :lease_e AND lease_holder = :lease_h")
         .expression_attribute_names("#s", "status")
         .expression_attribute_values(":t", AttributeValue::S(chrono::Utc::now().to_rfc3339()))
-        .expression_attribute_values(":lease_e", AttributeValue::N(c.epoch.to_string()))
-        .expression_attribute_values(":lease_h", AttributeValue::S(local_holder(&c.device)))
-        .needs_input(&c.run, &wait, &why)
+        .expression_attribute_values(":lease_e", AttributeValue::N(held.1.to_string()))
+        .expression_attribute_values(":lease_h", AttributeValue::S(held.0))
+        .needs_input(run, wait, why)
         .send()
         .await
         .map(|_| ())
@@ -1136,6 +1260,55 @@ mod unit {
             },
             ..Default::default()
         }
+    }
+
+    /// Claude may report two tasks in one turn: the record has both.
+    #[tokio::test]
+    async fn two_tasks_reported_at_once_are_both_kept() {
+        use common::local_runs::store::Write;
+        use common::run_state::{read_marks, TaskMarks};
+        let (f, state) = super::super::tests::setup().await;
+        let c = claims();
+        f.store.put(
+            "runs",
+            &[
+                ("team_id", json!(c.team_id)),
+                ("run_id", json!(c.run)),
+                ("lease_holder", json!(local_holder(&c.device))),
+                ("lease_epoch", json!(c.epoch)),
+            ],
+        );
+        let brief: runner_api::run::Brief = serde_json::from_value(json!({
+            "run_id": c.run, "round": c.round, "kind": "initial", "ticket_key": "SHOP-1",
+            "ticket_title": "Show the total", "ticket_body": "", "repo": "larkspur/checkout",
+            "base_branch": "main", "base_sha": "a".repeat(40), "plan_summary": "",
+            "plan": [{"id": "t1", "title": "One"}, {"id": "t2", "title": "Two"},
+                {"id": "t3", "title": "Three"}],
+            "answers": [], "team_rules": [], "scope": [],
+            "limits": {"max_turns": 5, "wall_minutes": 5, "stall_minutes": 5,
+                "model": "", "commands": []},
+            "brain": {}
+        }))
+        .unwrap();
+        let t = tables(&state);
+        // Both have read the record before one of them writes it.
+        f.store.hold_calls(50);
+        let done = |id: &'static str| keep_step(&t, &c, Some(&brief), id, StepStatus::Done);
+        let (one, two) = tokio::join!(done("t1"), done("t2"));
+        assert!(matches!((one, two), (Ok(Write::Done), Ok(Write::Done))));
+        f.store.hold_calls(0);
+        let there = || async {
+            let text = read_marks(&t.dynamo, &t.runs, &c.team_id, &c.run).await;
+            TaskMarks::from_json(&text.unwrap().unwrap()).unwrap()
+        };
+        let m = there().await;
+        assert_eq!((m.done, m.total, m.at.len()), (2, 3, 2));
+        // Another holder has the run now: nothing of it is kept.
+        let mut late = claims();
+        late.epoch += 1;
+        let r = keep_step(&t, &late, Some(&brief), "t3", StepStatus::Done).await;
+        assert!(matches!(r, Ok(Write::Refused)));
+        assert_eq!(there().await, m);
     }
 
     fn dev(state: &str) -> Device {

@@ -231,6 +231,16 @@ Run it again if it stops part way. Afterwards `selfhost/check-access.mjs` should
 
 A hardened install can roll back only to releases that know the boundary. A release from before hardening would remove the boundary from CoderHelm's roles, which the boundary forbids. **Roll back** refuses such a release, and an automatic rollback after an unhealthy update stops instead of trying. Going back that far needs an admin: deploy the older release with administrator credentials, knowing it puts back the old way of deploying.
 
+### Rolling back and team memory
+
+Each repository's team memory is one file in the data bucket, `<team>/teams/<owner>/<repo>/memory-v2.tar.gz`. Older releases read and write `memory.tar.gz` beside it. CoderHelm moves each one over by itself after the update, checks that every learning is the same, and leaves the older file as it was. If one can't be moved, runs and the Memory page still read it, but it can't be changed and what runs learn isn't kept. CoderHelm tries it again every day.
+
+- **Rolling back within 30 days:** the older release has every learning from before the move, and what you deleted or edited since stays deleted or edited. What was learned since the move waits in the new file.
+- **Updating again:** what the older release learned, edited or deleted is taken over into the new file.
+- **After 30 days** the older file is deleted, and the bucket keeps that version for another 30 days. An older release then starts with an empty memory. The new file isn't touched, and both are joined when you update again.
+
+To delete a team's memory by hand, delete both files.
+
 ## Supply chain
 
 Releases are built by GitHub Actions from a tag on `main` and signed keylessly (Sigstore) with build provenance attestations. The updater's release check, and the command line, check two things. The release's tag must be on `main`, and signed with a CoderHelm maintainer key pinned in the code or attested by CoderHelm's automatic release workflow on `main` for that exact tag and commit. The signature must be made by exactly CoderHelm's release workflow, on that tag and from the commit the tag points to. Anything else is refused, including older releases you never ran. For Launch Stack you check `coderhelm.json` yourself, and the install checks every other file against it ([How a release is verified](#how-a-release-is-verified)). [How updates are kept safe](./updates-security.md) has the details and the commands. You can also deploy from source (`--source`) after reviewing the code.
@@ -291,6 +301,7 @@ CoderHelm **cannot** see: your code at rest, your runs, plans, reviews, memory, 
 - Someone who controls CoderHelm's hosted side could mint tokens for linked installations, read relayed events and act as the relay. Choose your own GitHub App and apps (fully private) if that is outside what you accept.
 - Messages from CoderHelm carry CoderHelm's own signature (Ed25519, key in AWS KMS), checked with public keys pinned in your signed release once a release pins them: a leaked relay key alone can't make an install accept a message. See hybrid.md, "How an install knows a message is from CoderHelm". The answers of the OAuth sign-in broker (Notion and the other OAuth integrations) are not signed yet; HTTPS and the install's client secret protect them.
 - Install requests carry no one-time number, so someone who could break HTTPS could repeat one within its 5 minutes. They would already see the same traffic, tokens included.
+- Whoever holds a team's own Slack or Microsoft Teams app can send requests in the name of its linked members, so give it only to people you trust with that.
 
 ## Security Hub
 

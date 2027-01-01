@@ -116,13 +116,20 @@ pub fn settled(st: &State, head: &str) -> bool {
     // "Not needed" from an older reading is read again: it called a change
     // to the end-to-end tests themselves a change with no page.
     let current = st.stage != Stage::NotNeeded || st.reader >= pv::READER;
+    // A check the repository's workflow skipped runs once a person puts the
+    // label on again: the head is read again.
     st.head == head
+        && st.skipped.is_empty()
         && !rerunnable
         && current
         && matches!(
             st.stage,
             Stage::NotNeeded | Stage::Checked | Stage::Blocked | Stage::Failed
         )
+}
+
+fn none_skipped(checks: &[CheckResult]) -> bool {
+    checks.iter().all(|c| c.outcome != Outcome::Skipped)
 }
 
 fn outcome_of(run: &serde_json::Value) -> Outcome {
@@ -203,14 +210,17 @@ pub(crate) fn hidden_failures(listing: &serde_json::Value, covers: &[pv::Coverin
         .collect()
 }
 
-/// The repository's preview access with its opened secret ("" when it has
-/// none). None when the team saved none.
-pub(crate) async fn load_access(
+/// The repository's preview access record; an error when it couldn't be
+/// read, which is not the same as none being saved.
+async fn access_record(
     state: &WorkerState,
     team_id: &str,
     repo: &str,
-) -> Option<(PreviewAccess, String)> {
-    let item = state
+) -> Result<
+    Option<std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue>>,
+    String,
+> {
+    state
         .dynamo
         .get_item()
         .table_name(&state.config.settings_table_name)
@@ -218,9 +228,65 @@ pub(crate) async fn load_access(
         .key("sk", attr_s(&pa::sk(repo)))
         .send()
         .await
-        .ok()?
-        .item?;
-    let a = PreviewAccess::from_item(&item)?;
+        .map(|o| o.item)
+        .map_err(|e| {
+            warn!(repo, error = %e, "Could not read the preview access");
+            e.to_string()
+        })
+}
+
+/// The repository's test account, opened, for the saved sign-in.
+pub(crate) async fn load_account(
+    state: &WorkerState,
+    team_id: &str,
+    repo: &str,
+) -> Result<Option<pa::Account>, String> {
+    let item = access_record(state, team_id, repo).await?;
+    let Some(sealed) = item
+        .as_ref()
+        .and_then(|i| i.get(pa::ACCOUNT_ATTR)?.as_s().ok())
+    else {
+        return Ok(None);
+    };
+    let kms = common::mcp_credentials::Kms {
+        client: &state.kms,
+        key_id: &state.config.secrets_key_id,
+    };
+    Ok(match pa::open_account(&kms, team_id, repo, sealed).await {
+        Ok(a) => Some(a),
+        Err(e) => {
+            warn!(repo, error = %e, "Could not open the preview's test account");
+            None
+        }
+    })
+}
+
+/// The repository's preview access without its secret. None when the team
+/// saved none.
+pub(crate) async fn load_setting(
+    state: &WorkerState,
+    team_id: &str,
+    repo: &str,
+) -> Result<Option<PreviewAccess>, String> {
+    Ok(access_record(state, team_id, repo)
+        .await?
+        .as_ref()
+        .and_then(PreviewAccess::from_item))
+}
+
+/// The repository's preview access with its opened secret ("" when it has
+/// none). None when the team saved none.
+pub(crate) async fn load_access(
+    state: &WorkerState,
+    team_id: &str,
+    repo: &str,
+) -> Result<Option<(PreviewAccess, String)>, String> {
+    let Some(item) = access_record(state, team_id, repo).await? else {
+        return Ok(None);
+    };
+    let Some(a) = PreviewAccess::from_item(&item) else {
+        return Ok(None);
+    };
     let sealed = item
         .get(pa::SECRET_ATTR)
         .and_then(|v| v.as_s().ok())
@@ -241,7 +307,7 @@ pub(crate) async fn load_access(
         }
         _ => String::new(),
     };
-    Some((a, secret))
+    Ok(Some((a, secret)))
 }
 
 /// The team's preview address template for the repository: its preview
@@ -335,8 +401,9 @@ pub fn settle(st: &mut State, from_checks: Option<Stage>, answer: &Answer, now: 
                 // preview of the head is up.
                 None => st.stage = Stage::Ready,
                 // The workflows couldn't be started, but the head has a
-                // preview: it is checked on that.
-                Some(Stage::Blocked) => {
+                // preview: it is checked on that. Not when the repository's
+                // workflow skipped them: its checks aren't called passed.
+                Some(Stage::Blocked) if st.skipped.is_empty() => {
                     st.stage = Stage::Ready;
                     st.why.clear();
                 }
@@ -422,6 +489,63 @@ pub fn settle_backend(st: &mut State, from_checks: Option<Stage>, now: &str) {
         }
         _ => {}
     }
+}
+
+/// Ends the wait for checks the repository's own workflow skipped
+/// (`common::deploy_label::skipped`): blocked with the reason, never
+/// checked, whatever else passed. `again`: this head ended that way before,
+/// and stays unchecked until they run. Returns the stage, and when a skip
+/// that may still be another event's is known (unix seconds). Pure.
+pub fn end_skipped(
+    st: &mut State,
+    stage: Stage,
+    again: bool,
+    covers: &[pv::Covering],
+    f: &common::deploy_label::SkipFacts<'_>,
+) -> (Stage, Option<i64>) {
+    use common::deploy_label::{unproven, Skipped};
+    if !matches!(stage, Stage::Triggered | Stage::Ready) {
+        return (stage, None);
+    }
+    // Off a draft what passed is enough for ready, unless what was skipped
+    // is the deploy or its checks.
+    let counts = |names: &[String]| stage == Stage::Triggered || again || unproven(names);
+    match common::deploy_label::skipped(covers, &st.checks, f) {
+        Skipped::Answer(names) if counts(&names) => {
+            let line = common::deploy_label::skipped_line(&names, &st.checks);
+            st.why = if st.why.trim().is_empty() {
+                line
+            } else {
+                format!("{}; {line}", st.why)
+            };
+            st.skipped = names;
+            (Stage::Blocked, None)
+        }
+        Skipped::Pending { names, known_at } if counts(&names) => (Stage::Triggered, known_at),
+        _ => (stage, None),
+    }
+}
+
+/// When a pending state's wait ends (RFC 3339), "" when nothing is waited
+/// for by the clock: its budget, the grace a head with nothing published
+/// gets, or the time a skip is known (`skip_known`). Pure.
+pub fn due_at(st: &State, nothing_yet: bool, skip_known: Option<i64>) -> String {
+    let Ok(since) = chrono::DateTime::parse_from_rfc3339(&st.waiting_since) else {
+        return String::new();
+    };
+    if !matches!(st.stage, Stage::Triggered | Stage::Deploying) {
+        return String::new();
+    }
+    let mins = if nothing_yet {
+        pf::GRACE_MINS
+    } else {
+        pf::WAIT_BUDGET_MINS
+    };
+    let end = since.with_timezone(&chrono::Utc) + chrono::Duration::minutes(mins);
+    skip_known
+        .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+        .map_or(end, |t| t.min(end))
+        .to_rfc3339()
 }
 
 /// The workflow files at `git_ref`, with their text.
@@ -735,6 +859,7 @@ pub async fn advance(
         .filter(|w| !w.is_empty())
         .unwrap_or_else(|| now.clone());
     let mut from_checks = None;
+    let mut skip_known = None;
     if plan.has_path() {
         let mut results = covering_results(&runs, &plan.covers);
         // Start what the workflows need: once per label per head. The
@@ -772,8 +897,9 @@ pub async fn advance(
         }
         // A label a person or another app took off stays off, whoever's it is.
         let mut add = Vec::new();
+        let mut events = None;
         if !want.is_empty() {
-            let events = gh.list_issue_events(p.owner, p.repo, p.number).await.ok();
+            events = gh.list_issue_events(p.owner, p.repo, p.number).await.ok();
             let bots = super::deploy_label::workflow_logins(gh).await;
             let bots: Vec<&str> = bots.iter().map(String::as_str).collect();
             let (put, off) = common::deploy_label::put_back(&want, events.as_ref(), &bots);
@@ -878,6 +1004,43 @@ pub async fn advance(
                 .collect::<Vec<_>>()
                 .join("; ");
         }
+        // Skipped with its label on and nothing of it running: whether the
+        // repository's workflow decided that, or its run is still to come. A
+        // label added just now has its run ahead of it.
+        let again = same_head.is_some_and(|s| !s.skipped.is_empty());
+        if matches!(stage, Stage::Triggered | Stage::Ready)
+            && add.is_empty()
+            && !none_skipped(&st.checks)
+        {
+            if events.is_none() {
+                events = gh.list_issue_events(p.owner, p.repo, p.number).await.ok();
+            }
+            let head_runs = gh
+                .list_workflow_runs_for_sha(p.owner, p.repo, &head)
+                .await
+                .ok();
+            let labels: Vec<String> = on_pr.iter().chain(&st.labels_added).cloned().collect();
+            let draft_gated = st.draft_gated.clone();
+            let unix =
+                |t: &str| chrono::DateTime::parse_from_rfc3339(t).map_or(0, |t| t.timestamp());
+            let facts = common::deploy_label::SkipFacts {
+                workflows: &wfs,
+                draft_gated: &draft_gated,
+                labels: &labels,
+                events: events.as_ref(),
+                runs: head_runs.as_deref(),
+                waiting_since: unix(&st.waiting_since),
+                now: unix(&now),
+            };
+            (stage, skip_known) = end_skipped(&mut st, stage, again, &waits, &facts);
+            if !st.skipped.is_empty() {
+                info!(pr = p.number, checks = ?st.skipped, "The repository's workflow skipped the label's checks; they are not waited for");
+            }
+        }
+        // The label was put on again after such a skip: a new wait.
+        if again && st.skipped.is_empty() {
+            st.waiting_since = now.clone();
+        }
         from_checks = Some(stage);
     }
     if !visible {
@@ -888,6 +1051,7 @@ pub async fn advance(
             st.why = tests_why(&tests);
         }
         settle_backend(&mut st, from_checks, &now);
+        st.due_at = due_at(&st, false, skip_known);
         if !tests.is_empty() && st.stage == Stage::NotNeeded {
             // Nothing of the repository's runs the suite on a pull request:
             // said, never "not needed".
@@ -903,7 +1067,8 @@ pub async fn advance(
     // Where the head's preview is, wherever the team's host or CI
     // publishes it.
     let repo_full = format!("{}/{}", p.owner, p.repo);
-    let access = load_access(state, p.team_id, &repo_full).await;
+    // Not read is not "none": the next look reads it again.
+    let access = load_access(state, p.team_id, &repo_full).await.ok()?;
     let template = template_of(
         state,
         p.team_id,
@@ -925,6 +1090,8 @@ pub async fn advance(
     let answer = pf::resolve(&seen, &changed, &pf::apps_of(&tree));
     info!(pr = p.number, sightings = seen.len(), answer = ?answer, "Read where the head's preview is");
     settle(&mut st, from_checks, &answer, &now);
+    let nothing_yet = from_checks.is_none() && matches!(answer, Answer::Nothing);
+    st.due_at = due_at(&st, nothing_yet, skip_known);
     // Captured on this head already: it stays checked.
     if st.stage == Stage::Ready {
         if let Some(prev) = same_head.filter(|s| !s.shots.is_empty() || s.stage == Stage::Checked) {
@@ -968,8 +1135,13 @@ pub async fn capture(
     let base = pv::capture_base(&st.url);
     let repo_full = format!("{}/{}", p.owner, p.repo);
     let (kind, secret) = match load_access(state, p.team_id, &repo_full).await {
-        Some((a, s)) if a.kind != pa::Kind::None && !s.is_empty() => (a.kind, s),
-        _ => (pa::Kind::None, String::new()),
+        Ok(Some((a, s))) if a.kind != pa::Kind::None && !s.is_empty() => (a.kind, s),
+        Ok(_) => (pa::Kind::None, String::new()),
+        Err(_) => {
+            // Captured on the next look.
+            st.stage = Stage::Ready;
+            return;
+        }
     };
     let hide = |t: &str| {
         if secret.is_empty() {

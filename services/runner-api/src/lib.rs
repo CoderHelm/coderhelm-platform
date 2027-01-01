@@ -18,6 +18,7 @@
 //!   [`SCOPE`]), and refreshing its tokens.
 //! - [`poll`]: the long poll, which is also the heartbeat.
 //! - [`run`]: claiming an offer, the run's brief, finishing.
+//! - [`run_now`]: what a run does now, for programs that follow runs.
 //! - [`progress`]: progress summaries, their schema and redaction rules.
 //! - [`upload`]: the commits a run uploads, and the diff hash that binds
 //!   them to its progress posts.
@@ -43,6 +44,8 @@
 //!   already allow, put to the person.
 //! - [`handed`]: taking a run over on the person's machine, and giving it
 //!   back.
+//! - [`open_here`]: "Work on it in Claude Code" on the run page, and the
+//!   window it opens on the person's machine.
 //! - [`steer`]: talking to a run from the terminal, and a run on this
 //!   machine hearing what people tell it.
 //! - [`plan_here`]: planning on the person's machine, its folder, and the
@@ -55,9 +58,12 @@ pub mod commands;
 pub mod data;
 pub mod enrol;
 pub mod evidence;
+pub mod goes_on;
 pub mod handed;
 pub mod machines;
+pub mod mcp_shown;
 pub mod notify;
+pub mod open_here;
 pub mod own_mcp;
 pub mod paths;
 pub mod plan_here;
@@ -69,12 +75,14 @@ pub mod recheck;
 pub mod repro;
 pub mod review;
 pub mod run;
+pub mod run_now;
 pub mod scan;
 pub mod services;
 pub mod setup;
 pub mod steer;
 pub mod summary;
 pub mod team_work;
+pub mod tickets;
 pub mod unchecked;
 pub mod upload;
 pub mod usage;

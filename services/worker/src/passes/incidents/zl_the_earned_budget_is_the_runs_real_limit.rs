@@ -211,7 +211,7 @@ fn every_loop_prints_the_line_and_every_brief_that_promises_it_binds_a_budget() 
     assert!(loop_src.contains("common::usage::earned_line()"));
     assert!(loop_src.contains("common::usage::earned_wrap_up()"));
     let rewards = src("passes/rewards.rs");
-    assert!(rewards.contains("bind_run_budget("));
+    assert!(rewards.contains("bind_build_budget("));
     assert!(rewards.contains("bind_unit_budget("));
     let ceiling = src("passes/run_ceiling.rs");
     assert!(ceiling.contains("earned::bind_run_budget("));

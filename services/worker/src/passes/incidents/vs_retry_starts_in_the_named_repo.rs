@@ -195,8 +195,16 @@ fn the_tickets_branch_in_the_named_repo_is_the_one_continued() {
     let src = mod_src();
     let run = fn_src(src, "\nasync fn run_passes(");
     let branch = run
-        .find("let mut branch_name = if can_skip_implement")
+        .find("let own_branch = if let Some(branch) = kept_branch")
         .unwrap();
+    // The branch kept from an earlier step comes from the checkpoint alone,
+    // and a run that started over has none: it is read after that decision.
+    let kept_from = run[..branch].rfind("let kept_branch = checkpoint").unwrap();
+    let checkpoint = run
+        .find("inherited_checkpoint(state, msg, run_id, &github, usage)")
+        .unwrap();
+    assert!(run.find("repo_pick::retry_start(").unwrap() < checkpoint);
+    assert!(checkpoint < kept_from);
     let own_open = run[..branch]
         .rfind("history\n        .own_open_pr(&format!(\"{}/{}\", msg.repo_owner, msg.repo_name))")
         .unwrap();
@@ -205,8 +213,10 @@ fn the_tickets_branch_in_the_named_repo_is_the_one_continued() {
     // A branch the ticket already has here, with no pull request, is kept
     // with its commits (never reset to the base and made again), and the
     // coder is told it holds earlier work.
-    assert!(run
-        .contains("let keep_own_branch = (same_run || retry_keeps_branch || retry_started_over)"));
+    let words: Vec<&str> = run.split_whitespace().collect();
+    assert!(words.join(" ").contains(
+        "let keep_own_branch = (same_run || retry_keeps_branch || retry_started_over || on_kept_work)"
+    ));
     let decide = run.find("repo_pick::retry_start(").unwrap();
     assert!(run[decide..decide + 700].contains("retry_started_over = true;"));
     let kept = run.find("} else if keep_own_branch {").unwrap();

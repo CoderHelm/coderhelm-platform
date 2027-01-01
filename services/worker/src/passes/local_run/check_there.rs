@@ -8,14 +8,15 @@
 //! wrong (`Brief::check_only`). The cloud's sandbox runs the checks when
 //! the machine can't, at once or after [`WAIT_MINUTES`].
 
-use common::local_runs::api::machines::{Executor, RouteReason, WhereWhy};
+use common::local_runs::api::machines::{Executor, LocalState, RouteReason, WhereWhy};
 use common::local_runs::api::run::{Brief, CheckOnly, CHECK_ONLY_RUNNER};
 use common::local_runs::route::{ready_for, Decision, Machine, ONLINE_SECS};
+use common::local_runs::sent;
 use common::local_runs::store::{state_str, RunRecord, Tables, Write};
 use common::local_runs::LandMessage;
 use tracing::warn;
 
-use super::{now, s};
+use super::{n, now, s};
 use crate::models::TicketMessage;
 use crate::WorkerState;
 
@@ -24,7 +25,7 @@ use crate::WorkerState;
 const WAIT_MINUTES: u32 = 5;
 pub(crate) const WAIT_SECS: i64 = WAIT_MINUTES as i64 * 60;
 /// The landing a round that only checks came from, kept beside its brief.
-const FIRST: &str = "first-landing";
+const FIRST: &str = common::local_runs::check_again::FIRST_LANDING;
 
 /// The code that lands and that nobody has checked yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,13 +105,15 @@ pub(crate) async fn machine(
     }
 }
 
-/// Offers the round. An error leaves the checks to the cloud.
+/// Offers the round, for the landing that holds the run's lease at `epoch`.
+/// An error leaves the checks to the cloud.
 pub(crate) async fn offer(
     state: &WorkerState,
     t: &Tables,
     m: &LandMessage,
     rec: &RunRecord,
     ask: &Ask,
+    epoch: u64,
 ) -> Result<(), String> {
     let (team, run_id) = (m.team_id.as_str(), m.run_id.as_str());
     let key = |round, name| Tables::blob_key(team, run_id, round, name);
@@ -144,6 +147,13 @@ pub(crate) async fn offer(
         description: ask.description.clone(),
     });
     t.put_blob(&key(round, FIRST), m).await?;
+    // Before anyone can take the round: what it has, nobody says later.
+    let has = sent::checks(rec, round, &m.upload_key);
+    let holder = common::local_runs::landing::HOLDER;
+    match t.fenced(team, run_id, holder, epoch, &has, None).await? {
+        Write::Done => {}
+        Write::Refused => return Err("the landing is somebody else's now".into()),
+    }
     // What a fix round goes on from in the cloud.
     for name in ["message", "parts"] {
         if let Some(v) = t.blob::<serde_json::Value>(&key(m.round, name)).await? {
@@ -163,6 +173,7 @@ pub(crate) async fn offer(
         triggers: Vec::new(),
         what: vec!["checking the code that lands".into()],
         approved: true,
+        there: None,
     };
     let tag = rec.team_kind.map(|kind| super::team::TeamTag {
         kind,
@@ -200,10 +211,18 @@ pub(crate) async fn first_landing(
     run_id: &str,
     round: u32,
 ) -> Option<LandMessage> {
-    t.blob(&Tables::blob_key(team, run_id, round, FIRST))
-        .await
-        .ok()
-        .flatten()
+    let read = read_first(t, team, run_id, round).await;
+    read.ok().flatten()
+}
+
+/// The same, or that it couldn't be read.
+pub(crate) async fn read_first(
+    t: &Tables,
+    team: &str,
+    run_id: &str,
+    round: u32,
+) -> Result<Option<LandMessage>, String> {
+    t.blob(&Tables::blob_key(team, run_id, round, FIRST)).await
 }
 
 /// The landing is settled: nothing waits for the machine any more.
@@ -226,53 +245,91 @@ fn ended(work: Option<&str>, reason: RouteReason) -> &'static str {
     }
 }
 
+/// Who holds a run while its first landing is taken back; each try adds a
+/// name of its own.
+const HOLDER: &str = "cloud:check-there:";
+
+/// The landing of a try that didn't get it queued, and the try's holder.
+pub(crate) struct Back {
+    pub landing: LandMessage,
+    holder: String,
+}
+
+/// Whether `rec`, read after the try `back` gave up, is the run as `before`
+/// had it, or as that very try left it: nobody else moved it meanwhile.
+pub(crate) fn still_ours(rec: &RunRecord, before: &RunRecord, back: &Back) -> bool {
+    rec.lease.epoch == before.lease.epoch
+        || (begun(rec, before.lease.epoch) && rec.lease.holder == back.holder)
+}
+
+/// Whether a try took the first landing back from the machine's `epoch`, or
+/// from an earlier try's, and got no further.
+pub(crate) fn begun(rec: &RunRecord, epoch: u64) -> bool {
+    rec.executor == Executor::Local
+        && rec.lease.epoch > epoch
+        && rec.state == Some(LocalState::Checking)
+        && rec.lease.holder.starts_with(HOLDER)
+}
+
 /// The run moves to the cloud while its machine was to check finished
-/// work: the work lands with the cloud's checks, and nothing is written
-/// again. `Ok` when that is on its way (or someone else moved the run),
-/// `Err` when the run moves as any other does, from this landing if any.
+/// work: `first` lands with the cloud's checks, and nothing is written
+/// again. `Ok` when that is on its way, `Err` when the run moves as any
+/// other does, from the landing given back. Then the run may have changed:
+/// it is read again ([`still_ours`]).
 pub(crate) async fn to_cloud(
     state: &WorkerState,
     t: &Tables,
     team: &str,
-    run_id: &str,
+    rec: &RunRecord,
+    work: Option<&common::local_runs::store::Work>,
+    first: LandMessage,
     reason: RouteReason,
-) -> Result<(), Option<LandMessage>> {
-    let Ok(Some(rec)) = t.run_local(team, run_id).await else {
-        return Err(None);
+) -> Result<(), Back> {
+    let run_id = rec.run_id.as_str();
+    let holder = format!("{HOLDER}{}", ulid::Ulid::new());
+    let round = work.map_or(rec.round, |w| w.round);
+    let epoch = rec.lease.epoch + 1;
+    let landing = LandMessage {
+        epoch,
+        cloud: ended(work.map(|w| w.state.as_str()), reason).into(),
+        ..first.clone()
     };
-    let work = t.work(team, &rec.person, run_id).await.ok().flatten();
-    let round = work.as_ref().map_or(rec.round, |w| w.round);
-    let Some(first) = first_landing(t, team, run_id, round).await else {
-        return Err(None);
-    };
-    let checking = state_str(common::local_runs::api::machines::LocalState::Checking);
-    let sets = [("local_state", s(checking))];
-    let holder = super::land::LAND_HOLDER;
+    let mut sets = vec![
+        ("local_state", s(state_str(LocalState::Checking))),
+        // Its work stays the run's, whatever fails.
+        sent::sent_now(now()),
+        // The round goes from the queue below: only the run names it then.
+        ("local_round", n(round)),
+    ];
+    sets.extend(sent::goes_on_from(rec, &first.upload_key));
+    sets.extend(common::local_runs::landing::keep(&landing, now()));
     match t
-        .take_over(team, run_id, rec.lease.epoch, holder, now(), &sets)
+        .take_over(team, run_id, rec.lease.epoch, &holder, now(), &sets)
         .await
     {
         Ok(Write::Done) => {}
-        Ok(Write::Refused) => return Ok(()),
+        // Someone else moved the run, or this very write was sent twice.
+        Ok(Write::Refused) => {
+            return Err(Back {
+                landing: first,
+                holder,
+            })
+        }
         Err(e) => {
             warn!(run_id, error = %e, "Local runs: the landing couldn't be taken back");
-            return Err(Some(first));
+            return Err(Back {
+                landing: first,
+                holder,
+            });
         }
     }
-    let epoch = rec.lease.epoch + 1;
-    let _ = t.release(team, run_id, holder, epoch, &[]).await;
     let _ = t.delete_work(team, &rec.person, run_id).await;
+    // Not queued: the work is kept on the run, and the sweep sends it.
+    let msg = crate::models::WorkerMessage::LocalLand(landing);
+    super::send_later(state, run_id, &msg, 0).await;
     settled(t, team, run_id, round).await;
-    let landing = LandMessage {
-        epoch,
-        cloud: ended(work.as_ref().map(|w| w.state.as_str()), reason).into(),
-        ..first
-    };
-    let msg = crate::models::WorkerMessage::LocalLand(landing.clone());
-    match super::send_later(state, run_id, &msg, 0).await {
-        true => Ok(()),
-        false => Err(Some(landing)),
-    }
+    let _ = t.release(team, run_id, &holder, epoch, &[]).await;
+    Ok(())
 }
 
 #[cfg(test)]

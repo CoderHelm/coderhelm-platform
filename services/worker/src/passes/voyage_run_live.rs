@@ -48,6 +48,9 @@ impl<'a> Live<'a> {
         v: &Voyage,
         item_id: &str,
         direction: &str,
+        // Who wrote it, their id and name; nobody when CoderHelm tells the
+        // round itself.
+        theirs: Option<(&str, &str)>,
         keep_plan: bool,
     ) -> Result<(), String> {
         let it = v
@@ -78,8 +81,20 @@ impl<'a> Live<'a> {
         msg.requester = Some(common::requester::Requester::coderhelm(
             common::requester::VOYAGE,
         ));
+        // The run's planner reads it, or its coder beside the plan.
+        use common::steer::{Message, Route, Source};
+        let source = match theirs {
+            Some(_) => Source::Voyage,
+            None => Source::Own,
+        };
+        let (who, name) = theirs.unwrap_or_default();
+        let word = Message::new(who, name, source, direction, Route::Carried);
+        msg.words.push(word);
         if !keep_plan {
             msg.resume_from = None;
+            let at = chrono::Utc::now().to_rfc3339();
+            let told = common::ticket_comments::told("voyage-direction", "", direction, &at);
+            msg.answers.push(told);
         }
         if keep_plan {
             msg.route_override = Some("cloud".into());
@@ -634,18 +649,26 @@ impl Ports for Live<'_> {
                         round: super::local_run::hand_off::FIRST_ROUND,
                         tick: common::local_runs::Tick::ToCloud {
                             reason: "override_cloud".into(),
+                            epoch: None,
                         },
                     },
                 ))
                 .await
             }
-            Effect::FixRound { item_id, note } => {
+            Effect::FixRound {
+                item_id,
+                note,
+                by,
+                by_name,
+            } => {
                 let direction = if note.trim().is_empty() {
                     "Fix what made the checks fail, from the failing check's evidence.".to_string()
                 } else {
                     note.clone()
                 };
-                self.round_again(team, v, item_id, &direction, true).await
+                let theirs = (!note.trim().is_empty()).then_some((by.as_str(), by_name.as_str()));
+                self.round_again(team, v, item_id, &direction, theirs, true)
+                    .await
             }
             Effect::MarkFlaky { item_id } => {
                 self.round_again(
@@ -653,11 +676,17 @@ impl Ports for Live<'_> {
                     v,
                     item_id,
                     common::voyage_run::replan::FLAKY_DIRECTION,
+                    None,
                     true,
                 )
                 .await
             }
-            Effect::NewApproach { item_id, note } => {
+            Effect::NewApproach {
+                item_id,
+                note,
+                by,
+                by_name,
+            } => {
                 // A new plan: it waits for a yes whatever the voyage's
                 // approval setting says (`rows::force_yes`).
                 common::voyage_run::rows::put_force(&self.store, team, &v.id, item_id).await?;
@@ -665,7 +694,8 @@ impl Ports for Live<'_> {
                     "Plan a different approach from the last run's. {}",
                     note.trim()
                 );
-                self.round_again(team, v, item_id, direction.trim(), false)
+                let theirs = (!note.trim().is_empty()).then_some((by.as_str(), by_name.as_str()));
+                self.round_again(team, v, item_id, direction.trim(), theirs, false)
                     .await
             }
             Effect::TellPerson { item_id, person } => {
@@ -772,7 +802,16 @@ impl Ports for Live<'_> {
         };
         match pr["head"]["ref"].as_str() {
             Some(branch) if branch.starts_with("coderhelm/") => {
-                gh.delete_branch(o, r, branch).await.is_ok()
+                let base = pr["base"]["ref"].as_str().unwrap_or("");
+                let at = (o, r, n);
+                match super::pr_holder::drop_branch(self.state, &gh, team, at, (branch, base)).await
+                {
+                    Ok(()) => true,
+                    Err(e) => {
+                        info!(pr = n, branch, why = %e, "Abandon: the branch stays");
+                        false
+                    }
+                }
             }
             _ => false,
         }
@@ -789,6 +828,7 @@ impl Ports for Live<'_> {
                     round: super::local_run::hand_off::FIRST_ROUND,
                     tick: common::local_runs::Tick::ToCloud {
                         reason: "voyage_abandoned".into(),
+                        epoch: None,
                     },
                 },
             ))
@@ -998,11 +1038,13 @@ pub(crate) async fn item_of_run(
 
 /// A planned run of a voyage item: whether its plan waits for a person's yes
 /// (`voyage_run::plan_written`). `Some(name)`: hold the run for that person.
+/// `unseen`: the yes that is there was to another plan, so it asks anyway.
 pub(crate) async fn plan_hold(
     state: &WorkerState,
     msg: &crate::models::TicketMessage,
     run_id: &str,
     plan: &crate::passes::plan::PlanResult,
+    unseen: bool,
 ) -> Option<String> {
     let (voyage_id, item_id) = item_of_run(state, msg).await?;
     let live = Live::new(state);
@@ -1019,7 +1061,8 @@ pub(crate) async fn plan_hold(
     let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
     let shape = common::voyage_run::gates::PlanShape::of(&repo, tasks.len() as u32, &files);
     let force =
-        common::voyage_run::rows::take_force(&live.store, &msg.team_id, &voyage_id, &item_id).await;
+        common::voyage_run::rows::take_force(&live.store, &msg.team_id, &voyage_id, &item_id).await
+            || unseen;
     match super::voyage_run::plan_written(&live, &msg.team_id, &voyage_id, &item_id, &shape, force)
         .await
     {

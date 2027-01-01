@@ -85,12 +85,12 @@ pub fn make(c: &Claimed, run_root: &Path) -> Result<Vec<Copy>, &'static str> {
 }
 
 /// Removes the parts' copies, and their clones unless the team keeps
-/// clones.
+/// clones. A copy that stays keeps its clone.
 pub fn remove(copies: &[Copy], keep_clones: bool) {
     for c in copies {
-        crate::project::remove_worktree_of(&home::clone_dir(&c.repo), &c.worktree);
-        if !keep_clones {
-            home::remove(&home::clone_dir(&c.repo));
+        let clone = home::clone_dir(&c.repo);
+        if crate::project::remove_worktree_of(&clone, &c.worktree) && !keep_clones {
+            crate::copies::drop_clone(&c.repo);
         }
     }
 }
@@ -125,6 +125,21 @@ pub fn brief_of(b: &Brief, p: &runner_api::run::RepoPart) -> Brief {
 /// Whether the copy's last commit differs from its base.
 pub fn changed(worktree: &Path, base: &str) -> bool {
     git::out(worktree, &["diff", "--name-only", base, "HEAD"]).is_ok_and(|o| !o.trim().is_empty())
+}
+
+/// Commits what each copy holds for the round's end. False, said in the run's
+/// log, when one couldn't be.
+pub fn saved(run: &str, copies: &[Copy], ticket: &str) -> bool {
+    let message = format!("{ticket}: finish the round");
+    let mut all = true;
+    for c in copies {
+        if git::commit_all(&c.worktree, &message).is_err() {
+            let line = format!("{}: {}", c.repo, crate::run::NOT_SAVED);
+            crate::runlog::write(run, "error", &line);
+            all = false;
+        }
+    }
+    all
 }
 
 /// The work to upload for each part: its commits since its base, with

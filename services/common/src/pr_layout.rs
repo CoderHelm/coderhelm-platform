@@ -34,13 +34,18 @@ const FOLD_OPEN: &str = "<details><!-- fold -->";
 const FOLD_CLOSE: &str = "</details><!-- fold -->";
 
 /// The blocks of CoderHelm's that stay in sight: each exists only when
-/// something is wrong.
+/// something is wrong, when a person asked for it (`asked`,
+/// [`crate::asked_words`]), or (`stack`) when another pull request goes first. A
+/// stack block can also hold the pull request as a draft
+/// (`worker::passes::stack::hold`), so it is never left out.
 const VISIBLE_BLOCKS: &[&str] = &[
+    "stack",
     "elsewhere",
     "draft-status",
     "objections",
     "open-findings",
     "unfinished",
+    "asked",
 ];
 
 /// CoderHelm's blocks that stay in the description, collapsed, under
@@ -152,8 +157,11 @@ impl Part {
     fn has_content(&self) -> bool {
         self.lines.iter().any(|l| {
             let t = l.trim();
+            // `#42 was closed` is a pull request, not a heading.
+            let after = t.trim_start_matches('#');
+            let heading = after.len() < t.len() && (after.is_empty() || after.starts_with(' '));
             !(t.is_empty()
-                || t.starts_with('#')
+                || heading
                 || (t.starts_with("<!--") && t.ends_with("-->"))
                 || t.starts_with("<a name="))
         })
@@ -687,6 +695,40 @@ mod tests {
                 assert_eq!(out.lines().nth(i + 1), Some(""), "{out}");
             }
         }
+    }
+
+    #[test]
+    fn what_a_person_asked_for_stays_in_sight() {
+        use crate::asked_words::{Asked, LABEL};
+        let mut asked = Asked::default();
+        asked.add("Ana starts it on Monday.");
+        let body = body().replace(
+            "\n\n## Risk\n",
+            &format!("\n\n{}\n\n## Risk\n", asked.block()),
+        );
+        let out = layout(&body);
+        let said = format!("{LABEL}\n- Ana starts it on Monday.");
+        assert!(visible(&out).contains(&said), "{out}");
+        assert!(out.find("coderhelm:lead") < out.find(LABEL), "{out}");
+        assert_eq!(layout(&out), out);
+    }
+
+    #[test]
+    fn what_a_pull_request_builds_on_stays_with_its_hold() {
+        let stack = "<!-- coderhelm:stack -->\n## Repeats #42\n\nMerge order: #42 first, then \
+                     this one.\n<!-- coderhelm:stack-hold -->\n<!-- /coderhelm:stack -->";
+        let out = layout(&format!("{}\n\n{stack}", body()));
+        assert!(out.contains(stack), "{out}");
+        assert!(visible(&out).contains("#42 first, then this one."), "{out}");
+        assert_eq!(layout(&out), out);
+    }
+
+    #[test]
+    fn one_line_that_begins_with_a_number_is_text() {
+        let stack = "<!-- coderhelm:stack -->\n#42 goes first.\n<!-- /coderhelm:stack -->";
+        let out = layout(&format!("{}\n\n{stack}", body()));
+        assert!(out.contains(stack), "{out}");
+        assert_eq!(layout(&out), out);
     }
 
     #[test]

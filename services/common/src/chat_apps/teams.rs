@@ -167,6 +167,11 @@ pub fn activity(v: &Value) -> Option<What> {
     if user.is_empty() || user == bot || user.starts_with("28:") {
         return None;
     }
+    // Teams' ids are unique within a conversation only.
+    let event = Some(st(v, "id"))
+        .filter(|id| !id.is_empty())
+        .map(|id| format!("{conversation}:{id}"))
+        .unwrap_or_default();
     let from = From {
         app,
         workspace,
@@ -175,7 +180,7 @@ pub fn activity(v: &Value) -> Option<What> {
         user,
         user_workspace: String::new(),
         external: data["channel"]["type"].as_str() == Some("shared"),
-        event: st(v, "id"),
+        event,
         service_url,
         group,
     };

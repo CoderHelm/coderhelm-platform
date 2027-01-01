@@ -68,10 +68,18 @@ pub fn commits_to_without(
         });
         out.retain(|c| !c.files.is_empty());
     }
+    let mut changes = Vec::new();
     for sha in &shas {
+        changes.push((sha, git::changes(worktree, sha)?));
+    }
+    let all = changes.iter().flat_map(|(_, all)| all);
+    let all: std::collections::BTreeSet<&String> = all.map(|ch| &ch.path).collect();
+    let all: Vec<String> = all.into_iter().cloned().collect();
+    let left_out = crate::nested::left_out_of(worktree, &all)?;
+    for (sha, all) in changes {
         let mut files = Vec::new();
-        for ch in git::changes(worktree, sha)? {
-            if runner_api::project::is_brought(&ch.path, brought) {
+        for ch in all {
+            if runner_api::project::is_brought(&ch.path, brought) || left_out.contains(&ch.path) {
                 continue;
             }
             if ch.status == 'A' && ch.mode == upload::MODE_GITLINK {

@@ -82,6 +82,13 @@ fn s(item: &Item, key: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Why nothing goes on with a run its person took over, in words for the
+/// page; `None` when nobody has it. An answer, a Retry or a comment would
+/// start another run beside them.
+pub fn person_has(item: &Item) -> Option<String> {
+    common::local_runs::store::person_has(item)
+}
+
 /// Why a run can't take answers now, in words for a person; `None` when it
 /// can. Pure, so the rules are tested on their own.
 pub fn not_answerable(status: &str, has_questions: bool) -> Option<String> {
@@ -121,7 +128,8 @@ pub fn not_answerable(status: &str, has_questions: bool) -> Option<String> {
         the work: the answers are posted on the ticket or issue as a reply from you, kept on the \
         run, and the ticket starts again as a new run whose plan reads them word for word. The \
         old run becomes `retried` with `continued_run_id` set. A run that isn't `needs_input` \
-        any more (answered, retried or closed meanwhile) is refused with `409`.",
+        any more (answered, retried or closed meanwhile), or that somebody took over, is refused \
+        with `409`.",
     params(("run_id" = String, Path, description = "The run's id.", example = "01JB8X6F4M2C9QZ3T7V5W1K0HA")),
     request_body = AnswerRun,
     responses(
@@ -193,6 +201,9 @@ pub async fn answer(
         .map(|a| a.questions.clone())
         .unwrap_or_default();
     if let Some(why) = not_answerable(&s(&item, "status"), !questions.is_empty()) {
+        return Err(refuse(StatusCode::CONFLICT, &why));
+    }
+    if let Some(why) = person_has(&item) {
         return Err(refuse(StatusCode::CONFLICT, &why));
     }
 
@@ -276,7 +287,9 @@ pub async fn answer(
         &given,
     )
     .await;
-    let comment_url = post_reply(state, &item, &person.public, &answers).await;
+    let reply = Box::pin(post_reply(state, &item, &person.public, &answers));
+    let comment_url =
+        super::ticket_comments::writing_for(state, &claims.team_id, run_id, reply).await;
     let posted = comment_url.is_some();
     if let Some(Some(url)) = &comment_url {
         let _ = state
@@ -405,7 +418,14 @@ async fn claim(
             "SET #status = :s, status_run_id = :sri, updated_at = :t, #a = :a, \
              continued_run_id = :nr, answered_by = :by",
         )
-        .condition_expression("#status = :waiting")
+        .condition_expression(format!(
+            "#status = :waiting AND {}",
+            common::local_runs::store::NOT_TAKEN
+        ))
+        .expression_attribute_values(
+            ":taken",
+            AttributeValue::S(common::local_runs::store::TAKEN.into()),
+        )
         .expression_attribute_names("#status", "status")
         .expression_attribute_names("#a", run_questions::FIELD_ANSWERS)
         .run_status(
@@ -867,7 +887,9 @@ mod tests {
         // The run is claimed only while it still waits, with the answer.
         let updates = f.ops("UpdateItem");
         let claim = &updates[0];
-        assert_eq!(claim["ConditionExpression"], "#status = :waiting");
+        let held = claim["ConditionExpression"].as_str().unwrap();
+        assert!(held.starts_with("#status = :waiting AND "), "{held}");
+        assert!(held.contains(common::local_runs::store::NOT_TAKEN));
         assert_eq!(
             claim["ExpressionAttributeValues"][":waiting"]["S"],
             "needs_input"
@@ -919,6 +941,37 @@ mod tests {
         );
     }
 
+    /// What looks like a secret in an answer isn't written on the ticket, and
+    /// the run's page says that something was left out.
+    #[tokio::test]
+    async fn a_secret_in_an_answer_stays_off_the_ticket() {
+        use common::left_out::{LEFT_OUT, PAGE_LINE};
+        // Built here, so no file holds one.
+        let token = format!("{}_{}", "ghp", "R8kq2ZxV7mWb4Lt9Nc3Yf6Hd1Ps5Jg0Ae8Uo");
+        for (says, left_out) in [
+            (format!("Use {token} there."), true),
+            ("Use 40.".into(), false),
+        ] {
+            let (fake, state) = fixture("needs_input").await;
+            let out = answer(&state, &claims("member"), RUN, body(&[("q2", &says)])).await;
+            assert!(out.unwrap().posted);
+            let f = fake.lock().unwrap();
+            let posted = f.ops("/jira-comment");
+            let text = posted[0]["comment"].as_str().unwrap();
+            assert!(!posted[0].to_string().contains(&token), "{text}");
+            assert_eq!(
+                text.contains(&format!("A: Use {LEFT_OUT} there.")),
+                left_out,
+                "{text}"
+            );
+            let noted = f
+                .ops("UpdateItem")
+                .iter()
+                .any(|u| u.to_string().contains(PAGE_LINE));
+            assert_eq!(noted, left_out);
+        }
+    }
+
     /// The open pull request notice, answered with its "Open my own" button:
     /// the choice is on the ticket's record before the next run starts.
     #[tokio::test]
@@ -962,6 +1015,27 @@ mod tests {
         let sent = f.ops("SendMessage");
         let msg: Value = serde_json::from_str(sent[0]["MessageBody"].as_str().unwrap()).unwrap();
         assert_eq!(msg["answers"][0]["decision"], "open_pr:acme/web#12");
+    }
+
+    /// A run its person has takes no answer: another run would start beside
+    /// them. The refusal says who has it.
+    #[tokio::test]
+    async fn a_run_somebody_took_over_takes_no_answer() {
+        let (fake, state) = fixture("needs_input").await;
+        {
+            let mut f = fake.lock().unwrap();
+            let run = f.items.get_mut("runs").unwrap();
+            run["local_state"] = json!({"S": "taken_over"});
+            run["runner_person_name"] = json!({"S": "Priya"});
+        }
+        let said = body(&[("q1", "Production only.")]);
+        let Err((code, why)) = answer(&state, &claims("member"), RUN, said).await else {
+            panic!("the answer was taken");
+        };
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert!(why.0.to_string().contains("Priya took this run over"));
+        let f = fake.lock().unwrap();
+        assert!(f.ops("UpdateItem").is_empty() && f.ops("SendMessage").is_empty());
     }
 
     #[tokio::test]

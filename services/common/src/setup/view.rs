@@ -300,9 +300,9 @@ fn feature_words(f: Feature, cur: &dyn Fn(&str) -> Value, on: bool) -> String {
                 &cur("auto_merge.merge_method"),
             );
             if b("auto_merge.require_human_approval") {
-                format!("{m}, once the branch's rules are met; people's pull requests also wait for a person's approval")
+                format!("{m}, once a person approved it and the branch's rules are met")
             } else {
-                format!("{m}, once the branch's rules are met")
+                format!("{m}, once the branch's rules are met; CoderHelm's own pull requests always wait for a person's approval")
             }
         }
         Feature::Tags if on => {
@@ -1044,7 +1044,7 @@ mod tests {
             item("reviewer.label", &cur, json!("ch-review"), Source::Detected, "Label ch-review exists"),
             item("stale_prs.enabled", &cur, json!(true), Source::Detected, "Over the last 14 days this would have marked 4 and closed 3 of the 12 open pull requests"),
             item("stale_prs.dry_run", &cur, json!(true), Source::Default, "Starts as a preview"),
-            item("auto_merge.enabled", &cur, json!(true), Source::Default, "CoderHelm merges its own pull requests once the repo's own rules are met"),
+            item("auto_merge.enabled", &cur, json!(true), Source::Default, "CoderHelm merges its own pull requests once a person approved them"),
             item("code_graph.enabled", &cur, json!(true), Source::Default, "CoderHelm recommends this for every repo"),
             item("tags.auto_tag", &cur, json!(false), Source::Default, "CoderHelm's default"),
             item("ci_labels.enabled", &cur, json!(false), Source::Default, "CoderHelm's default"),

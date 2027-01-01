@@ -361,6 +361,19 @@ pub struct Live<'a> {
 }
 
 impl Live<'_> {
+    /// Whether a person has the attempt's run, or that couldn't be read: it
+    /// is neither closed nor ended for them.
+    async fn with_person(&self, rec: &PairRecord, run: &SideView) -> bool {
+        let t = super::local_run::tables(self.state);
+        match t.run_local(&rec.team, &run.run_id).await {
+            Ok(r) => r.is_some_and(|r| super::local_run::fix_route::person_with(&r).is_some()),
+            Err(e) => {
+                warn!(run_id = %run.run_id, error = %e, "Whose the attempt is couldn't be read: it stays");
+                true
+            }
+        }
+    }
+
     fn github(&self) -> Option<crate::clients::github::GitHubClient> {
         crate::clients::github::GitHubClient::new(
             &self.state.secrets.github_app_id,
@@ -593,8 +606,12 @@ impl World for Live<'_> {
             .is_ok()
     }
 
-    async fn close_loser(&self, _rec: &PairRecord, loser: &SideView, line: &str) {
+    async fn close_loser(&self, rec: &PairRecord, loser: &SideView, line: &str) {
         if loser.pr == 0 {
+            return;
+        }
+        if self.with_person(rec, loser).await {
+            info!(run_id = %loser.run_id, "The attempt that was not kept stays with its person");
             return;
         }
         let Some(gh) = self.github() else { return };
@@ -603,12 +620,19 @@ impl World for Live<'_> {
         if let Err(e) = super::conversation::github(&gh, owner, name, loser.pr, say).await {
             warn!(pr = loser.pr, error = %e, "Could not say why the attempt was closed");
         }
-        if let Err(e) = gh.close_pull_request(owner, name, loser.pr).await {
-            warn!(pr = loser.pr, error = %e, "Could not close the attempt that was not kept");
-            return;
-        }
+        let closed = match gh.close_pull_request(owner, name, loser.pr).await {
+            Ok(pr) => pr,
+            Err(e) => {
+                warn!(pr = loser.pr, error = %e, "Could not close the attempt that was not kept");
+                return;
+            }
+        };
         if !loser.branch.is_empty() {
-            if let Err(e) = gh.delete_branch(owner, name, &loser.branch).await {
+            let base = closed["base"]["ref"].as_str().unwrap_or("");
+            let at = (owner.as_str(), name.as_str(), loser.pr);
+            let branch = (loser.branch.as_str(), base);
+            let gone = super::pr_holder::drop_branch(self.state, &gh, &rec.team, at, branch).await;
+            if let Err(e) = gone {
                 warn!(branch = %loser.branch, error = %e, "Could not delete the attempt's branch");
             }
         }
@@ -617,6 +641,9 @@ impl World for Live<'_> {
     async fn end_run(&self, rec: &PairRecord, run: &SideView, kept: Option<&SideView>) {
         let (winner_run, winner_pr) =
             kept.map_or((rec.first.as_str(), 0), |k| (k.run_id.as_str(), k.pr));
+        if self.with_person(rec, run).await {
+            return;
+        }
         let now = chrono::Utc::now().to_rfc3339();
         let res = self
             .state

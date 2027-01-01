@@ -203,17 +203,21 @@ fn every_kind_of_fix_round_takes_the_same_decision_about_a_fault() {
         );
         assert!(plan.note.contains("fresh step"), "{}", plan.note);
         assert!(!plan.note.contains("didn't finish"), "{}", plan.note);
-        // The pull request moved under it, or anything else: from its head.
-        for error in [CLASH, OTHER] {
+        // The pull request moved under it: from its head. A step that broke
+        // says nothing against the work it saved.
+        for (error, clean) in [(CLASH, true), (OTHER, false)] {
             let plan = round::plan_for_fault(kind, error, round::after_fault_parked(true));
-            assert!(plan.clean, "{kind:?}: {error}");
+            assert_eq!(plan.clean, clean, "{kind:?}: {error}");
             assert_eq!(plan.next, AfterFault::Redrive);
         }
         let plan = round::plan_for_fault(kind, PUSH, round::after_fault_parked(false));
         assert_eq!(plan.next, AfterFault::Supervisor);
     }
     assert!(round::keeps_work(Fault::Unreadable) && round::keeps_work(Fault::GitHubBusy));
-    assert!(!round::keeps_work(Fault::WipMissing) && !round::keeps_work(Fault::Sandbox));
+    assert!(round::keeps_work(Fault::Sandbox) && round::keeps_work(Fault::Other));
+    for f in [Fault::WipMissing, Fault::Clash, Fault::Refused] {
+        assert!(!round::keeps_work(f), "{f:?}");
+    }
 
     // One decision, three callers: none decides a refusal on its own.
     let resume_src = include_str!("../resume.rs");

@@ -334,6 +334,12 @@ pub struct RepoPart {
 }
 
 impl Brief {
+    /// Every task of the round: `repo`'s first, then each part's.
+    pub fn tasks(&self) -> impl Iterator<Item = &PlanTask> {
+        let parts = self.parts.iter().flat_map(|p| &p.plan);
+        self.plan.iter().chain(parts)
+    }
+
     /// Every repository the round works in: `repo` first, then the parts.
     pub fn repos(&self) -> Vec<String> {
         std::iter::once(self.repo.clone())
@@ -347,6 +353,14 @@ impl Brief {
             .iter()
             .find(|p| p.repo.eq_ignore_ascii_case(repo))
     }
+}
+
+/// Whether a task number stands for more than one of a round's tasks: in a
+/// round over several repositories each one's tasks can start at 1 again.
+/// What such a round reports of a number says nothing of which task it is.
+pub fn numbers_repeat<'a>(ids: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    !ids.into_iter().all(|id| seen.insert(id))
 }
 
 /// The folder of `repo`'s copy under a round's folder, when the round
@@ -386,6 +400,10 @@ pub struct Claimed {
     /// it here. Absent (an older server): no.
     #[serde(default)]
     pub owners_ticket: bool,
+    /// The round goes on from work a machine sent of it before
+    /// ([`crate::goes_on`]), which the machine gets first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent: Option<crate::goes_on::SentBefore>,
 }
 
 /// How a round ended on the machine.

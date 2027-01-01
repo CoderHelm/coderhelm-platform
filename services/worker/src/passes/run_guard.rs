@@ -362,6 +362,11 @@ pub enum NextStep {
     /// need a whole one): no sign of a loop, never counted
     /// ([`Target::owed`]).
     Owed,
+    /// The run came to the cloud (from a machine, or because none has it):
+    /// owed by design, and queued also while the team's token limit is
+    /// reached. The step's own start then has the run wait for the limit
+    /// (`token_room`); a refusal before it left the run with nothing queued.
+    Moved,
     /// The same pass again from its checkpoint, sent by the recovery path
     /// (`recover`) after an error that passes by itself or a state it
     /// repaired: the wait an outage costs, not work that closed nothing, so
@@ -385,7 +390,7 @@ impl GuardState {
     pub fn on_next_step(&mut self, step: NextStep, spent: f64, target: &Target) {
         match step {
             NextStep::Retry => self.on_retry(spent),
-            NextStep::Owed => self.on_continuation_to(
+            NextStep::Owed | NextStep::Moved => self.on_continuation_to(
                 spent,
                 &Target {
                     owed: true,
@@ -1745,6 +1750,9 @@ pub struct Ledger {
     /// What the proof check last found (`None`: the judge couldn't answer).
     #[serde(default)]
     pub proof_findings: Option<Vec<Finding>>,
+    /// The proof check's last look gave no judgment.
+    #[serde(default)]
+    pub proof_unjudged: bool,
     /// What the new-feature rules last came to.
     #[serde(default)]
     pub rules_outcome: Option<Result<Option<feature::PrFacts>, String>>,
@@ -1783,6 +1791,10 @@ pub struct Ledger {
     /// them.
     #[serde(default)]
     pub trace: TraceGaps,
+    /// The test cases (file, title) found to be asked for: never asked
+    /// about again (`planned_cases`).
+    #[serde(default)]
+    pub asked_cases: Vec<(String, String)>,
 }
 
 /// The trace's open items on one head.

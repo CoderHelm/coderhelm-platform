@@ -524,6 +524,7 @@ pub fn message_of(
             &m.email,
         ),
         new_run_id: Some(t.run_id.clone()),
+        recorded: true,
         // The run is the member's own work, so it goes to their machine when
         // that is ready for the repository.
         assignee_id: Some(t.member.clone()),
@@ -556,6 +557,21 @@ pub fn origin_of(
     item: &std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue>,
 ) -> Option<Origin> {
     serde_json::from_str(item.get(FIELD_ORIGIN)?.as_s().ok()?).ok()
+}
+
+/// The page that lists the runs: the dashboard's first page.
+pub fn runs_url() -> String {
+    format!("{}/", crate::public_urls::app_url_from_env())
+}
+
+/// How an issue's run that waits for a person is found, for text on GitHub,
+/// which carries no run's id (`crate::outbound_text`). The words in quotes
+/// are the ones the list shows.
+pub fn find_the_issues_run() -> String {
+    format!(
+        "open [Runs]({}) and pick the one with this issue's name, marked \"Needs your answer\"",
+        runs_url()
+    )
 }
 
 pub fn run_url(run_id: &str) -> String {

@@ -35,6 +35,7 @@ use common::local_runs::api::plan_here::{
     PLAN_WAIT_SECS,
 };
 use common::local_runs::api::run::{Brief, RoundKind};
+use common::local_runs::given::PLAN_BRANCH;
 use common::local_runs::route::{Decision, Override};
 use common::local_runs::store::{RunRecord, Tables};
 use tracing::{info, warn};
@@ -43,6 +44,7 @@ use super::{s, tables};
 use crate::agent::provider::ModelProvider;
 use crate::clients::github::GitHubClient;
 use crate::models::TicketMessage;
+use crate::passes::kept_work;
 use crate::WorkerState;
 
 /// `TicketMessage::plan_on` once this run's plan was written: later plans
@@ -341,7 +343,7 @@ async fn cloud_reads_first(
         &next,
         run_id,
         &note,
-        crate::passes::run_guard::NextStep::Owed,
+        crate::passes::run_guard::NextStep::Moved,
         0,
     )
     .await
@@ -739,10 +741,30 @@ async fn offer(
         .settings_of(&msg.team_id, &person.user_id)
         .await
         .unwrap_or_default();
+    // Where a person who takes the run over now puts their work: the branch
+    // the plan builds on, which the copy starts from, or a new one. One
+    // branch says nothing of a second repository. A plan isn't offered from
+    // the base when the run can't be read: it may have somebody's work.
+    let read = |k: &'static str| super::land::read_text(state, &msg.team_id, run_id, k);
+    let kept = read(kept_work::FIELD).await?;
+    let kept = Some(kept).filter(|b| !b.is_empty() && b != kept_work::NOTHING);
     let base_sha = github
-        .get_ref(&msg.repo_owner, &msg.repo_name, &msg.base_branch)
+        .get_ref(
+            &msg.repo_owner,
+            &msg.repo_name,
+            kept.as_deref().unwrap_or(&msg.base_branch),
+        )
         .await
-        .map_err(|e| format!("the base wasn't read ({e})"))?;
+        .map_err(|e| format!("the plan's start wasn't read ({e})"))?;
+    let ask = match &kept {
+        Some(_) => kept_work::in_a_copy(ask),
+        None => ask.to_string(),
+    };
+    let theirs = match (read("run_repos").await?.contains(','), kept) {
+        (true, _) => None,
+        (false, Some(b)) => Some(b),
+        (false, None) => crate::passes::unused_branch(state, msg, run_id, github).await,
+    };
     let own = format!("{}/{}", msg.repo_owner, msg.repo_name);
     let mut repos = vec![own.clone()];
     repos.extend(team_repos.iter().filter(|r| **r != own).cloned());
@@ -778,7 +800,7 @@ async fn offer(
         my_db: None,
         plan_prompt: Some(PlanPrompt {
             system: system.to_string(),
-            ask: ask.to_string(),
+            ask,
             repos,
             reviewers,
         }),
@@ -786,6 +808,12 @@ async fn offer(
         recheck: None,
         check_only: None,
     };
+    t.set_run(
+        &msg.team_id,
+        run_id,
+        &[(PLAN_BRANCH, s(&theirs.unwrap_or_default()))],
+    )
+    .await?;
     // A short wait: a plan never holds a run for the coding round's wait.
     let d = Decision {
         wait_minutes: Some(Some((PLAN_WAIT_SECS / 60).max(1) as u32)),
@@ -829,6 +857,10 @@ async fn offer(
 /// out) and the cloud holds the lease again: the run goes on from the
 /// machine's plan when there is one, else the cloud plans it, with why. The
 /// run's route is cleared, so the coding hand-off decides as it always has.
+///
+/// One its person gave back with their work on a branch is planned again in
+/// the cloud, on top of that work (`kept_work`), and keeps its route: the
+/// cloud codes it there. `Err` when the run couldn't go on.
 pub(crate) async fn after_round(
     state: &WorkerState,
     t: &Tables,
@@ -836,7 +868,7 @@ pub(crate) async fn after_round(
     run_id: &str,
     rec: &RunRecord,
     why: RouteReason,
-) {
+) -> Result<(), String> {
     let mut ticket: TicketMessage = match t.blob(&Tables::blob_key(team, run_id, 0, "ticket")).await
     {
         Ok(Some(m)) => m,
@@ -852,9 +884,28 @@ pub(crate) async fn after_round(
                     "The run couldn't go on: what it started from is gone. Start it again from the ticket.",
                 )
                 .await;
-            return;
+            return Err("what the run started from is gone".into());
         }
     };
+    let who = if rec.person_name.is_empty() {
+        "The assignee".to_string()
+    } else {
+        rec.person_name.clone()
+    };
+    if !rec.given_branch.is_empty() {
+        let sets = [
+            ("plan_on", s(PlanOn::Cloud.as_str())),
+            ("plan_reason", s("")),
+            ("plan_state", s("")),
+        ];
+        let _ = t.set_run(team, run_id, &sets).await;
+        ticket.plan_on = Some(format!("{CLOUD_AFTER}{}", why.as_str()));
+        let note = format!(
+            "{who} gave the run back: CoderHelm's cloud plans on top of the commits on `{}`",
+            rec.given_branch
+        );
+        return go_on(state, &ticket, run_id, &note).await;
+    }
     let plan_key = Tables::blob_key(team, run_id, PLAN_ROUND, "plan");
     let written = |d: &Draft| !d.text.trim().is_empty();
     let mut has_plan = matches!(t.blob::<Draft>(&plan_key).await, Ok(Some(d)) if written(&d));
@@ -878,11 +929,6 @@ pub(crate) async fn after_round(
         }
     }
     let _ = clear_route(state, team, run_id).await;
-    let who = if rec.person_name.is_empty() {
-        "The assignee".to_string()
-    } else {
-        rec.person_name.clone()
-    };
     let note = if has_plan {
         ticket.plan_on = Some(DRAFT.to_string());
         let _ = t.set_run(team, run_id, &[("plan_state", s("done"))]).await;
@@ -895,33 +941,42 @@ pub(crate) async fn after_round(
         let ready = super::land::rec_text(state, team, run_id, "plan_offered_ready").await;
         let claimed = was_claimed(rec.state);
         let reason = late_reason(claimed, why, !ready.is_empty());
+        // Nothing was wrong with the machine: its person gave the run back.
+        let given = why == RouteReason::HandedBack;
         let _ = t
             .set_run(
                 team,
                 run_id,
                 &[
                     ("plan_on", s(PlanOn::Cloud.as_str())),
-                    ("plan_reason", s(reason.as_str())),
+                    ("plan_reason", s(if given { "" } else { reason.as_str() })),
                     ("plan_state", s("")),
                 ],
             )
             .await;
         ticket.plan_on = Some(format!("{CLOUD_AFTER}{}", reason.as_str()));
-        format!("Planning in CoderHelm's cloud: {}", reason.words())
+        if given {
+            format!("{who} gave the run back: CoderHelm's cloud plans it")
+        } else {
+            format!("Planning in CoderHelm's cloud: {}", reason.words())
+        }
     };
-    match crate::passes::send_next_step(
-        state,
-        &ticket,
-        run_id,
-        &note,
-        crate::passes::run_guard::NextStep::Owed,
-        5,
-    )
-    .await
-    {
-        crate::passes::Handoff::Continued => {}
+    go_on(state, &ticket, run_id, &note).await
+}
+
+/// Queues the run's next step after its plan round.
+async fn go_on(
+    state: &WorkerState,
+    ticket: &TicketMessage,
+    run_id: &str,
+    note: &str,
+) -> Result<(), String> {
+    let moved = crate::passes::run_guard::NextStep::Moved;
+    match crate::passes::send_next_step(state, ticket, run_id, note, moved, 5).await {
+        crate::passes::Handoff::Continued => Ok(()),
         crate::passes::Handoff::Stopped(reason) => {
             warn!(run_id, reason = %reason, "Local runs: the run couldn't go on after its plan");
+            Err(reason)
         }
     }
 }

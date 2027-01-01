@@ -96,6 +96,9 @@ pub enum What {
         platform: Platform,
         app: String,
         workspace: String,
+        /// When, in seconds, when the platform said.
+        #[serde(default)]
+        at: Option<i64>,
     },
     /// A run moved: its thread's message may have something new to show.
     Run { ticket: String, run: String },

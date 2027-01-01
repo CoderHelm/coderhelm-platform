@@ -461,15 +461,23 @@ async fn repair_with(
 
 // ── GitHub and the run record ───────────────────────────────────────────────
 
+/// GitHub, for one team's run.
+pub struct OnGithub<'a> {
+    pub github: &'a GitHubClient,
+    pub state: &'a WorkerState,
+    pub team_id: &'a str,
+}
+
 #[async_trait::async_trait]
-impl RepairHost for GitHubClient {
+impl RepairHost for OnGithub<'_> {
     async fn ref_exists(&self, owner: &str, repo: &str, branch: &str) -> Result<bool, String> {
-        GitHubClient::ref_exists(self, owner, repo, branch)
+        GitHubClient::ref_exists(self.github, owner, repo, branch)
             .await
             .map_err(|e| e.to_string())
     }
     async fn default_branch(&self, owner: &str, repo: &str) -> Result<String, String> {
-        self.get_default_branch(owner, repo)
+        self.github
+            .get_default_branch(owner, repo)
             .await
             .map_err(|e| e.to_string())
     }
@@ -480,7 +488,8 @@ impl RepairHost for GitHubClient {
         branch: &str,
         from: &str,
     ) -> Result<(), String> {
-        self.start_branch(owner, repo, branch, from)
+        self.github
+            .start_branch(owner, repo, branch, from)
             .await
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -492,28 +501,33 @@ impl RepairHost for GitHubClient {
         branch: &str,
         base: &str,
     ) -> Result<bool, String> {
-        self.merge_branch(
-            owner,
-            repo,
-            branch,
-            base,
-            &format!("Merge {base} into {branch}"),
-        )
-        .await
-        .map_err(|e| e.to_string())
+        super::shared_branch::check(self.state, self.github, self.team_id, owner, repo, branch)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.github
+            .merge_branch(
+                owner,
+                repo,
+                branch,
+                base,
+                &format!("Merge {base} into {branch}"),
+            )
+            .await
+            .map_err(|e| e.to_string())
     }
     async fn reopen_pr(&self, owner: &str, repo: &str, number: u64) -> Result<(), String> {
-        self.reopen_pull_request(owner, repo, number)
+        self.github
+            .reopen_pull_request(owner, repo, number)
             .await
             .map_err(|e| e.to_string())
     }
     async fn create_label(&self, owner: &str, repo: &str, name: &str) -> Result<(), String> {
-        GitHubClient::create_label(self, owner, repo, name)
+        GitHubClient::create_label(self.github, owner, repo, name)
             .await
             .map_err(|e| e.to_string())
     }
     async fn refresh_token(&self) {
-        self.forget_token();
+        self.github.forget_token();
     }
 }
 
@@ -627,8 +641,8 @@ pub async fn branch_missing(github: &GitHubClient, owner: &str, repo: &str, bran
 /// doesn't have.
 pub fn stale_checkpoint_note(branch: &str, owner: &str, repo: &str) -> String {
     format!(
-        "The checkpoint names `{branch}`, a branch that isn't in {owner}/{repo} (another \
-         repository's, or never pushed): the pass starts again from the plan on this \
+        "The checkpoint names `{branch}`, a branch that isn't in {owner}/{repo} (deleted, \
+         another repository's, or never pushed): the pass starts again from the plan on this \
          repository's own branch"
     )
 }
@@ -700,7 +714,12 @@ pub async fn after_error(
         not_before_secs: retry_not_before(hold.as_ref(), clock.timestamp()),
         unreachable: hold.as_ref().is_some_and(|h| h.parks()),
     };
-    match recover(&github, &store, &c, &at).await {
+    let host = OnGithub {
+        github: &github,
+        state,
+        team_id: &msg.team_id,
+    };
+    match recover(&host, &store, &c, &at).await {
         Recovered::NeedsYou(n) => AfterError::NeedsYou(n),
         Recovered::Park => AfterError::Parked,
         Recovered::Resume {
@@ -1323,7 +1342,12 @@ async fn heal_one(
         // stop for a person says why, as it always has.
         unreachable: false,
     };
-    let recovered = recover(&github, &store, &c, &at).await;
+    let host = OnGithub {
+        github: &github,
+        state,
+        team_id,
+    };
+    let recovered = recover(&host, &store, &c, &at).await;
     if !matches!(recovered, Recovered::Resume { .. }) {
         store.say().await;
     }

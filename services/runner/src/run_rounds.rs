@@ -14,6 +14,9 @@ use crate::mainline::tests::{commit, git_in, put};
 
 const REPO: &str = "larkspur/checkout";
 const URL: &str = "https://github.com/larkspur/checkout.git";
+/// The other repository of a round across two, the same folder.
+const PART: &str = "larkspur/payments";
+const PART_URL: &str = "https://github.com/larkspur/payments.git";
 
 /// What the server was sent, and how it answers.
 #[derive(Default)]
@@ -23,10 +26,17 @@ struct Heard {
     answer: Mutex<String>,
     /// The private package, packed.
     package: Mutex<Vec<u8>>,
-    /// A file to save while given back work is on its way.
-    late: Mutex<Option<PathBuf>>,
+    /// The person takes the run over just before a message whose path ends
+    /// with the word, or that has it in it; from then on every message is
+    /// told to try again. `checking`: once the round is that far.
+    taken: Mutex<Option<(&'static str, Arc<Shared>)>>,
+    /// How the upload of the round's own repository is refused, when it is.
+    own_refused: Mutex<Option<u16>>,
     /// Requests for it the registry refused.
     refused: AtomicU64,
+    /// More the person allowed on this machine, and the round's commands.
+    own_rules: Mutex<Vec<String>>,
+    commands: Mutex<Vec<String>>,
 }
 
 fn serve(heard: Arc<Heard>) -> String {
@@ -93,20 +103,29 @@ fn reply(mut s: TcpStream, heard: &Heard, at: &str) -> Option<()> {
             }
             "upload" => json!({"verdict": "accepted"}),
             "finish" => json!({"next": ""}),
-            "handed" => {
-                // Something is saved in the copy while the work is sent.
-                if let Some(p) = heard.late.lock().unwrap().take() {
-                    std::fs::write(p, "later\n").unwrap();
-                }
-                json!({"verdict": "accepted", "message": "Taken."})
-            }
             "asks" => ask(&body["kind"], &body["subject"], "pending"),
             "ask_1" => ask(&json!("setup"), &json!("x"), &heard.answer.lock().unwrap()),
+            "takeover" => json!({"whose": "yours", "taken_at": "the first", "message": "Yours"}),
             "mcp" => json!({"jsonrpc": "2.0", "id": body["id"], "result": {"tools": []}}),
             _ => json!({}),
         };
+        let taken = heard.taken.lock().unwrap().clone();
+        let taken = taken.is_some_and(|(at, shared)| {
+            if path.ends_with(at) || body.to_string().contains(at) {
+                shared.signal(Signal::HandedOver);
+            }
+            matches!(shared.current(), Some(Signal::HandedOver))
+        });
+        let own = path.ends_with("/upload") && body["repo"].as_str().unwrap_or("").is_empty();
+        let own_refused = *heard.own_refused.lock().unwrap();
+        let (status, a) = match own_refused.filter(|_| own) {
+            _ if taken && !path.ends_with("/takeover") => (503, a),
+            Some(409) => (409, json!({"code": "epoch_moved", "message": "Moved on"})),
+            Some(other) => (other, a),
+            None => (200, a),
+        };
         heard.posts.lock().unwrap().push((path, body));
-        (200, a.to_string().into_bytes())
+        (status, a.to_string().into_bytes())
     };
     write!(
         s,
@@ -249,10 +268,12 @@ impl World {
         home::remove(&claude.join("did.json"));
         std::env::set_var("CODERHELM_CLAUDE_BIN", claude.join("claude"));
         git::stand_in::set(URL, &self.origin);
+        let part = format!("url.file://{}.insteadOf={PART_URL}", self.origin.display());
+        git::stand_in::more(&[part]);
         self.heard.posts.lock().unwrap().clear();
         *self.heard.answer.lock().unwrap() = answer.into();
 
-        let claimed: Claimed = serde_json::from_value(json!({
+        let mut claimed: Claimed = serde_json::from_value(json!({
             "run_id": run_id, "round": 1, "epoch": 1, "lease_until": "2026-12-22T18:00:00Z",
             "run_token": "rt",
             "clone": {"url": URL, "username": "x-access-token", "token": "t",
@@ -263,6 +284,14 @@ impl World {
                 "limits": {"max_turns": 4, "wall_minutes": 15, "stall_minutes": 15}}
         }))
         .unwrap();
+        if steps["in"].is_array() {
+            let part = json!([{"repo": PART, "base_branch": "main", "base_sha": base}]);
+            claimed.brief.parts = serde_json::from_value(part).unwrap();
+            let mut grant = claimed.clone.clone();
+            grant.url = PART_URL.into();
+            claimed.part_clones = vec![grant];
+        }
+        claimed.brief.limits.commands = self.heard.commands.lock().unwrap().clone();
         let mut ctx = Ctx {
             api: Arc::new(Api::signed_in(&self.server)),
             device_id: "dev_maple".into(),
@@ -278,6 +307,14 @@ impl World {
             cfg: home::Config::default(),
             person: Default::default(),
         };
+        for shape in self.heard.own_rules.lock().unwrap().iter() {
+            ctx.allowed.push(AllowedCommand {
+                shape: shape.clone(),
+                repo: REPO.into(),
+                note: String::new(),
+                on: true,
+            });
+        }
         ctx.team.own_mcp.on = false;
         ctx.person.projects.insert(
             REPO.into(),
@@ -287,24 +324,26 @@ impl World {
                 ..Default::default()
             },
         );
-        let shared = Arc::new(Shared {
-            run_id: run_id.into(),
-            ticket_key: "SHOP-412".into(),
-            repo: REPO.into(),
-            round: 1,
-            epoch: AtomicU64::new(1),
-            token: Arc::new(Mutex::new("rt".into())),
-            signal: Mutex::new(None),
-            alive: AtomicBool::new(false),
-            interrupted: AtomicBool::new(false),
-            done: AtomicBool::new(false),
-            acked_seq: AtomicU64::new(0),
-            started: Instant::now(),
-            task: Mutex::new(String::new()),
-            checkpoint_now: AtomicBool::new(false),
-            inbox: Mutex::new(Vec::new()),
-            heard: Mutex::new(Default::default()),
-        });
+        let shared = Arc::new(shared_for_tests(run_id));
+        if let Some((at, s)) = self.heard.taken.lock().unwrap().as_mut() {
+            *s = shared.clone();
+            ctx.person.local_review = true;
+            if *at == "checking" {
+                claimed.brief.recheck = serde_json::from_value(json!({
+                    "steps": [{"label": "Tests", "command": "sleep 3"}]
+                }))
+                .unwrap();
+                let run = run_id.to_string();
+                std::thread::spawn(move || {
+                    let now = || crate::runs::find(&crate::runs::list(), &run);
+                    while now().is_none_or(|e| e.state != "checking") {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    // Pressed at this machine, before the server says it.
+                    crate::orders::give(&run, &crate::orders::Order::HandOver).unwrap();
+                });
+            }
+        }
         run(ctx, claimed, shared);
         std::env::remove_var("CODERHELM_CLAUDE_BIN");
 
@@ -356,6 +395,194 @@ impl Round {
     }
 }
 
+/// The run moved on before the round's own upload, which lands what another
+/// repository's brought: that work stays here, also when it is the upload
+/// after a restart that hears it.
+#[test]
+fn another_repositorys_work_is_kept_until_the_round_landed_it() {
+    let w = World::new("round-parts");
+    for (run, first) in [("run_1", 409), ("run_2", 503)] {
+        *w.heard.own_refused.lock().unwrap() = Some(first);
+        let both = json!({"in": ["checkout", "payments"]});
+        let r = w.round(run, &w.main, "", both, "");
+        let sent = |repo: &str| r.uploads.iter().filter(|u| u["repo"] == repo).count();
+        assert_eq!(sent(PART), 1, "{:?}", r.uploads);
+        if first == 503 {
+            assert!(journal_path(run).exists(), "it is sent later");
+            *w.heard.own_refused.lock().unwrap() = Some(409);
+            let api = Api::signed_in(&w.server);
+            crate::checkpoint::salvage_all(&api, "dev_maple", &[], false);
+        }
+        assert!(!home::work_dir().join(run).exists(), "{run}: a copy stayed");
+        for repo in [REPO, PART] {
+            let kept = crate::kept::newest(run, "SHOP-412", repo);
+            let (_, kept) = kept.unwrap_or_else(|| panic!("{run}: {repo} is gone"));
+            let kept = std::fs::read_to_string(kept).unwrap();
+            assert!(kept.contains("+changed"), "{kept}");
+        }
+    }
+}
+
+/// What the person allowed here and can't be a rule stays on this machine:
+/// CoderHelm hears how many and why, and a problem report holds none of it.
+#[test]
+fn a_persons_own_rule_that_is_left_out_is_never_sent() {
+    let w = World::new("round-own-rules");
+    *w.heard.own_rules.lock().unwrap() = vec![
+        "DB_PASSWORD=hunter22 npm test *".into(),
+        "make -C /Users/priya/code/shop test *".into(),
+    ];
+    *w.heard.commands.lock().unwrap() = vec![
+        "npm test && npm run lint".into(),
+        "MODE=quiet npm test".into(),
+    ];
+    let r = w.round("run_1", &w.main, "", json!({}), "");
+    r.done();
+    let notes = r.notes();
+    assert!(notes.contains("npm test && npm run lint"), "{notes}");
+    assert!(notes.contains("and 1 more, and 2 of your own"), "{notes}");
+    let sent = format!("{:?}", w.heard.posts.lock().unwrap());
+    let report = crate::log::recent(24).join("\n");
+    assert!(report.contains("allowed_command_dropped"), "{report}");
+    for private in ["DB_PASSWORD", "hunter22", "priya", "MODE=quiet"] {
+        assert!(!notes.contains(private), "{private}: {notes}");
+        assert!(!sent.contains(private), "{private} was sent: {sent}");
+        assert!(!report.contains(private), "{private}: {report}");
+    }
+    let (log, _) = crate::runlog::read_from("run_1", 0);
+    let log: Vec<_> = log.into_iter().map(|l| l.text).collect();
+    let log = log.join("\n");
+    assert!(log.contains("make -C /Users/priya/code/shop test"), "{log}");
+}
+
+fn kept_of(run: &str, repo: &str) -> Option<String> {
+    let (_, at) = crate::kept::newest(run, "SHOP-412", repo)?;
+    std::fs::read_to_string(at).ok()
+}
+
+/// A round over two repositories that ends before its own final upload: the
+/// other repository's work went nowhere, and stays here. So it is after a
+/// session that stopped, and after a restart, which sends a checkpoint of the
+/// round's own repository only. A round that landed leaves nothing here.
+#[test]
+fn another_repositorys_work_stays_when_the_round_ends_early() {
+    let w = World::new("round-parts-early");
+    for (run, ends) in [
+        ("run_1", "done"),
+        ("run_2", "stopped"),
+        ("run_3", "restart"),
+    ] {
+        let mut steps = json!({"in": ["checkout", "payments"]});
+        if ends == "stopped" {
+            steps["ends"] = "error_max_turns".into();
+        }
+        *w.heard.own_refused.lock().unwrap() = (ends == "restart").then_some(503);
+        let r = w.round(run, &w.main, "", steps, "");
+        if ends == "restart" {
+            // As a runner that was killed leaves it.
+            let read = std::fs::read(journal_path(run)).unwrap();
+            let mut j: Journal = serde_json::from_slice(&read).unwrap();
+            j.pending = None;
+            write_journal(&j);
+            *w.heard.own_refused.lock().unwrap() = None;
+            let api = Api::signed_in(&w.server);
+            crate::checkpoint::salvage_all(&api, "dev_maple", &[], true);
+            assert!(!journal_path(run).exists());
+        }
+        let kinds: Vec<_> = r.uploads.iter().map(|u| u["kind"].clone()).collect();
+        let part = kept_of(run, PART);
+        assert_eq!(part.is_some(), ends != "done", "{ends}: {kinds:?}");
+        assert!(part.is_none_or(|p| p.contains("+changed")), "{ends}");
+        assert_eq!(kept_of(run, REPO), None, "{ends}: CoderHelm has it");
+        assert!(
+            !home::work_dir().join(run).exists(),
+            "{ends}: a copy stayed"
+        );
+    }
+}
+
+/// Work that can't be committed in one of the round's copies: nothing lands
+/// as if it were all of it, the round says why, and the work stays here. So
+/// it is after a restart as well.
+#[test]
+fn a_round_whose_work_cant_be_committed_lands_nothing() {
+    let w = World::new("round-not-saved");
+    // Another repository's work lands with the round's own, never alone.
+    let own = |u: &Value| u["repo"].as_str().unwrap_or("").is_empty();
+    let is_final = |u: &Value| u["kind"] == "final" && own(u);
+    for (run, locked) in [("run_1", "checkout"), ("run_2", "payments")] {
+        let steps = json!({"in": ["checkout", "payments"], "locked": locked});
+        let r = w.round(run, &w.main, "", steps, "");
+        assert_eq!(r.finish["code"], "R-NOT-SAVED", "{locked}: {}", r.finish);
+        assert!(!r.uploads.iter().any(is_final), "{locked}: {:?}", r.uploads);
+        let (log, _) = crate::runlog::read_from(run, 0);
+        let said = |l: &crate::runlog::Line| l.text.contains("couldn't be committed");
+        assert!(log.iter().any(said), "{locked}: {log:?}");
+        let repo = if locked == "checkout" { REPO } else { PART };
+        let kept = kept_of(run, repo);
+        assert!(kept.is_some_and(|k| k.contains("+changed")), "{locked}");
+    }
+
+    *w.heard.own_refused.lock().unwrap() = Some(503);
+    w.round("run_3", &w.main, "", json!({}), "");
+    assert!(journal_path("run_3").exists(), "it is sent later");
+    let copy = home::work_dir().join("run_3");
+    // The session's file is committed by now; this one isn't.
+    std::fs::write(copy.join("late.txt"), "late\n").unwrap();
+    let own = crate::copies::of(&copy).unwrap().own;
+    std::fs::write(own.join("index.lock"), "").unwrap();
+    *w.heard.own_refused.lock().unwrap() = None;
+    w.heard.posts.lock().unwrap().clear();
+    let api = Api::signed_in(&w.server);
+    crate::checkpoint::salvage_all(&api, "dev_maple", &[], false);
+    let posts = w.heard.posts.lock().unwrap().clone();
+    assert!(!posts.iter().any(|(_, b)| is_final(b)), "{posts:?}");
+    let ended = posts.iter().find(|(p, _)| p.ends_with("/finish"));
+    assert_eq!(ended.unwrap().1["code"], "R-NOT-SAVED", "{posts:?}");
+}
+
+/// Neither a patch nor the copy itself can go where work is kept: every copy
+/// stays as it is, whoever wants it gone, and goes once its work is kept.
+#[test]
+fn a_copy_whose_work_cannot_be_kept_stays() {
+    let w = World::new("round-not-kept");
+    home::remove(&crate::kept::dir());
+    std::fs::write(crate::kept::dir(), "a file").unwrap();
+    *w.heard.own_refused.lock().unwrap() = Some(409);
+    let both = json!({"in": ["checkout", "payments"]});
+    w.round("run_1", &w.main, "", both, "");
+    let root = home::work_dir().join("run_1");
+    let there = |what: &str| {
+        for repo in ["checkout", "payments"] {
+            let text = std::fs::read_to_string(root.join(repo).join("change.txt"));
+            assert_eq!(text.unwrap_or_default(), "changed\n", "{repo}: {what}");
+            assert!(root.join(repo).join(".git").exists(), "{repo}: {what}");
+        }
+    };
+    there("the round ended");
+    let old = Command::new("touch")
+        .args(["-t", "202601010000"])
+        .arg(&root)
+        .status();
+    assert!(old.unwrap().success());
+    assert_eq!(crate::project::sweep_copies(&[]), 0);
+    there("a day later");
+    assert_eq!(crate::handover::folder_for("run_1").unwrap(), "run_1.2");
+    let clone = home::clone_dir(REPO);
+    assert!(git::add_worktree(&clone, &root.join("checkout"), "x", &w.main).is_err());
+    there("another round's copy");
+    let (log, _) = crate::runlog::read_from("run_1", 0);
+    let said = log.iter().filter(|l| l.text.contains("so its copy stays"));
+    assert_eq!(said.count(), 2, "{log:?}");
+
+    home::remove(&crate::kept::dir());
+    assert_eq!(crate::project::sweep_copies(&[]), 1);
+    assert!(!root.exists());
+    for repo in [REPO, PART] {
+        assert!(kept_of("run_1", repo).unwrap().contains("+changed"));
+    }
+}
+
 #[test]
 fn a_first_round_runs_setup_as_it_is() {
     let w = World::new("round-first");
@@ -399,42 +626,41 @@ fn a_round_after_a_takeover_leaves_the_persons_copy_alone() {
         let on = git_in(&hers, &["rev-parse", "--abbrev-ref", "HEAD"]);
         assert_eq!(on.trim(), own);
         assert!(crate::handover::keeps(&hers));
+        // The run went on without it: no give back sends it any more.
+        assert!(crate::handover::mine(run).is_none());
+        let (log, _) = crate::runlog::read_from(run, 0);
+        let said = log.iter().any(|l| l.text.contains("went on without it"));
+        assert_eq!(said, !damaged, "{log:?}");
         let beside = home::work_dir().join(format!("{run}.2"));
         assert!(!beside.exists(), "the round's own copy stayed");
     }
 }
 
-/// Giving a copy back: what was sent goes, and a file saved while it was on
-/// its way stays with the copy.
+/// The person takes the run over after Claude is done and before the round
+/// is: while its rules for the review come, while the work goes up, at the
+/// finish. The copy is theirs with everything in it, at once.
 #[test]
-fn a_file_saved_while_the_copy_is_given_back_stays() {
-    let _h = home::testenv::home("round-late");
-    home::ensure().unwrap();
-    let heard = Arc::new(Heard::default());
-    let api = Api::signed_in(&serve(heard.clone()));
-    let clone = home::clone_dir(REPO);
-    std::fs::create_dir_all(&clone).unwrap();
-    git_in(&clone, &["init", "-q", "-b", "main"]);
-    put(&clone, "total.txt", "1\n");
-    let base = commit(&clone, "main");
-    let take = |run: &str| {
-        let wt = home::work_dir().join(run);
-        git::add_worktree(&clone, &wt, &format!("coderhelm/{run}"), &base).unwrap();
-        let mine = crate::handover::keep(run, "SHOP-412", REPO, 1, &base, &wt, "", false);
-        put(&wt, "total.txt", "2\n");
-        (wt, mine)
-    };
-    let (sent, mine) = take("run_1");
-    crate::handover::give_back(&api, "dev_maple", &mine).unwrap();
-    assert!(!sent.exists() && !crate::handover::path("run_1").exists());
-
-    let (wt, mine) = take("run_2");
-    *heard.late.lock().unwrap() = Some(wt.join("late.txt"));
-    let said = crate::handover::give_back(&api, "dev_maple", &mine).unwrap();
-    assert!(said.contains(&*wt.to_string_lossy()), "{said}");
-    let late = std::fs::read_to_string(wt.join("late.txt")).unwrap();
-    assert_eq!(late, "later\n");
-    assert!(crate::handover::waiting().is_empty());
+fn a_takeover_while_the_round_finishes_keeps_its_copy() {
+    let w = World::new("round-taken");
+    for (run, at) in [
+        ("run_1", "review_rules"),
+        ("run_2", "checking"),
+        ("run_3", "/upload"),
+        ("run_4", "/finish"),
+    ] {
+        let nobody = Arc::new(shared_for_tests("x"));
+        *w.heard.taken.lock().unwrap() = Some((at, nobody));
+        let began = Instant::now();
+        w.round(run, &w.main, "", json!({}), "");
+        assert!(began.elapsed() < Duration::from_secs(60), "{at}: it waited");
+        let h = crate::handover::mine(run).unwrap_or_else(|| panic!("{at}: no copy is kept"));
+        let wt = PathBuf::from(&h.worktree);
+        let text = std::fs::read_to_string(wt.join("change.txt")).unwrap_or_default();
+        assert_eq!(text, "changed\n", "{at}");
+        assert!(!git::uncommitted(&wt), "{at}: the work isn't committed");
+        assert!(!journal_path(run).exists(), "{at}: it would be sent again");
+        assert_eq!(h.taken_at, "the first", "{at}");
+    }
 }
 
 #[test]

@@ -2,11 +2,16 @@
 //! people tell it (`runner_api::steer`).
 //!
 //! - `GET /api/runner/team-runs`: the team's newest runs, the person's own
-//!   or the ones named, for `coderhelm runs` and `coderhelm watch`.
+//!   or the ones named, for `coderhelm runs` and `coderhelm watch`. With
+//!   `?now=1` each says what it does now, for a program that follows runs.
+//! - `GET /api/runner/runs/{run_id}/now`: one run in full, for the same
+//!   (`coderhelm show --json`).
 //! - `POST /api/runner/runs/{run_id}/cancel`: cancels a run (`x` in the
 //!   watch, `coderhelm cancel`).
 //! - `POST /api/runner/runs/{run_id}/retry`: tries a run again
 //!   (`coderhelm retry`).
+//! - `POST /api/runner/runs/{run_id}/answer`: answers a run's questions
+//!   (`coderhelm answer`).
 //! - `POST /api/runner/start`: starts a ticket on this machine.
 //! - `POST /api/runner/runs/{run_id}/say`: `coderhelm say` and the lines
 //!   typed in `coderhelm attach`, as the machine's person
@@ -27,15 +32,17 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use common::dynamo_projection::Projection;
 use common::steer::{self, Source};
+use runner_api::run_now::RunView;
 use runner_api::steer::{
-    CancelAnswer, Conversation, RetryAnswer, RetryPost, RunRow, RunRows, SayAnswer, SayPost,
-    StartAnswer, StartPost, Taken,
+    AnswerDone, AnswerPost, CancelAnswer, Conversation, RetryAnswer, RetryPost, RunQuestion,
+    RunRow, RunRows, SayAnswer, SayPost, StartAnswer, StartPost, Taken, Told,
 };
 use runner_api::ErrorCode;
 
 use super::runner::caller;
 use super::{fail, ok, tables, unavailable, Shared};
-use crate::routes::run_messages;
+use crate::routes::api::{cancel_from, CancelFrom};
+use crate::routes::{run_messages, run_now};
 
 /// Messages waiting for the running session of `run`, as the lease carries
 /// them.
@@ -81,7 +88,7 @@ const LOOK_THROUGH: i32 = 150;
 const MINE: usize = 20;
 
 /// `?ids=a,b&mine=1`, or `?q=`; with `&active=1` when the person typed since
-/// the last time.
+/// the last time, and `&now=1` for what each run does now.
 #[derive(Debug, Default, serde::Deserialize)]
 pub struct Which {
     #[serde(default)]
@@ -92,6 +99,8 @@ pub struct Which {
     pub q: Option<String>,
     #[serde(default)]
     pub active: Option<String>,
+    #[serde(default)]
+    pub now: Option<String>,
 }
 
 /// A terminal says `active=1` when its person typed something since it last
@@ -103,7 +112,7 @@ fn typed(active: Option<&str>) -> bool {
 }
 
 /// The fields a [`RunRow`] is made of.
-pub(crate) const ROW_FIELDS: [&str; 33] = [
+pub(crate) const ROW_FIELDS: [&str; 38] = [
     "run_id",
     "status",
     "ticket_id",
@@ -137,9 +146,20 @@ pub(crate) const ROW_FIELDS: [&str; 33] = [
     "lease_until",
     "team_kind",
     "repo",
+    "run_repos",
+    "local_round_kind",
+    common::local_runs::given::PLAN_BRANCH,
+    "plan_state",
+    common::run_questions::FIELD_QUESTIONS,
 ];
 
 type Item = std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue>;
+
+/// The fields read for the list: with what each run does `now`, more.
+pub(crate) fn fields(now: bool) -> Vec<&'static str> {
+    let more: &[&str] = if now { &run_now::FIELDS } else { &[] };
+    ROW_FIELDS.iter().chain(more).copied().collect()
+}
 
 fn text(i: &Item, k: &str) -> String {
     i.get(k)
@@ -148,8 +168,31 @@ fn text(i: &Item, k: &str) -> String {
         .unwrap_or_default()
 }
 
+/// What can be answered on a run now: nothing once it goes on, or while a
+/// person has it.
+fn questions_of(i: &Item, status: &str) -> Vec<RunQuestion> {
+    use crate::routes::{api::run_asked, run_answer};
+    let asked = run_asked(i).map(|a| a.questions).unwrap_or_default();
+    if run_answer::not_answerable(status, !asked.is_empty()).is_some()
+        || run_answer::person_has(i).is_some()
+    {
+        return Vec::new();
+    }
+    asked
+        .into_iter()
+        .map(|q| RunQuestion {
+            id: q.id,
+            question: q.question,
+            why: q.why,
+            suggestions: q.suggestions,
+            changes: q.changes,
+            checked: q.checked,
+        })
+        .collect()
+}
+
 /// One run as the terminal lists it.
-fn row_of(i: &Item, person: &str) -> RunRow {
+pub(crate) fn row_of(i: &Item, person: &str) -> RunRow {
     use common::local_runs::{move_run, store::RunRecord};
     let rec = RunRecord::from_item(i);
     let waiting = common::run_wait::WaitingOn::of_item(i);
@@ -161,7 +204,11 @@ fn row_of(i: &Item, person: &str) -> RunRow {
     };
     let first = |s: String| {
         let l = s.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-        common::truncate_str(l.trim(), 200).to_string()
+        match common::conversation::cut_words(l, 200) {
+            // One word longer than that has no place to end.
+            cut if cut.is_empty() => common::truncate_str(l.trim(), 200).to_string(),
+            cut => cut,
+        }
     };
     // What the plan wrote when there was nothing to change.
     let found = |k: &str| {
@@ -193,8 +240,12 @@ fn row_of(i: &Item, person: &str) -> RunRow {
             rec.state,
             Some(LocalState::Queued | LocalState::Offered | LocalState::WaitingForMachine)
         );
-    let queued =
-        matches!(status.as_str(), "pending" | "queued") || (status == "running" && waits_there);
+    let queued = matches!(status.as_str(), "pending" | "queued")
+        || (run_now::goes_on(&status) && waits_there);
+    let local = rec.executor == Executor::Local;
+    let first_says = local
+        .then(|| super::by_branch::says_first(&rec, i))
+        .flatten();
     RunRow {
         run_id: rec.run_id.clone(),
         ticket: rec.ticket_key.clone(),
@@ -212,7 +263,13 @@ fn row_of(i: &Item, person: &str) -> RunRow {
             .and_then(|v| v.as_n().ok())
             .and_then(|n| n.parse().ok())
             .unwrap_or(0),
-        step: text(i, "current_pass"),
+        // The record says "plan" until the coding is claimed.
+        step: match text(i, "current_pass") {
+            s if s == "plan" && local && super::by_branch::code_waits(&rec, i) => {
+                "implement".into()
+            }
+            s => s,
+        },
         reason,
         mine,
         machine: if rec.executor == Executor::Local {
@@ -220,19 +277,31 @@ fn row_of(i: &Item, person: &str) -> RunRow {
         } else {
             String::new()
         },
+        takes_back: first_says == Some(Ok(())),
+        no_push: first_says.and_then(Result::err),
         interrupted,
         queued,
         can_retry: crate::routes::api::RETRIED_FROM.contains(&status.as_str()),
         can_move: mine && move_run::may_move(&rec, &status, move_run::MoveTo::Assignee).is_ok(),
+        questions: questions_of(i, &status),
+        // Said by `team_runs`, which knows who asks.
+        waits_since: String::new(),
+        place: 0,
+        live: None,
         status,
     }
 }
 
 /// These runs of the team, in the order asked; one it doesn't have is left
 /// out.
-async fn named(state: &crate::AppState, team: &str, ids: &[String]) -> Result<Vec<Item>, String> {
+async fn named(
+    state: &crate::AppState,
+    team: &str,
+    ids: &[String],
+    now: bool,
+) -> Result<Vec<Item>, String> {
     use aws_sdk_dynamodb::types::AttributeValue as A;
-    let p = Projection::of(ROW_FIELDS);
+    let p = Projection::of(fields(now));
     let reads = ids.iter().map(|id| {
         state
             .dynamo
@@ -255,8 +324,8 @@ async fn named(state: &crate::AppState, team: &str, ids: &[String]) -> Result<Ve
 }
 
 /// The team's newest runs.
-async fn newest(state: &crate::AppState, team: &str) -> Result<Vec<Item>, String> {
-    let p = Projection::of(ROW_FIELDS);
+async fn newest(state: &crate::AppState, team: &str, now: bool) -> Result<Vec<Item>, String> {
+    let p = Projection::of(fields(now));
     state
         .dynamo
         .query()
@@ -281,7 +350,8 @@ async fn newest(state: &crate::AppState, team: &str) -> Result<Vec<Item>, String
     params(("ids" = Option<String>, Query, description = "Run ids, comma separated, at most 30: these runs."),
         ("mine" = Option<String>, Query, description = "`1`: the person's own newest runs."),
         ("q" = Option<String>, Query, description = "Search words, as on the runs page: a ticket key, title or status."),
-        ("active" = Option<String>, Query, description = "`1`: the person typed something since the last time.")),
+        ("active" = Option<String>, Query, description = "`1`: the person typed something since the last time."),
+        ("now" = Option<String>, Query, description = "`1`: with what each run does now. A program asks this, so it never counts as the person being there.")),
     responses((status = 200, body = RunRows)))]
 pub async fn team_runs(
     State(state): State<Shared>,
@@ -294,8 +364,10 @@ pub async fn team_runs(
     };
     let (team, person) = (&c.device.team_id, &c.device.person_id);
     let mine = which.mine.as_deref() == Some("1");
-    // The team's list and a search are only ever a command someone typed.
-    if typed(which.active.as_deref()) || (!mine && which.ids.is_none()) {
+    let with_now = which.now.as_deref() == Some("1");
+    // The team's list and a search are only ever a command someone typed,
+    // but for a program that follows the runs.
+    if typed(which.active.as_deref()) || (!mine && which.ids.is_none() && !with_now) {
         super::dash::by_hand(&state, team, person).await;
     }
     let mut ids: Vec<String> = which
@@ -310,15 +382,22 @@ pub async fn team_runs(
         .collect();
     let unread = |e: String| unavailable("Runs not read for a terminal", e);
     let mut runs: Vec<RunRow> = Vec::new();
+    let mut read: Vec<Item> = Vec::new();
+    // Read on the way to those, and not answered.
+    let mut more: Vec<Item> = Vec::new();
     if mine {
-        match newest(&state, team).await {
-            Ok(items) => runs.extend(
-                items
-                    .iter()
-                    .map(|i| row_of(i, person))
-                    .filter(|r| r.mine)
-                    .take(MINE),
-            ),
+        match newest(&state, team, with_now).await {
+            Ok(items) => {
+                for i in items {
+                    let r = row_of(&i, person);
+                    if r.mine && runs.len() < MINE {
+                        runs.push(r);
+                        read.push(i);
+                    } else if with_now {
+                        more.push(i);
+                    }
+                }
+            }
             Err(e) => return unread(e),
         }
         ids.retain(|i| !runs.iter().any(|r| r.run_id == *i));
@@ -344,20 +423,211 @@ pub async fn team_runs(
             }
         }
     }
-    match named(&state, team, &ids).await {
-        Ok(items) => runs.extend(items.iter().map(|i| row_of(i, person))),
+    match named(&state, team, &ids, with_now).await {
+        Ok(items) => {
+            runs.extend(items.iter().map(|i| row_of(i, person)));
+            read.extend(items);
+        }
         Err(e) => return unread(e),
+    }
+    if runs.iter().any(|r| r.queued && run_now::goes_on(&r.status)) {
+        match super::runner::line_of(&state, &c).await {
+            Ok(line) => {
+                for r in runs.iter_mut().filter(|r| r.queued) {
+                    if let Some((since, place)) = line.get(&r.run_id) {
+                        (r.waits_since, r.place) = (since.clone(), *place);
+                    }
+                }
+            }
+            // The rows are right without it: they only say less.
+            Err(e) => tracing::warn!(error = %e, "Waiting rounds not read for a terminal"),
+        }
+    }
+    if with_now {
+        let room = room(&state, team, runs.iter().any(|r| r.status != "running")).await;
+        let who = who(&c.member, person, room);
+        for (r, i) in runs.iter_mut().zip(&read) {
+            r.live = Some(Box::new(run_now::live(i, r, &who)));
+        }
+        read.extend(more);
+        run_now::no_retry_beside(&mut runs, &read);
     }
     ok(RunRows { runs })
 }
 
+/// Whether the team's token limits leave room for more work. `asked` is
+/// false when nothing that is said depends on it: then nothing is read.
+async fn room(state: &crate::AppState, team: &str, asked: bool) -> bool {
+    !asked
+        || crate::routes::github_webhook::check_run_budget(state, team)
+            .await
+            .is_none()
+}
+
+fn who<'a>(member: &crate::models::Claims, person: &'a str, room: bool) -> run_now::Who<'a> {
+    run_now::Who {
+        person,
+        member: member.require_role(1).is_ok(),
+        room,
+    }
+}
+
+/// What the run `item` does now, for the person of `claims`.
+pub(crate) async fn now_of(
+    state: &crate::AppState,
+    claims: &crate::models::Claims,
+    item: &Item,
+) -> runner_api::run_now::RunNow {
+    let row = row_of(item, &claims.sub);
+    let room = room(state, &claims.team_id, row.status != "running").await;
+    let mut live = run_now::live(item, &row, &who(claims, &claims.sub, room));
+    no_refused_retry(state, claims, item, &mut live).await;
+    live
+}
+
+/// Takes Retry away when another run of the ticket would refuse it, or when
+/// that can't be read.
+async fn no_refused_retry(
+    state: &crate::AppState,
+    claims: &crate::models::Claims,
+    item: &Item,
+    live: &mut runner_api::run_now::RunNow,
+) {
+    use runner_api::run_now::RETRY;
+    if live.can.iter().any(|x| x == RETRY)
+        && !matches!(
+            crate::routes::api::beside(state, claims, &text(item, "run_id"), item).await,
+            Ok(None)
+        )
+    {
+        live.can.retain(|x| x != RETRY);
+    }
+}
+
+/// `GET /api/runner/runs/{run_id}/now`: one run in full, for a program that
+/// follows it. It only reads, and never counts as the person being there.
+#[utoipa::path(get, path = "/api/runner/runs/{run_id}/now", tag = "Runner",
+    params(("run_id" = String, Path)),
+    responses((status = 200, body = RunView), (status = 404, body = runner_api::ErrorBody)))]
+pub async fn now(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+) -> Response {
+    let c = match caller(&state, &headers).await {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let (team, person) = (&c.member.team_id, &c.device.person_id);
+    let (files, item) = match crate::routes::api::read_run_openspec(&state, team, &run_id).await {
+        Ok(r) => r,
+        Err(StatusCode::NOT_FOUND) => {
+            return fail(
+                StatusCode::NOT_FOUND,
+                ErrorCode::Invalid,
+                "There's no such run on your team.",
+            )
+        }
+        Err(_) => return unavailable("Run not read for a program", "the read failed"),
+    };
+    let mut row = row_of(&item, person);
+    if row.queued && run_now::goes_on(&row.status) {
+        // The rest is right without it: it only says less.
+        if let Ok(line) = super::runner::line_of(&state, &c).await {
+            if let Some((since, place)) = line.get(&row.run_id) {
+                (row.waits_since, row.place) = (since.clone(), *place);
+            }
+        }
+    }
+    let room = room(&state, team, row.status != "running").await;
+    let mut live = run_now::live(&item, &row, &who(&c.member, person, room));
+    no_refused_retry(&state, &c.member, &item, &mut live).await;
+    let rec = common::local_runs::store::RunRecord::from_item(&item);
+    let plan = files.get("tasks").and_then(|v| v.as_str()).unwrap_or("");
+    let mut tasks = run_now::cloud_tasks(&item, plan);
+    if !tasks.is_empty() {
+        (live.tasks_done, live.tasks_total) = run_now::counts(&item, plan);
+    }
+    if rec.executor == runner_api::machines::Executor::Local && rec.round > 0 {
+        let (brief, events) = round_of(&state, team, &rec).await;
+        if live.working && live.model.is_empty() {
+            live.model = run_now::model_said(&events);
+        }
+        if live.working && live.phase_since.is_empty() {
+            live.phase_since = run_now::began(&events);
+        }
+        // A round that fixes something has a part of the plan only: the
+        // plan's own list says more then.
+        let told = run_now::local_tasks(&brief, &events, live.working);
+        let done = run_now::reported(&told, &events);
+        let whole = !told.is_empty() && (tasks.is_empty() || told.len() == tasks.len());
+        if whole && (done.is_some() || tasks.is_empty() || live.working) {
+            let waits = told.iter().all(|t| t.state == "next");
+            live.tasks_done = done.or(waits.then_some(0));
+            live.tasks_total = u32::try_from(told.len()).ok();
+            tasks = told;
+        }
+    }
+    let page = format!(
+        "{}/runs/detail?id={run_id}",
+        common::public_urls::app_url_from_env().trim_end_matches('/')
+    );
+    let prs = common::run_prs::from_item(&item);
+    let checks = match crate::routes::run_checks::open_pr(&prs, &row.repo) {
+        Some((repo, pr)) => {
+            let install = item.get("installation_id").and_then(|v| v.as_n().ok());
+            let install = install.and_then(|n| n.parse().ok()).unwrap_or(0);
+            crate::routes::run_checks::for_run(&state, team, install, &repo, pr).await
+        }
+        None => None,
+    };
+    let counts = checks.map(|c| runner_api::run_now::PullChecks {
+        passed: c.counts.passed,
+        failed: c.counts.failed,
+        running: c.counts.running,
+        queued: c.counts.queued,
+        waiting: c.counts.waiting,
+        skipped: c.counts.skipped,
+    });
+    ok(RunView {
+        steps: run_now::steps(&item, &row, &live),
+        spec: run_now::spec(&files, &row.title, page),
+        pull_requests: run_now::pulls(&item, &row.repo, counts, live.working),
+        tasks,
+        live,
+        ..Default::default()
+    })
+}
+
+/// The plan's tasks of the run's round on a machine and what the round
+/// reported, empty when that can't be read.
+async fn round_of(
+    state: &crate::AppState,
+    team: &str,
+    rec: &common::local_runs::store::RunRecord,
+) -> (
+    Vec<runner_api::run::PlanTask>,
+    Vec<runner_api::progress::Event>,
+) {
+    let t = tables(state);
+    let key = common::local_runs::store::Tables::blob_key(team, &rec.run_id, rec.round, "brief");
+    let brief: Option<runner_api::run::Brief> = t.blob(&key).await.unwrap_or(None);
+    let events = t.events(team, &rec.run_id, rec.round).await;
+    let plan = brief
+        .map(|b| b.tasks().cloned().collect())
+        .unwrap_or_default();
+    (plan, events.unwrap_or_default())
+}
+
 /// `POST /api/runner/runs/{run_id}/cancel`: cancels the run, as the button
 /// on its page does and checked the same way. A machine working on it hears
-/// at its next poll (`runner::renew_held`).
+/// at its next poll (`runner::renew_held`). A run that is with the person
+/// who asks is let go: it ends, its ticket is free for anyone, and their
+/// copy and their branch stay as they are.
 #[utoipa::path(post, path = "/api/runner/runs/{run_id}/cancel", tag = "Runner",
     params(("run_id" = String, Path)),
     responses((status = 200, body = CancelAnswer), (status = 403, body = runner_api::ErrorBody),
-        (status = 409, body = runner_api::ErrorBody)))]
+        (status = 409, body = runner_api::ErrorBody), (status = 503, body = runner_api::ErrorBody)))]
 pub async fn cancel(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -368,13 +638,48 @@ pub async fn cancel(
         Err(r) => return r,
     };
     super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
-    match crate::routes::api::cancel_run(State(state), Extension(c.member), Path(run_id)).await {
-        Ok(Json(r)) => ok(CancelAnswer { status: r.status }),
+    let rec = match tables(&state).run_local(&c.member.team_id, &run_id).await {
+        Ok(r) => r.unwrap_or_default(),
+        Err(e) => return unavailable("Run not read for a cancel", e),
+    };
+    let state_word = rec.state.map_or("", common::local_runs::store::state_str);
+    let theirs = common::local_runs::store::with_person(&rec.status, state_word);
+    let from = match theirs {
+        true => CancelFrom::WithThem(&rec.status),
+        false => CancelFrom::Working,
+    };
+    match cancel_from(&state, &c.member, &run_id, from).await {
+        Ok(Json(r)) => {
+            if theirs {
+                crate::routes::foryou::person_changed(&state, &c.member).await;
+            }
+            ok(CancelAnswer { status: r.status })
+        }
         Err(StatusCode::FORBIDDEN) => fail(
             StatusCode::FORBIDDEN,
             ErrorCode::AccessDenied,
             "Your role can't cancel runs. A member of your team can.",
         ),
+        Err(StatusCode::SERVICE_UNAVAILABLE) => {
+            unavailable("Run not cancelled", "the write failed")
+        }
+        Err(_) if theirs => {
+            // Theirs a moment ago, or another person's.
+            let (team, me) = (&c.member.team_id, &c.member.sub);
+            match super::handed::try_field(&state, team, &run_id, "local_taken_over_by").await {
+                Ok(by) if !by.is_empty() && by != *me => fail(
+                    StatusCode::CONFLICT,
+                    ErrorCode::NotYours,
+                    "Someone else has this run, so only they can let it go here.",
+                ),
+                Ok(_) => fail(
+                    StatusCode::CONFLICT,
+                    ErrorCode::Invalid,
+                    "This run isn't with you any more, so there is nothing to let go.",
+                ),
+                Err(e) => unavailable("Run not read after a cancel", e),
+            }
+        }
         Err(_) => fail(
             StatusCode::CONFLICT,
             ErrorCode::Invalid,
@@ -472,33 +777,83 @@ pub async fn retry(
         Path(run_id),
         Query(crate::routes::api::RetryWhere { run_where }),
     );
-    match done.await {
-        Ok(Json(r)) => ok(RetryAnswer { status: r.status }),
-        Err(StatusCode::FORBIDDEN) => fail(
+    let no = match done.await {
+        Ok(Json(r)) => return ok(RetryAnswer { status: r.status }),
+        Err(no) => no,
+    };
+    if let Some(why) = &no.why {
+        return fail(no.status, ErrorCode::Invalid, why);
+    }
+    match no.status {
+        StatusCode::FORBIDDEN => fail(
             StatusCode::FORBIDDEN,
             ErrorCode::AccessDenied,
             "Your role can't retry runs. A member of your team can.",
         ),
-        Err(StatusCode::TOO_MANY_REQUESTS) => fail(
+        StatusCode::TOO_MANY_REQUESTS => fail(
             StatusCode::TOO_MANY_REQUESTS,
             ErrorCode::RateLimited,
             "The monthly token limit is reached, so no new run can start.",
         ),
-        Err(StatusCode::NOT_FOUND) => fail(
+        StatusCode::NOT_FOUND => fail(
             StatusCode::CONFLICT,
             ErrorCode::Invalid,
             "Your team has no run with this id.",
         ),
-        Err(StatusCode::INTERNAL_SERVER_ERROR) => fail(
+        StatusCode::INTERNAL_SERVER_ERROR => fail(
             StatusCode::INTERNAL_SERVER_ERROR,
             ErrorCode::Unavailable,
             "The retry couldn't be started. Try again.",
         ),
-        Err(_) => fail(
+        _ => fail(
             StatusCode::CONFLICT,
             ErrorCode::Invalid,
             "This run can't be tried again: it still works, it was tried again already, or its work is done.",
         ),
+    }
+}
+
+/// `POST /api/runner/runs/{run_id}/answer`: answers a run's questions, as
+/// the run page does and checked the same way.
+#[utoipa::path(post, path = "/api/runner/runs/{run_id}/answer", tag = "Runner", request_body = AnswerPost,
+    params(("run_id" = String, Path)),
+    responses((status = 200, body = AnswerDone), (status = 400, body = runner_api::ErrorBody),
+        (status = 403, body = runner_api::ErrorBody), (status = 409, body = runner_api::ErrorBody),
+        (status = 429, body = runner_api::ErrorBody)))]
+pub async fn answer(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+    Json(req): Json<AnswerPost>,
+) -> Response {
+    use crate::routes::run_answer;
+    let c = match caller(&state, &headers).await {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
+    let body = run_answer::AnswerRun {
+        answers: req
+            .answers
+            .into_iter()
+            .map(|a| run_answer::GivenAnswer {
+                question_id: a.question_id,
+                answer: a.answer,
+            })
+            .collect(),
+    };
+    match run_answer::answer(&state, &c.member, &run_id, body).await {
+        Ok(a) => ok(AnswerDone {
+            status: a.status,
+            run_id: a.run_id,
+        }),
+        // A machine reads 404 as a server from before this command.
+        Err((StatusCode::NOT_FOUND, _)) => fail(
+            StatusCode::CONFLICT,
+            ErrorCode::Invalid,
+            "Your team has no run with this id.",
+        ),
+        Err(r) => refused(r),
     }
 }
 
@@ -518,8 +873,12 @@ pub async fn say(
         Err(r) => return r,
     };
     super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
-    match run_messages::say(&state, &c.member, &run_id, &req.text, Source::Cli).await {
+    let (text, key) = (&req.text, &req.key);
+    match run_messages::say_once(&state, &c.member, &run_id, text, Source::Cli, key).await {
         Ok(s) => ok(SayAnswer {
+            id: s.message.id.clone(),
+            read: s.message.was_read(),
+            read_at: s.message.read_at.clone(),
             run_id: s.run_id,
             route: s.route,
             followup_run_id: s.followup_run_id,
@@ -563,16 +922,60 @@ pub async fn conversation(
     if typed(q.active.as_deref()) {
         super::dash::by_hand(&state, &c.device.team_id, &c.device.person_id).await;
     }
-    match run_messages::conversation(&state, &c.member.team_id, &run_id, q.after.as_deref()).await {
-        Ok(conv) => {
-            let v = serde_json::to_value(&conv).unwrap_or_default();
-            match serde_json::from_value::<Conversation>(v) {
-                Ok(out) => ok(out),
-                Err(e) => unavailable("Conversation not shaped", e),
+    let item = match run_messages::read_run(&state, &c.member.team_id, &run_id).await {
+        Ok(i) => i,
+        Err(r) => return refused(r),
+    };
+    let conv = run_messages::conversation_of(&run_id, &item, q.after.as_deref());
+    let v = serde_json::to_value(&conv).unwrap_or_default();
+    match serde_json::from_value::<Conversation>(v) {
+        Ok(mut out) => {
+            for (said, m) in out.messages.iter_mut().zip(&conv.messages) {
+                said.read = m.was_read();
+                said.mine = m.by == c.member.sub;
             }
+            out.told = told(&item);
+            ok(out)
         }
-        Err(r) => refused(r),
+        Err(e) => unavailable("Conversation not shaped", e),
     }
+}
+
+/// What the run asked, what people answered in CoderHelm, and why it
+/// stopped, oldest first.
+fn told(i: &Item) -> Vec<Told> {
+    use crate::routes::api::{run_answers, run_asked};
+    let mut out = Vec::new();
+    if let Some(asked) = run_asked(i) {
+        out.extend(asked.questions.into_iter().map(|q| Told {
+            id: format!("asked-{}", q.id),
+            at: asked.asked_at.clone(),
+            kind: "question".into(),
+            by_name: String::new(),
+            text: q.question,
+        }));
+    }
+    out.extend(run_answers(i).into_iter().map(|a| Told {
+        id: format!("answered-{}", a.question_id),
+        at: a.answered_at,
+        kind: "answer".into(),
+        by_name: a.author,
+        text: a.answer,
+    }));
+    let why = match text(i, "error_message") {
+        m if m.trim().is_empty() => text(i, "error"),
+        m => m,
+    };
+    if text(i, "status") == common::run_status::FAILED && !why.trim().is_empty() {
+        // When it stopped isn't on the record: its last change may be later.
+        out.push(Told {
+            id: "stopped".into(),
+            kind: "error".into(),
+            text: common::rendered::strip_ansi(&why),
+            ..Default::default()
+        });
+    }
+    out
 }
 
 /// `POST /api/runner/runs/{run_id}/steer`.
@@ -610,16 +1013,22 @@ pub async fn taken(
     }
     let by = c.holder();
     let table = &state.config.runs_table_name;
+    let few =
+        |ids: &[String]| -> Vec<String> { ids.iter().take(steer::MAX_MESSAGES).cloned().collect() };
     for id in req.taken.iter().take(steer::MAX_MESSAGES) {
         steer::mark_taken(&state.dynamo, table, &team, &run_id, id, &by, "").await;
     }
-    if !req.replied.is_empty() && !req.reply.trim().is_empty() {
-        let ids: Vec<String> = req
-            .replied
-            .iter()
-            .take(steer::MAX_MESSAGES)
-            .cloned()
-            .collect();
+    if !req.read.is_empty() {
+        // The words that come with it are its reply to the same messages.
+        let words = match req.read == req.replied {
+            true => req.reply.as_str(),
+            false => "",
+        };
+        let ids = few(&req.read);
+        steer::mark_read(&state.dynamo, table, &team, &run_id, &ids, words).await;
+    }
+    if req.read != req.replied && !req.replied.is_empty() && !req.reply.trim().is_empty() {
+        let ids = few(&req.replied);
         steer::set_reply(&state.dynamo, table, &team, &run_id, &ids, &req.reply).await;
     }
     (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()

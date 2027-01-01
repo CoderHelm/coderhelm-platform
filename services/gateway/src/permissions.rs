@@ -356,6 +356,7 @@ pub const CAPABILITIES: &[Capability] = &[
             "local_runs::session::review_note",
             "local_runs::session::takeover",
             "local_runs::handed::give_back",
+            "local_runs::open_here::open",
         ],
     },
     Capability {
@@ -500,6 +501,8 @@ pub const CAPABILITIES: &[Capability] = &[
             "run_close::reopen_run",
             "run_close::close_superseded",
             "followup_dedupe::dedupe",
+            // A UI proof video of one pull request (see routes::run_ui_proof).
+            "run_ui_proof::ask_video",
         ],
     },
     Capability {
@@ -810,6 +813,10 @@ pub const CAPABILITIES: &[Capability] = &[
             "preview_access::get",
             "preview_access::put",
             "preview_access::delete",
+            // Its UI proof on a simulator (see routes::expo_proof).
+            "expo_proof::get",
+            "expo_proof::put",
+            "expo_proof::delete",
             // The staging-only CMS write connection (see routes::staging_cms).
             "staging_cms::get",
             "staging_cms::put",

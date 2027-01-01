@@ -8,6 +8,7 @@
 //! is answered `member_removed`, their machines are removed and wiped), as
 //! a session is.
 
+use crate::behind::on_heap;
 use std::collections::{BTreeSet, HashMap};
 
 use aws_sdk_dynamodb::types::AttributeValue;
@@ -17,8 +18,10 @@ use axum::response::Response;
 use axum::Json;
 use common::local_runs::gate;
 use common::local_runs::lease::local_holder;
+use common::local_runs::sent;
 use common::local_runs::store::{
     action, Accepted, AcceptedCommit, Device, Enrol, PartUpload, RunRecord, Tables, Work, Write,
+    BEGAN_WITHOUT, INTERRUPTED_AT, SENT_MACHINE, WORK_WENT,
 };
 use runner_api::enrol::{EnrolStart, EnrolStarted, EnrolToken, Refresh, Tokens};
 use runner_api::machines::{LocalState, Notice};
@@ -34,7 +37,7 @@ use runner_api::{ErrorBody, ErrorCode};
 use serde_json::json;
 use tracing::{info, warn};
 
-use super::{fail, now, ok, rfc, signin, tables, token, unavailable, Shared};
+use super::{fail, goes_on, now, ok, rfc, signin, tables, token, unavailable, Shared};
 use crate::models::Claims;
 use crate::AppState;
 
@@ -682,6 +685,7 @@ pub fn person_state(
         }),
         list_again: device.looked_at,
         owner_answers: true,
+        shows_mcp: true,
         mcp_were_on: set
             .mcp_were_on
             .get(&device.device_id)
@@ -709,6 +713,7 @@ pub fn person_state(
         },
         projects: projects_for(set, device, team),
         keep_awake: set.keep_awake,
+        open_window: set.open_window,
         low_priority: set.low_priority,
         // Filled in by the poll from the team's repositories.
         team_repos: Vec::new(),
@@ -818,10 +823,16 @@ pub fn services_grants(
         .collect()
 }
 
-/// Takes an ended run's round off the person's queue.
-async fn forget_work(t: &Tables, team: &str, person: &str, run: &str) {
-    if let Err(e) = t.delete_work(team, person, run).await {
-        warn!(error = %e, run, "Round of an ended run not removed");
+/// Takes an ended run's round off the person's queue. What it was for stays
+/// on the run while Retry goes on with it, and one that a review began in its
+/// place meanwhile stays where it is.
+async fn forget_work(t: &Tables, w: &Work, run: &RunRecord) {
+    let gone = match run.keeps_round(w) {
+        true => t.end_work(w).await,
+        false => t.drop_work(w).await,
+    };
+    if let Err(e) = gone {
+        warn!(error = %e, run = %w.run_id, "Round of an ended run not removed");
     }
 }
 
@@ -831,22 +842,42 @@ async fn forget_work(t: &Tables, team: &str, person: &str, run: &str) {
 /// machine's epoch would be refused), only while this machine still holds
 /// it, and the run leaves the person's queue. Nothing the machine sends
 /// for it lands after this, so the cancel's work counts as stopped.
-async fn give_up(
+///
+/// The cancel moves the epoch right after the status, so `lease` may be from
+/// before that. This is the machine's last beat for the run: a refused
+/// release reads the run again, or the lease would stay until it runs out.
+pub(super) async fn give_up(
     state: &AppState,
     t: &Tables,
     c: &Caller,
     run: &str,
     lease: &common::local_runs::lease::Lease,
 ) {
-    if lease.holder == c.holder() {
-        if let Err(e) = t
-            .release(&c.device.team_id, run, &c.holder(), lease.epoch, &[])
-            .await
-        {
-            warn!(error = %e, run, "Lease of a cancelled run not released");
+    let (team, person) = (&c.device.team_id, &c.device.person_id);
+    let mut lease = lease.clone();
+    for _ in 0..3 {
+        if lease.holder != c.holder() {
+            break;
+        }
+        let gave = t.release(team, run, &c.holder(), lease.epoch, &[]).await;
+        let read = match gave {
+            Ok(Write::Done) => break,
+            Ok(Write::Refused) => t.run_local(team, run).await,
+            Err(e) => Err(e),
+        };
+        match read {
+            Ok(Some(rec)) if common::run_status::ended_by_person(&rec.status) => lease = rec.lease,
+            // It goes on meanwhile: the lease is that round's.
+            Ok(_) => break,
+            Err(e) => {
+                warn!(error = %e, run, "Lease of a cancelled run not released");
+                break;
+            }
         }
     }
-    forget_work(t, &c.device.team_id, &c.device.person_id, run).await;
+    if let Err(e) = t.delete_work(team, person, run).await {
+        warn!(error = %e, run, "Round of a cancelled run not removed");
+    }
     common::run_cancel::settle_if_idle(
         &state.dynamo,
         &state.config.runs_table_name,
@@ -857,10 +888,11 @@ async fn give_up(
     .await;
 }
 
-/// Whether a person ended the run (a run that can't be read isn't).
-async fn ended(t: &Tables, team: &str, run: &str) -> bool {
-    matches!(t.run_local(team, run).await,
-        Ok(Some(r)) if common::run_status::ended_by_person(&r.status))
+/// The waiting round's run when it ended with it (one that can't be read
+/// didn't).
+async fn ended(t: &Tables, w: &Work) -> Option<RunRecord> {
+    let run = t.run_local(&w.team_id, &w.run_id).await.ok().flatten()?;
+    run.round_over(w).then_some(run)
 }
 
 async fn renew_held(
@@ -949,12 +981,22 @@ async fn renew_held(
                     (false, Some(LocalState::Interrupted)) => Some(LocalState::Running),
                     _ => None,
                 };
+                let mut set = Vec::new();
                 if let Some(st) = shown {
+                    let word = common::local_runs::store::state_str(st);
+                    set.push(("local_state", s(word)));
+                }
+                // Since when: what else is written meanwhile (work it sends)
+                // doesn't start the wait again, and going on ends it.
+                match (h.interrupted, rec.interrupted_at) {
+                    (true, 0) => set.push((INTERRUPTED_AT, n(t_now))),
+                    (false, at) if at != 0 => set.push((INTERRUPTED_AT, n(0))),
+                    _ => {}
+                }
+                if !set.is_empty() {
                     // Only while this machine still holds the round: a
                     // person may have taken it over since it was read, and
                     // "taken over" is what keeps their copy.
-                    let word = common::local_runs::store::state_str(st);
-                    let set = [("local_state", s(word))];
                     match t
                         .fenced(&c.device.team_id, &h.run_id, &holder, h.epoch, &set, None)
                         .await
@@ -965,6 +1007,21 @@ async fn renew_held(
                         Err(e) => {
                             warn!(error = %e, run = %h.run_id, "Interrupted state not kept")
                         }
+                    }
+                }
+                // Its person left it for as long as a run waits: the machine
+                // sends what it has and gives the round back (`finish`). Not
+                // while something said to it is still on its way.
+                if h.interrupted && rec.interrupted_too_long(t_now) {
+                    let runs = &state.config.runs_table_name;
+                    let team_id = &c.device.team_id;
+                    let said = common::steer::read(&state.dynamo, runs, team_id, &h.run_id).await;
+                    if said.is_ok_and(|all| !all.iter().flatten().any(|m| m.waiting())) {
+                        out.push(LeaseAnswer {
+                            verdict: LeaseVerdict::Stop,
+                            ..moved(h, "Nobody went on with it for 3 days.")
+                        });
+                        continue;
                     }
                 }
                 // The data claims are worked out again: an admin who turned
@@ -1075,6 +1132,68 @@ fn run_token(
     )
 }
 
+/// Whether this machine can take the waiting round `w` now, its room aside.
+fn may_take(
+    w: &Work,
+    run: Option<&RunRecord>,
+    person: &PersonState,
+    goes_on: bool,
+    machine: &common::local_runs::route::Machine,
+    team: &super::Team,
+    t_now: i64,
+) -> bool {
+    let roomy = common::local_runs::route::Machine {
+        busy: 0,
+        free_slots: 1,
+        ..machine.clone()
+    };
+    w.not_before() <= t_now
+        && offer_of(w).allowed_by(person)
+        && goes_on::may_have(run, w, goes_on)
+        // A follow-up goes only to the machine its run started on.
+        && common::local_runs::follow::offer_to(&w.target_device, &machine.device_id)
+        && common::local_runs::route::ready_for(&roomy, &w.repo, &team.policy.local_runs, t_now)
+}
+
+/// The person's waiting rounds by run: since when each waits, and its place
+/// among those this machine takes next, in the order [`make_offers`] goes (0
+/// for one it can't take now).
+pub(super) async fn line_of(
+    state: &AppState,
+    c: &Caller,
+) -> Result<HashMap<String, (String, u32)>, String> {
+    let t = tables(state);
+    let (id, t_now) = (&c.device, now());
+    let mut works = t.works(&id.team_id, &id.person_id).await?;
+    works.retain(|w| w.state != "claimed");
+    if works.is_empty() {
+        return Ok(HashMap::new());
+    }
+    works.sort_by_key(|w| common::local_runs::follow::queue_order(w.follow_up, &w.created_at));
+    let team = super::team(state, &id.team_id).await?;
+    let settings = t.settings_of(&id.team_id, &id.person_id).await?;
+    let person = person_state(&settings, id, &team);
+    let takes = !person.paused && !team.paused() && team.on();
+    let (goes_on, machine) = (goes_on::can(id), id.for_route(0));
+    let mut out = HashMap::new();
+    let mut place = 0;
+    let runs = works.iter().map(|w| t.run_local(&w.team_id, &w.run_id));
+    let runs = futures::future::join_all(runs).await;
+    for (w, run) in works.into_iter().zip(runs) {
+        let run = run?;
+        // A run that ended while it waited is offered to nobody.
+        if run.as_ref().is_some_and(|r| r.round_over(&w)) {
+            continue;
+        }
+        let waits = w.state == "queued" || (w.state == "offered" && w.offer_until < t_now);
+        let next =
+            takes && waits && may_take(&w, run.as_ref(), &person, goes_on, &machine, &team, t_now);
+        place += u32::from(next);
+        out.insert(w.run_id, (w.created_at, if next { place } else { 0 }));
+    }
+    Ok(out)
+}
+
 /// Offers for this machine: the person's waiting rounds it can take now.
 async fn make_offers(
     state: &AppState,
@@ -1092,27 +1211,27 @@ async fn make_offers(
             return Vec::new();
         }
     };
-    // A run cancelled while it waited isn't offered to anyone.
+    // A run that ended while it waited isn't offered to anyone.
     let mut gone = Vec::new();
+    let mut runs = HashMap::new();
     for w in works.iter().filter(|w| w.state != "claimed") {
-        if ended(&t, &w.team_id, &w.run_id).await {
-            forget_work(&t, &w.team_id, &w.person_id, &w.run_id).await;
+        let Ok(Some(run)) = t.run_local(&w.team_id, &w.run_id).await else {
+            continue;
+        };
+        if run.round_over(w) {
+            forget_work(&t, w, &run).await;
             gone.push(w.run_id.clone());
         }
+        runs.insert(w.run_id.clone(), run);
     }
+    let goes_on = goes_on::can(&Device {
+        beat: Some(req.clone()),
+        ..c.device.clone()
+    });
     works.retain(|w| !gone.contains(&w.run_id));
     // Follow-ups on open pull requests first, then new tickets, oldest
     // first in each (`follow::queue_order`).
     works.sort_by_key(|w| common::local_runs::follow::queue_order(w.follow_up, &w.created_at));
-    let busy = works
-        .iter()
-        .filter(|w| {
-            (w.state == "claimed" && w.device == c.device.device_id)
-                || (w.state == "offered"
-                    && w.offer_device == c.device.device_id
-                    && w.offer_until >= t_now)
-        })
-        .count() as u32;
     let mut offers = Vec::new();
     // Offers still open for this machine are said again.
     for w in works.iter().filter(|w| {
@@ -1131,9 +1250,11 @@ async fn make_offers(
     // As this poll says it is now (the record holds the previous beat).
     let mut now_dev = c.device.clone();
     now_dev.beat = Some(req.clone());
-    let mut machine = now_dev.for_route(busy);
+    let mut machine = now_dev.for_route(now_dev.to_come(&works, t_now));
     machine.last_seen = t_now;
-    machine.free_slots = req.free_slots.min(person.slots);
+    // A setting lowered since its beat holds too.
+    let left = person.slots.saturating_sub(machine.working);
+    machine.free_slots = req.free_slots.min(left);
     for w in works
         .iter()
         .filter(|w| w.state == "queued" || (w.state == "offered" && w.offer_until < t_now))
@@ -1141,18 +1262,15 @@ async fn make_offers(
         if machine.busy >= machine.free_slots {
             break;
         }
-        if w.hold_until > t_now {
-            continue;
-        }
-        if !offer_of(w).allowed_by(person) {
-            continue;
-        }
-        // A follow-up goes only to the machine its run started on.
-        if !common::local_runs::follow::offer_to(&w.target_device, &c.device.device_id) {
-            continue;
-        }
-        if !common::local_runs::route::ready_for(&machine, &w.repo, &team.policy.local_runs, t_now)
-        {
+        if !may_take(
+            w,
+            runs.get(&w.run_id),
+            person,
+            goes_on,
+            &machine,
+            team,
+            t_now,
+        ) {
             continue;
         }
         let offer_id = ulid::Ulid::new().to_string();
@@ -1187,7 +1305,9 @@ async fn make_offers(
                 if let Ok(Write::Refused) = said {
                     // Its person took it over just now: nothing waits for a
                     // machine any more.
-                    forget_work(&t, &w.team_id, &w.person_id, &w.run_id).await;
+                    if let Err(e) = t.delete_work(&w.team_id, &w.person_id, &w.run_id).await {
+                        warn!(error = %e, run = %w.run_id, "A taken over run's round not removed");
+                    }
                     continue;
                 }
                 t.audit(
@@ -1338,6 +1458,12 @@ pub async fn poll(
     beat.toolchain.truncate(20);
     beat.repos.truncate(100);
     beat.held.truncate(10);
+    beat.copies.truncate(10);
+    for c in &mut beat.copies {
+        c.back_failed = c.back_failed.chars().take(500).collect();
+        c.failed = c.failed.chars().take(500).collect();
+        c.no_copy = c.no_copy.chars().take(40).collect();
+    }
     beat.suggestions.truncate(100);
     for sug in beat.suggestions.iter_mut() {
         sug.shape = sug.shape.chars().take(200).collect();
@@ -1453,6 +1579,17 @@ pub async fn poll(
     let wait = req.wait_secs.min(runner_api::LONG_POLL_SECS);
     let started = std::time::Instant::now();
     let mut first = true;
+    let mut handed = req.handed.clone();
+    // What it says to a give-back it was asked to look for.
+    {
+        let mut device = c.device.clone();
+        device.beat = Some(beat.clone());
+        device.last_seen = now();
+        let member = c.member.clone();
+        let c = Caller { device, member };
+        super::handed::back_without_a_copy(&state, &c).await;
+    }
+    let mut unnamed = super::open_here::asked_there(&state, &c.device, &req).await;
     loop {
         let leases = renew_held(&state, &c, &team, &req).await;
         let offers = make_offers(&state, &c, &team, &req, &person).await;
@@ -1463,17 +1600,25 @@ pub async fn poll(
         let notices =
             take_notices(&state, &c, acks, req.desktop.as_ref(), &req.runner_version).await;
         let command = team.paused().then_some(Command::StopAll);
-        let give_back = if req.handed.is_empty() {
-            Vec::new()
+        let give_back =
+            super::handed::asked_back(&state, &c.device.team_id, &c.device.device_id, &mut handed)
+                .await;
+        let mut open = if req
+            .can
+            .iter()
+            .any(|c| c == runner_api::open_here::CAN_OPEN_CLAUDE)
+        {
+            super::open_here::asked_open(&state, &c.device, &req.copies).await
         } else {
-            super::handed::asked_back(&state, &c.device.team_id, &c.device.device_id, &req.handed)
-                .await
+            Vec::new()
         };
+        open.append(&mut unnamed);
         let done = !leases.is_empty()
             || !offers.is_empty()
             || !notices.is_empty()
             || command.is_some()
-            || !give_back.is_empty();
+            || !give_back.is_empty()
+            || !open.is_empty();
         if done || started.elapsed().as_secs() >= wait {
             return ok(PollResponse {
                 offers,
@@ -1483,6 +1628,7 @@ pub async fn poll(
                 person: person.clone(),
                 notices,
                 give_back,
+                open,
                 verdict: Some(verdict.clone()),
                 next_poll_ms: if req.held.is_empty() {
                     1000
@@ -1496,6 +1642,65 @@ pub async fn poll(
 }
 
 // ── Claim ──────────────────────────────────────────────────────────────
+
+/// The lease on the round `w`, with it in the run's list of rounds: written
+/// only over the list as it was read, which another round of the run may
+/// have changed since `before`.
+pub(super) async fn claim_round(
+    t: &Tables,
+    w: &Work,
+    holder: &str,
+    at: i64,
+    before: &RunRecord,
+    extra: Vec<(&'static str, AttributeValue)>,
+) -> Result<Option<common::local_runs::lease::Lease>, String> {
+    use common::local_runs::rounds::began;
+    let (team, run, kind) = (w.team_id.as_str(), w.run_id.as_str(), w.kind());
+    let mut now = before.clone();
+    for _ in 0..5 {
+        let mut sets = extra.clone();
+        sets.push(began(&now, w.round, kind, w.checks, at));
+        let read = now.rounds_read.as_str();
+        let lease = t.claim_over(team, run, holder, w.round, kind, at, &sets, Some(read));
+        if let Some(lease) = lease.await? {
+            return Ok(Some(lease));
+        }
+        let Some(newer) = t.run_local(team, run).await? else {
+            return Ok(None);
+        };
+        if newer.rounds_read == now.rounds_read {
+            return Ok(None);
+        }
+        now = newer;
+    }
+    Err("the run's rounds changed at every try".into())
+}
+
+/// What people wrote before this run started is in the brief, and the machine
+/// has it from here. A round that starts once more says so.
+async fn words_given(
+    state: &AppState,
+    (team, run_id): (&str, &str),
+    brief: &mut runner_api::run::Brief,
+    device: &str,
+) {
+    let runs = state.config.runs_table_name.as_str();
+    let had = common::steer::read(&state.dynamo, runs, team, run_id).await;
+    let had = had.ok().flatten().unwrap_or_default();
+    let again = |m: &common::steer::Message| m.is_carried() && !m.picked_at.is_empty();
+    if had.iter().any(again) {
+        for a in brief.answers.iter_mut() {
+            if let Some(q) = common::steer::given_again(&a.question) {
+                a.question = q;
+            }
+        }
+    }
+    let by = format!("local:{device}");
+    let db = (&state.dynamo, runs);
+    if let Err(e) = common::steer::mark_given(db, (team, run_id), &by).await {
+        warn!(run_id, error = %e, "Not noted that the machine has what was written to the run");
+    }
+}
 
 /// Claim an offer: a new lease (epoch), a run token, a read-only clone
 /// token for the one repository, and the brief.
@@ -1536,13 +1741,22 @@ pub async fn claim(
         }
         Err(e) => return unavailable("Waiting round not read", e),
     };
-    if ended(&t, &team_id, &run_id).await {
-        forget_work(&t, &team_id, &c.device.person_id, &run_id).await;
+    if let Some(run) = ended(&t, &w).await {
+        forget_work(&t, &w, &run).await;
         return fail(
             StatusCode::CONFLICT,
             ErrorCode::OfferGone,
-            "That run was cancelled.",
+            "That run ended.",
         );
+    }
+    // Where the round goes on from work sent before.
+    let before = match t.run_local(&team_id, &run_id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => RunRecord::default(),
+        Err(e) => return unavailable("Run not read for a claim", e),
+    };
+    if !goes_on::may_have(Some(&before), &w, goes_on::can(&c.device)) {
+        return fail(StatusCode::CONFLICT, ErrorCode::OfferGone, goes_on::TOO_OLD);
     }
     let t_now = now();
     match t
@@ -1612,11 +1826,14 @@ pub async fn claim(
     // person turned it on for this machine.
     // Never a claim with an empty list of fields to hide: a failed read
     // fails the claim and it is tried again.
-    let (data, hidden) =
-        match super::data::scope(&state, &team.policy.local_runs.data, &w.repo, &c.member).await {
-            Ok(s) => s,
-            Err(e) => return unavailable("Data scope not read for a claim", e),
-        };
+    let (data, hidden) = match on_heap(|| {
+        super::data::scope(&state, &team.policy.local_runs.data, &w.repo, &c.member)
+    })
+    .await
+    {
+        Ok(s) => s,
+        Err(e) => return unavailable("Data scope not read for a claim", e),
+    };
     let person_set = match t.settings_of(&team_id, &c.device.person_id).await {
         Ok(s) => s,
         Err(e) => return unavailable("Person settings not read for a claim", e),
@@ -1639,8 +1856,12 @@ pub async fn claim(
     } else {
         None
     };
+    let start = match on_heap(|| goes_on::at_claim(&t, &w, &before)).await {
+        Ok(v) => v,
+        Err(e) => return unavailable("Work sent before not set aside", e),
+    };
     let holder = c.holder();
-    let extra = [
+    let mut extra = vec![
         ("executor", s("local")),
         ("local_state", s("running")),
         ("runner_device", s(&c.device.device_id)),
@@ -1649,11 +1870,10 @@ pub async fn claim(
         ("runner_machine", s(&c.device.machine_name)),
         ("local_base_sha", s(&brief.base_sha)),
         ("local_repos", s(&brief.brain.repos.join(","))),
+        (INTERRUPTED_AT, n(0)),
     ];
-    let lease = match t
-        .claim_lease(&team_id, &run_id, &holder, w.round, w.kind(), t_now, &extra)
-        .await
-    {
+    extra.extend(start.iter().map(|(k, v)| (*k, s(v))));
+    let lease = match claim_round(&t, &w, &holder, t_now, &before, extra).await {
         Ok(Some(l)) => l,
         Ok(None) => {
             return fail(
@@ -1664,6 +1884,7 @@ pub async fn claim(
         }
         Err(e) => return unavailable("Lease not claimed", e),
     };
+    on_heap(|| goes_on::say(&t, &w, &before, !brief.parts.is_empty(), &c)).await;
     // A plan round: the run page says where the plan is being written.
     if w.kind() == RoundKind::Plan {
         let _ = t
@@ -1724,6 +1945,10 @@ pub async fn claim(
             return unavailable("Clone token not minted", e);
         }
     };
+    if matches!(w.kind(), RoundKind::Initial | RoundKind::Answer) {
+        let run = (team_id.as_str(), run_id.as_str());
+        on_heap(|| words_given(&state, run, &mut brief, &c.device.device_id)).await;
+    }
     let rec = RunRecord {
         run_id: run_id.clone(),
         round: w.round,
@@ -1743,32 +1968,37 @@ pub async fn claim(
     schedule_check(&state, &team_id, &run_id, w.round, lease.epoch).await;
     // The person's other machines hear it too; this one showed its own,
     // with the same key.
-    super::dash::notify(
-        &state,
-        &team_id,
-        &c.device.person_id,
-        runner_api::machines::Moment::Started,
-        "started",
-        &w.ticket_key,
-        &run_id,
-        w.round,
-        lease.epoch,
-    )
+    on_heap(|| {
+        super::dash::notify(
+            &state,
+            &team_id,
+            &c.device.person_id,
+            runner_api::machines::Moment::Started,
+            "started",
+            &w.ticket_key,
+            &run_id,
+            w.round,
+            lease.epoch,
+        )
+    })
     .await;
     // The memories in the brief reach the coder now: their use is counted
     // here, when the machine takes the brief, never when it is written.
     if let Some((owner, name)) = w.repo.split_once('/') {
-        common::memory_meta::record_use(
-            &state.dynamo,
-            &state.config.settings_table_name,
-            "coder",
-            &team_id,
-            owner,
-            name,
-            &run_id,
-            &brief.ticket_title,
-            &brief.brain.memory_ids(),
-        )
+        let memories = brief.brain.memory_ids();
+        on_heap(|| {
+            common::memory_meta::record_use(
+                &state.dynamo,
+                &state.config.settings_table_name,
+                "coder",
+                &team_id,
+                owner,
+                name,
+                &run_id,
+                &brief.ticket_title,
+                &memories,
+            )
+        })
         .await;
     }
     // Whose ticket it is, for what the person's own servers may do unasked.
@@ -1814,10 +2044,14 @@ pub async fn claim(
             })
             .collect(),
         brief,
+        sent: before
+            .sent_for(&w)
+            .filter(|_| !w.begin_again)
+            .map(|_| before.sent_before()),
     })
 }
 
-async fn mint_read_token(
+pub(super) async fn mint_read_token(
     state: &AppState,
     installation_id: u64,
     body: &common::hybrid::broker::MintBody,
@@ -2316,7 +2550,7 @@ pub async fn upload(
         });
     }
     let name = match req.kind {
-        UploadKind::Checkpoint => "checkpoint".to_string(),
+        UploadKind::Checkpoint => sent::checkpoint(req.epoch),
         UploadKind::Final => format!("upload-{upload_id}"),
     };
     let key = Tables::blob_key(&team_id, &run_id, req.round, &name);
@@ -2335,8 +2569,38 @@ pub async fn upload(
     if req.kind == UploadKind::Final && outcome.verdict == Verdict::Held {
         sets.push(("local_held_upload", s(&key)));
     }
-    if req.kind == UploadKind::Checkpoint {
-        sets.push(("local_checkpoint", s(&key)));
+    let goes_on = sent::goes_on(brief.kind);
+    if req.kind == UploadKind::Checkpoint && goes_on {
+        sets.extend(sent::goes_on_from(&rec, &key));
+        sets.push(sent::sent_now(now()));
+        sets.push((SENT_MACHINE, s(&c.device.machine_name)));
+        // It may be the same name again, with more in it.
+        sets.push((WORK_WENT, s("")));
+        sets.push((BEGAN_WITHOUT, s("")));
+    }
+    // Finished work is kept on the run until it is on its branch, in the
+    // write that takes it: a lost message or a landing that stops halfway
+    // is picked up again from there.
+    let landing =
+        (req.kind == UploadKind::Final && outcome.verdict == Verdict::Accepted).then(|| {
+            common::local_runs::LandMessage {
+                team_id: team_id.clone(),
+                run_id: run_id.clone(),
+                round: req.round,
+                epoch: req.epoch,
+                upload_key: key.clone(),
+                regenerate: outcome.regenerate.iter().cloned().collect(),
+                flags: outcome.flags.clone(),
+                cloud: String::new(),
+                tries: 0,
+            }
+        });
+    if let Some(m) = &landing {
+        sets.extend(common::local_runs::landing::keep(m, now()));
+        // Until it landed, whatever becomes of its landing.
+        if goes_on {
+            sets.push(sent::opened(&[&key]));
+        }
     }
     match t
         .fenced(&team_id, &run_id, &holder, req.epoch, &sets, None)
@@ -2346,17 +2610,17 @@ pub async fn upload(
         Ok(Write::Refused) => return moved_on(&state, &c, &run_id).await,
         Err(e) => return unavailable("Upload state not written", e),
     }
-    if req.kind == UploadKind::Final && outcome.verdict == Verdict::Accepted {
-        let msg = common::messages::WorkerMessage::LocalLand(common::local_runs::LandMessage {
-            team_id: team_id.clone(),
-            run_id: run_id.clone(),
-            round: req.round,
-            epoch: req.epoch,
-            upload_key: key,
-            regenerate: outcome.regenerate.iter().cloned().collect(),
-            flags: outcome.flags.clone(),
-            cloud: String::new(),
-        });
+    // What this work has in it needs no branch of its own. Left there by a
+    // failed write, it only gets one.
+    if goes_on && outcome.verdict != Verdict::Held {
+        let mut older = rec.work_in(&key);
+        older.retain(|k| *k != key);
+        if let Err(e) = t.work_ends(&team_id, &run_id, &older, "").await {
+            tracing::warn!(run_id, error = %e, "Work of a machine stays open beside newer work that has it");
+        }
+    }
+    if let Some(m) = landing {
+        let msg = common::messages::WorkerMessage::LocalLand(m);
         if let Err(e) = super::to_worker(&state, &msg).await {
             return unavailable("Landing not queued", e);
         }
@@ -2416,22 +2680,7 @@ async fn parts_only(
     if let Err(e) = t.put_blob(&key, &own).await {
         return unavailable("Upload not kept", e);
     }
-    match t
-        .fenced(
-            &team_id,
-            run_id,
-            &c.holder(),
-            req.epoch,
-            &[("local_state", s("uploading"))],
-            None,
-        )
-        .await
-    {
-        Ok(Write::Done) => {}
-        Ok(Write::Refused) => return moved_on(state, c, run_id).await,
-        Err(e) => return unavailable("Upload state not written", e),
-    }
-    let msg = common::messages::WorkerMessage::LocalLand(common::local_runs::LandMessage {
+    let landing = common::local_runs::LandMessage {
         team_id: team_id.clone(),
         run_id: run_id.to_string(),
         round: req.round,
@@ -2440,7 +2689,19 @@ async fn parts_only(
         regenerate: Vec::new(),
         flags: Vec::new(),
         cloud: String::new(),
-    });
+        tries: 0,
+    };
+    let mut sets = vec![("local_state", s("uploading"))];
+    sets.extend(common::local_runs::landing::keep(&landing, now()));
+    match t
+        .fenced(&team_id, run_id, &c.holder(), req.epoch, &sets, None)
+        .await
+    {
+        Ok(Write::Done) => {}
+        Ok(Write::Refused) => return moved_on(state, c, run_id).await,
+        Err(e) => return unavailable("Upload state not written", e),
+    }
+    let msg = common::messages::WorkerMessage::LocalLand(landing);
     if let Err(e) = super::to_worker(state, &msg).await {
         return unavailable("Landing not queued", e);
     }
@@ -2476,6 +2737,14 @@ pub async fn finish(
     let t = tables(&state);
     let person = c.device.person_id.clone();
     let ticket = rec.ticket_key.clone();
+    // Stopped by the server because its person left it interrupted
+    // (`renew_held`): it is still theirs, and the cloud doesn't take it.
+    let left = req.code == STOPPED && rec.interrupted_too_long(now());
+    let interrupted = left || req.code == INTERRUPTED;
+    let not_put = match req.outcome {
+        Outcome::NotReady => on_heap(|| goes_on::not_put(&state, &c, &rec, &req.code)).await,
+        _ => None,
+    };
     let (next, local_state, to_cloud): (&str, LocalState, Option<&str>) = match req.outcome {
         // A plan round's plan was taken (`plan_on::plan`): CoderHelm checks
         // it as any plan and the run goes on from it.
@@ -2510,15 +2779,65 @@ pub async fn finish(
         }
         // Interrupted, and its session is gone (the machine started again):
         // it stays the person's, on that machine, until they say go on.
-        Outcome::Stopped if req.code == INTERRUPTED => ("waiting", LocalState::AwaitingStart, None),
+        Outcome::Stopped if interrupted => ("waiting", LocalState::AwaitingStart, None),
         Outcome::Stopped => ("cloud", LocalState::MovedToCloud, Some("stopped")),
+        Outcome::NotReady if not_put.as_ref().is_some_and(|n| n.because.is_some()) => {
+            ("waiting", LocalState::AwaitingStart, None)
+        }
         Outcome::NotReady => ("cloud", LocalState::MovedToCloud, Some("runner_not_ready")),
         Outcome::Failed => ("cloud", LocalState::MovedToCloud, Some("failed")),
     };
+    // Parked on its question: it waits as any run that asks does, so it can be
+    // answered. Before the lease goes, so a failure here is tried again.
+    if req.outcome == Outcome::Parked {
+        if let Err(e) = super::mcp::wait_for_answer(&state, &c, &rec).await {
+            return unavailable("The wait for an answer not kept", e);
+        }
+    }
     let mut sets = vec![(
         "local_state",
         s(common::local_runs::store::state_str(local_state)),
     )];
+    if next == "waiting" {
+        // The wait counts from now (`store::waits_until`), or from when its
+        // person interrupted it.
+        let since = Some(rec.interrupted_at)
+            .filter(|at| *at > 0 && local_state == LocalState::AwaitingStart)
+            .and_then(|at| chrono::DateTime::from_timestamp(at, 0))
+            .unwrap_or_else(chrono::Utc::now);
+        sets.push(("updated_at", s(&since.to_rfc3339())));
+    }
+    sets.push((INTERRUPTED_AT, n(0)));
+    if to_cloud == Some("plan_done") {
+        sets.extend(common::local_runs::rounds::done(&rec, rec.round));
+    }
+    let because = not_put.as_ref().and_then(|n| n.because.as_deref());
+    sets.push((goes_on::STAYS, s(because.unwrap_or_default())));
+    let until = not_put.as_ref().and_then(|n| n.until).unwrap_or(0);
+    sets.push((goes_on::STAYS_UNTIL, n(until)));
+    sets.push((BEGAN_WITHOUT, s("")));
+    // A plan's limit: until the reset, and then as long as the team waits for
+    // a machine.
+    let reset = plan_reset(&req.resets_at, now());
+    let mut to_cloud_at = 0;
+    match local_state {
+        LocalState::Limit => {
+            let wait = match super::team_policy(&state, &team_id).await {
+                Ok(p) => common::local_runs::store::lapse_wait_secs(&p.local_runs),
+                Err(e) => {
+                    warn!(error = %e, "Team policy not read at a plan limit");
+                    600
+                }
+            };
+            // They chose to wait for it, so a machine gets a moment to take
+            // it, also where the team waits for none.
+            to_cloud_at = reset + wait.max(AFTER_RESET_SECS);
+            sets.push(("local_fallback_at", n(to_cloud_at)));
+        }
+        // Nothing moves it: its person starts it, or sends it to the cloud.
+        LocalState::AwaitingStart => sets.push(("local_fallback_at", n(0))),
+        _ => {}
+    }
     if !req.resets_at.is_empty() {
         sets.push((
             "local_resets_at",
@@ -2527,7 +2846,8 @@ pub async fn finish(
     }
     // The runner's stable code, for the run page's words (`R-` and capitals
     // only: never free text from a machine).
-    if let Some(code) = end_code(&req.code) {
+    let code = if left { INTERRUPTED } else { &req.code };
+    if let Some(code) = end_code(code) {
         sets.push(("local_end_code", s(code)));
     }
     match t
@@ -2539,61 +2859,88 @@ pub async fn finish(
         Err(e) => return unavailable("Lease not released", e),
     }
     match req.outcome {
-        Outcome::Stopped if to_cloud.is_none() => match t.work(&team_id, &person, &run_id).await {
-            Ok(Some(mut w)) => {
-                w.state = "queued".into();
-                w.device.clear();
-                w.target_device = c.device.device_id.clone();
-                w.start_approved = false;
-                w.ask = true;
-                w.fallback_at = 0;
-                w.hold_until = 0;
-                if let Err(e) = t.put_work(&w).await {
-                    return unavailable("Interrupted round not kept", e);
+        _ if local_state == LocalState::AwaitingStart => {
+            match t.work(&team_id, &person, &run_id).await {
+                Ok(Some(mut w)) => {
+                    w.state = "queued".into();
+                    w.device.clear();
+                    w.target_device = c.device.device_id.clone();
+                    w.start_approved = false;
+                    w.ask = true;
+                    w.fallback_at = 0;
+                    w.hold_until = 0;
+                    if let Err(e) = t.put_work(&w).await {
+                        return unavailable("Interrupted round not kept", e);
+                    }
+                    let on = match c.device.machine_name.trim() {
+                        "" => "the machine",
+                        name => name,
+                    };
+                    let sent = common::local_runs::store::RunRecord {
+                        state: Some(local_state),
+                        ..rec.clone()
+                    };
+                    let how = match sent.sent_for(&w).is_some() {
+                    true if goes_on::can(&c.device) => "Started again there or in CoderHelm's cloud, it goes on from the work it sent, if that still fits.",
+                    true => "In CoderHelm's cloud it goes on from the work it sent, if that still fits. So it does on the machine once CoderHelm is updated there.",
+                    false => "Start it again there, or run it in the cloud.",
+                };
+                    let said = match (&not_put, left) {
+                    (Some(n), _) => n.said.clone(),
+                    (_, true) => format!("Nobody went on with it for 3 days after it was interrupted on {on}, so it stopped there. {how}"),
+                    (_, false) => format!("Interrupted on {on}. It waits up to 3 days for someone to go on with it, and then it ends. {how}"),
+                };
+                    let _ = t.note(&team_id, &run_id, &said).await;
                 }
+                Ok(None) => {}
+                Err(e) => return unavailable("Interrupted round not read", e),
             }
-            Ok(None) => {}
-            Err(e) => return unavailable("Interrupted round not read", e),
-        },
+        }
         Outcome::Limit if to_cloud.is_none() => {
             // The round waits for the reset, then is offered again.
             if let Ok(Some(mut w)) = t.work(&team_id, &person, &run_id).await {
                 w.state = "queued".into();
                 w.device.clear();
-                w.hold_until = chrono::DateTime::parse_from_rfc3339(&req.resets_at)
-                    .map(|d| d.timestamp() + 120)
-                    .unwrap_or(now() + 3600);
+                w.hold_until = reset;
+                w.fallback_at = to_cloud_at;
                 let _ = t.put_work(&w).await;
             }
+            on_heap(|| {
+                super::dash::notify(
+                    &state,
+                    &team_id,
+                    &person,
+                    runner_api::machines::Moment::Limit,
+                    "limit",
+                    &ticket,
+                    &run_id,
+                    req.round,
+                    req.epoch,
+                )
+            })
+            .await;
+        }
+        _ => {
+            if let Some(n) = &not_put {
+                let _ = t.note(&team_id, &run_id, &n.said).await;
+            }
+            let _ = t.delete_work(&team_id, &person, &run_id).await;
+        }
+    }
+    if req.outcome == Outcome::Parked {
+        on_heap(|| {
             super::dash::notify(
                 &state,
                 &team_id,
                 &person,
-                runner_api::machines::Moment::Limit,
-                "limit",
+                runner_api::machines::Moment::NeedsAnswer,
+                "needs_answer",
                 &ticket,
                 &run_id,
                 req.round,
                 req.epoch,
             )
-            .await;
-        }
-        _ => {
-            let _ = t.delete_work(&team_id, &person, &run_id).await;
-        }
-    }
-    if req.outcome == Outcome::Parked {
-        super::dash::notify(
-            &state,
-            &team_id,
-            &person,
-            runner_api::machines::Moment::NeedsAnswer,
-            "needs_answer",
-            &ticket,
-            &run_id,
-            req.round,
-            req.epoch,
-        )
+        })
         .await;
     }
     if let Some(reason) = to_cloud {
@@ -2612,8 +2959,22 @@ pub async fn finish(
     ok(Finished { next: next.into() })
 }
 
+/// When a round stopped by its person's Claude plan goes on: two minutes
+/// after the reset the machine named, at most 8 days from now.
+fn plan_reset(resets_at: &str, now: i64) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(resets_at)
+        .map_or(now + 3600, |d| d.timestamp() + 120)
+        .clamp(now, now + 8 * 86_400)
+}
+
 /// The finish code of a round the person interrupted.
 const INTERRUPTED: &str = "R-INTERRUPTED";
+/// The finish code of a round the server stopped (`LeaseVerdict::Stop`).
+const STOPPED: &str = "R-STOPPED";
+
+/// The shortest a machine has to take a round again once its person's Claude
+/// plan reset.
+const AFTER_RESET_SECS: i64 = 600;
 
 /// A finish code worth keeping: the runner's `R-` codes, capitals, digits
 /// and dashes, at most 40 characters.
@@ -2919,6 +3280,7 @@ pub async fn settings(
             .cloned()
             .unwrap_or_default(),
         owner_answers: true,
+        shows_mcp: true,
         mcp_were_on: set
             .mcp_were_on
             .get(&c.device.device_id)
@@ -3170,7 +3532,7 @@ mod services_tests {
         assert_eq!(p.setup["acme/api"].skills, ["user:release-notes"]);
         assert_eq!(p.setup_off, Some(off));
         // The runner may turn live systems on: only the owner answers.
-        assert!(p.owner_answers);
+        assert!(p.owner_answers && p.shows_mcp);
         // An admin turned people's own setup off: no default at all.
         team.policy.local_runs.own_setup.on = false;
         let p = person_state(&set, &device, &team);

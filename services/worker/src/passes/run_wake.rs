@@ -95,6 +95,7 @@ pub fn retry_ticket(item: &Item) -> Option<TicketMessage> {
         )
         .then(|| run_id.to_string()),
         voyage_item: common::voyage_run::voyage_item_of(item),
+        words: common::steer::left_over(item),
         ..Default::default()
     })
 }
@@ -125,7 +126,11 @@ pub async fn wake_item(state: &WorkerState, item: &Item, what: &str) -> bool {
         .key("team_id", attr_s(team_id))
         .key("run_id", attr_s(run_id))
         .update_expression("SET #s = :s, status_run_id = :sri, updated_at = :t")
-        .condition_expression("#s = :waiting")
+        .condition_expression(format!(
+            "#s = :waiting AND {}",
+            common::local_runs::store::NOT_TAKEN
+        ))
+        .expression_attribute_values(":taken", attr_s(common::local_runs::store::TAKEN))
         .expression_attribute_names("#s", "status")
         .run_status(":s", &woken)
         .expression_attribute_values(":waiting", attr_s(run_wake::WAITING))

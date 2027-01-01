@@ -441,7 +441,9 @@ fn the_page_the_tools_and_chat_answer_from_the_same_functions() {
     // Chat calls the very functions the routes call.
     assert!(CHAT_WORK.contains("c::overview_value(&ctx.state, &ctx.claims, &p)"));
     assert!(CHAT_WORK.contains("c::item_value(&ctx.state, &ctx.claims, &q)"));
-    assert!(COURSE.contains("overview_value(&state, &claims, &p).await.map(Json)"));
+    assert!(COURSE.contains(
+        "on_heap(|| overview_value(&state, &claims, &p))\n        .await\n        .map(Json)"
+    ));
     assert!(COURSE.contains("item_value(&state, &claims, &q).await.map(Json)"));
     // A suggestion's action comes from what CoderHelm computes, never from the request.
     assert!(COURSE.contains("let (s, answer) = suggestion_by_id(state, claims, id).await?;"));
@@ -461,10 +463,7 @@ fn a_wait_that_could_not_be_written_is_no_wait_and_the_run_starts() {
 #[test]
 fn a_pull_requests_run_is_looked_for_page_by_page() {
     // A filter applies after a page's limit: the run is read until it is found.
-    let f = ORDER_GATE
-        .split("async fn run_ticket_of_pr(")
-        .nth(1)
-        .unwrap();
+    let f = ORDER_GATE.split("async fn ticket_opened(").nth(1).unwrap();
     let f = f.split("pub async fn merge_hold(").next().unwrap();
     assert!(f.contains("set_exclusive_start_key("));
     assert!(f.contains("last_evaluated_key()"));

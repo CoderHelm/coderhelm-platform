@@ -459,8 +459,7 @@ pub fn body_holds_on(body: &str, ci_green: bool) -> Vec<Reason> {
         out.push(Reason::person(
             common::handback::HumanOnly::HeldByAnother,
             why,
-            "Look at the change it builds on, then remove the hold line from its \"Builds on\" \
-             section.",
+            "Look at the change it builds on, then mark it ready.",
         ));
     }
     out
@@ -1292,6 +1291,7 @@ pub async fn settle(ctx: &Ctx<'_>) -> Outcome {
                 &pr_url,
                 required_for(why, &facts),
             ) {
+                h = due_with_preview(h, &facts);
                 // CoderHelm's attempts on this head carry over the wait.
                 h.retried = carried_retries(facts.prior.as_ref(), &facts.head);
                 record_hold(ctx.state, ctx.team_id, &run_id, on_head(h)).await;
@@ -1352,6 +1352,9 @@ pub async fn settle(ctx: &Ctx<'_>) -> Outcome {
                 common::wait_model::Required::decided(),
             ) {
                 h.ready = true;
+                if kind == Kind::Waiting {
+                    h = due_with_preview(h, &facts);
+                }
                 record_hold(ctx.state, ctx.team_id, &run_id, on_head(h)).await;
             }
             if kind == Kind::Waiting {
@@ -1393,6 +1396,15 @@ fn made_hold(
             warn!(pr, refused = ?e, "No hold is made for a wait that is not required");
             None
         }
+    }
+}
+
+/// A wait on a head whose preview is still pending is due when that
+/// preview's own wait ends (`preview::State::due_at`).
+pub fn due_with_preview(h: DraftHold, f: &Facts) -> DraftHold {
+    match f.preview.as_ref().filter(|p| p.pending()) {
+        Some(p) => common::wait_model::due_by(h, &p.due_at),
+        None => h,
     }
 }
 
@@ -1542,6 +1554,8 @@ async fn gather(ctx: &Ctx<'_>) -> Result<Facts, Refused> {
             true,
         )
         .await
+        .ok()
+        .flatten()
         .map(|r| r.blocking)
         .unwrap_or_default();
         f.test_fix = match super::test_fix::ready_gate(
@@ -1598,6 +1612,10 @@ async fn gather(ctx: &Ctx<'_>) -> Result<Facts, Refused> {
     f.draft = pr["draft"].as_bool().unwrap_or(f.draft);
     f.body = pr["body"].as_str().unwrap_or("").to_string();
     f.title = pr["title"].as_str().unwrap_or("").to_string();
+    if f.draft && !f.closed {
+        let on = (ctx.pr, pr["base"]["ref"].as_str().unwrap_or(""));
+        f.body = super::stack::let_go(gh, ctx.owner, ctx.repo, on, f.body).await;
+    }
     // Before it is called ready: each criterion of the linked tickets, and
     // each address a pull request closed in favor of this one moved, is
     // checked where it can be or listed as not covered with why.
@@ -2690,6 +2708,16 @@ pub fn sweep_step(c: &Candidate, now: chrono::DateTime<chrono::Utc>, version: &s
         (None, false, _) => SweepStep::Skip,
         (Some(h), _, _) if h.stale(RECHECK_HELD_SECS, now) => SweepStep::Decide,
         (Some(h), true, _) | (Some(h), _, true) if h.other_version(version) => SweepStep::Decide,
+        // A wait whose time is over (the preview's budget, a grace) is
+        // decided now, not an hour after its last decision: every decision
+        // in between moved that hour on, up to the wait's two hour limit.
+        (Some(h), true, _) | (Some(h), _, true)
+            if h.kind == Kind::Waiting
+                && !h.deadline.is_empty()
+                && common::wait_model::deadline_passed(h, now) =>
+        {
+            SweepStep::Decide
+        }
         (Some(_), true, _) | (Some(_), _, true) => SweepStep::Peek,
         (Some(_), false, false) => SweepStep::Skip,
     }

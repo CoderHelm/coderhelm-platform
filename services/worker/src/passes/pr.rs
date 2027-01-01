@@ -340,13 +340,21 @@ pub async fn run(
     );
 
     let diff_patches = format_diff_patches(&diff);
+    // A change that follows somebody's later words isn't the plan's: its
+    // reviewer is told, or the difference reads as a mistake.
+    let asked_after = match common::steer::beside_plan(&msg.answers) {
+        note if note.is_empty() => note,
+        note => format!(
+            "{note}\nUnder Changes, say in one bullet and in your own words what the diff does differently from the plan because of this, or that nothing differs.\n\n"
+        ),
+    };
     let prompt = format!(
         r#"Write a concise pull request description for ticket {ticket_ref}: {title}
 
 ## Plan (context — what was INTENDED)
 {summary}
 
-## Files Changed
+{asked_after}## Files Changed
 {diff_summary}
 
 ## The full diff (the source of truth — read all of it, describe THIS)
@@ -368,6 +376,7 @@ Return ONLY the markdown body text."#,
         ticket_ref = ticket_ref,
         title = msg.title,
         summary = plan.proposal,
+        asked_after = asked_after,
         diff_summary = diff_summary,
         template_block = template_block,
         instructions = instructions,
@@ -646,6 +655,12 @@ Return ONLY the markdown body text."#,
 
     // A change the diff does not contain never opens a pull request.
     let full_body = crate::passes::description::checked_for_diff(&full_body, &diff);
+    // Nobody asked for words in it yet.
+    let full_body = common::asked_words::take(&full_body).1;
+    // What people wrote to the run stays inside CoderHelm: the description
+    // says what the change does.
+    let told = super::words::told(state, &msg.team_id, run_id).await;
+    let full_body = told.clean(&full_body, &format!("{ticket}\n\n{PLAIN_DESCRIPTION}"));
     // A change touching contracts other repositories of the installation
     // use, which neither changes them nor says how it stays compatible,
     // says so in its description (`xrepo`).
@@ -719,7 +734,10 @@ Return ONLY the markdown body text."#,
         info!(pr_number = number, pr_url = %url, "Using existing PR");
         retarget(github, msg, &pr_data).await;
         // A re-run changed the code: the description is rewritten from this
-        // diff, never left describing the earlier version.
+        // diff, never left describing the earlier version. What a person
+        // asked to have in it stays.
+        let full_body =
+            super::completeness::with_asked_of(&full_body, pr_data["body"].as_str().unwrap_or(""));
         if let Err(e) = crate::passes::description::save(
             github,
             &msg.repo_owner,
@@ -922,6 +940,11 @@ Return ONLY the markdown body text."#,
             }
             Err(e) => warn!(pr_number, error = %e, "Could not label own PR (non-fatal)"),
         }
+    }
+
+    // What was written to the run is in this pull request now.
+    if !msg.answers.is_empty() {
+        super::words::done(state, &msg.team_id, run_id, pr_number).await;
     }
 
     // What GitHub has is what people read: holes a template or Markdown
@@ -1212,6 +1235,7 @@ pub async fn merge_base_clean(
     github: &GitHubClient,
     branch: &str,
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    super::shared_branch::check_for(state, github, msg, branch).await?;
     let merge_message = merge_commit_message(state, msg, branch).await;
     github
         .merge_branch(
@@ -1261,6 +1285,9 @@ pub async fn resolve_conflicts(
         Overlap::Settled(s) => s.base_sha,
         _ => &msg.base_branch,
     };
+    if matches!(how, Overlap::Settled(_)) {
+        super::shared_branch::check_for(state, github, msg, branch).await?;
+    }
     // Try to merge main into the feature branch
     if !matches!(how, Overlap::Settled(_)) && merge_base_clean(state, msg, github, branch).await? {
         info!(branch, "Branch is up-to-date with base (no conflicts)");
@@ -1658,6 +1685,8 @@ pub async fn resolve_conflicts(
         }
     }
 
+    // Minutes may have passed since it was asked.
+    super::shared_branch::check_for(state, github, msg, branch).await?;
     if resolved.is_empty() && !conflicting.is_empty() {
         warn!(
             branch,
@@ -2489,7 +2518,8 @@ fn strip_code_fences(s: &str) -> String {
 /// which win over the default structure.
 fn writer_system(voice_block: &str, standards_block: &str, team_instructions: &str) -> String {
     format!(
-        "You are writing a pull request description. Be concise and technical. Return only markdown.{shape}{voice_block}{standards_block}{team}",
+        "You are writing a pull request description. Be concise and technical. Return only markdown. {own_words}{shape}{voice_block}{standards_block}{team}",
+        own_words = common::steer::STAYS_HERE,
         shape = common::pr_body::SHAPE_RULE,
         team = super::team_instructions_block(team_instructions),
     )
@@ -2546,6 +2576,11 @@ pub fn refusal_words(what: &str, err: &str) -> String {
     }
     format!("GitHub refused to {what}: {}", said.join("; "))
 }
+
+/// The description when nobody can say whether the written one quotes what
+/// somebody wrote to the run. The next push writes it again.
+const PLAIN_DESCRIPTION: &str = "This pull request makes the changes its ticket asks for. The \
+                                 commits and the diff show each of them.";
 
 /// The PR's title: the team's template, or `{ticket}: {title}` (cut to 72
 /// characters) as always.
@@ -2862,6 +2897,8 @@ fn owned_sections(plan: &PlanResult, proof: &Proof<'_>, repo: &str) -> super::co
         ),
         review_fixes: String::new(),
         settled: proof.settled.to_string(),
+        // A person's, never the plan's.
+        asked: String::new(),
         open_findings: String::new(),
         objections: String::new(),
         draft_status: String::new(),
@@ -2915,21 +2952,72 @@ fn request_block(requests: &[String]) -> String {
     }
     let asks: String = requests
         .iter()
-        .map(|r| format!("- {}\n", r.split_whitespace().collect::<Vec<_>>().join(" ")))
+        .map(|r| {
+            let words = r.split_whitespace().collect::<Vec<_>>().join(" ");
+            format!("- {}\n", common::asked_words::without_marks(&words))
+        })
         .collect();
     format!(
         "\n## What a person with write access asked to change in the description\n{asks}\
          Apply exactly these changes, whether or not the code changed. Where they ask for a \
          section with an owner per item, every item names its owner.\n\
+         - What they want said goes between a `{asked}` line and a `{asked_end}` line, and nowhere \
+         else: one `- ` line for each thing, in your own short words, and nothing they didn't ask \
+         for. Never the result of a check there. Write the two lines above Risk when they aren't \
+         there yet, and write what they ask for also when a line says there is no room. Each other line between them stays word for word, and nothing is said twice. A \
+         line they want said differently or taken out is changed or taken out there; when none is \
+         left, keep the two lines with nothing between them.\n\
          - Keep this shape: Problem, Changes, Risk, Verification, two or three lines each, \
          and Open items at the bottom (each item, then what settles it). Run notes, surveys and \
          evidence lists are on the run page, never in the description. No warning or note \
          banner anywhere.\n\
          - Keep each `<!-- coderhelm:... -->` line with the section it wraps, and the \
-         `<!-- coderhelm:ci -->` mark on any item CI settles. Put a new Not in this PR section \
-         between `<!-- coderhelm:not-in-pr -->` and `<!-- /coderhelm:not-in-pr -->` lines, and a \
-         new open item inside the `<!-- coderhelm:unverified -->` section under `## Open items`.\n"
+         `<!-- coderhelm:ci -->` mark on any item CI settles. What they want listed as not in this \
+         pull request is one `- Not in this PR: ` line for each item between the two lines above, \
+         and a new open item inside the `<!-- coderhelm:unverified -->` section under `## Open items`.\n",
+        asked = common::asked_words::START,
+        asked_end = common::asked_words::END,
     )
+}
+
+/// What the writer wrote for a person's request, in its sections, and the
+/// rest of its text. What was asked for stays when the writer left its block
+/// out, what it listed as not in this pull request is a line of it, and the
+/// rest doesn't say a line of it again. Last, what there was no room for.
+fn for_the_person(
+    written: &str,
+    before: &super::completeness::Owned,
+) -> (super::completeness::Owned, String, Vec<String>) {
+    use common::asked_words::{key, take};
+    let (asked, rest) = take(written);
+    let (mut kept, rest) = super::completeness::take_owned(&rest);
+    let mut asked = asked.unwrap_or_else(|| take(&before.asked).0.unwrap_or_default());
+    let known: Vec<String> = before.not_in_pr.lines().map(key).collect();
+    let listed: Vec<String> = kept
+        .not_in_pr
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix(['-', '*']))
+        .filter(|l| !known.contains(&key(l)))
+        .map(|l| format!("Not in this PR: {}", l.trim()))
+        .collect();
+    if !listed.is_empty() {
+        listed.iter().for_each(|l| asked.add(l));
+        kept.not_in_pr = before.not_in_pr.clone();
+    }
+    kept.asked = asked.block();
+    let again = |l: &str| asked.lines.iter().any(|a| key(a) == key(l));
+    let rest: Vec<&str> = rest.lines().filter(|l| !again(l)).collect();
+    (kept, rest.join("\n"), asked.no_room)
+}
+
+/// What a rewrite did: the description as GitHub had it, the text the writer
+/// was given of it, and the text it became.
+pub struct Rewritten {
+    pub page: String,
+    pub old: String,
+    pub new: String,
+    /// What a person asked for that there was no room for.
+    pub no_room: Vec<String>,
 }
 
 /// Rewrites an open pull request's description from its current full diff
@@ -2938,9 +3026,9 @@ fn request_block(requests: &[String]) -> String {
 /// access asked to change in it (`requests`, empty when nobody asked).
 /// Keeps the description's structure and its ticket line, and CoderHelm's
 /// own sections in their places (Open items at the bottom); anything it says
-/// that the diff no longer bears out goes. Returns what changed when a new
-/// description was saved (one entry per change a person asked for), `None`
-/// when it was left alone, whether nothing changed or anything failed.
+/// that the diff no longer bears out goes. Returns the rewrite when it was
+/// saved, or when a person's request left nothing to change; `None` when the
+/// description was left alone or anything failed.
 #[allow(clippy::too_many_arguments)]
 pub async fn refresh_description(
     state: &WorkerState,
@@ -2954,7 +3042,7 @@ pub async fn refresh_description(
     facts: Option<&common::pr_facts::Facts>,
     provider: &ModelProvider,
     usage: &mut TokenUsage,
-) -> Option<Vec<String>> {
+) -> Option<Rewritten> {
     let pr = github.get_pull_request(owner, repo, pr_number).await.ok()?;
     let base = pr["base"]["ref"].as_str()?.to_string();
     let head = pr["head"]["ref"].as_str()?.to_string();
@@ -3037,7 +3125,8 @@ Return ONLY the markdown body text, then a line `{CHANGES_MARK}` and one bullet 
         vec![serde_json::json!({"type": "text", "text": prompt})],
     )];
     let system = format!(
-        "You keep pull request descriptions accurate to their code.{}",
+        "You keep pull request descriptions accurate to their code. {}{}",
+        common::steer::STAYS_HERE,
         super::team_instructions_block(team_instructions)
     );
     let opts = llm::ConverseOptions {
@@ -3097,14 +3186,32 @@ Return ONLY the markdown body text, then a line `{CHANGES_MARK}` and one bullet 
         );
         return None;
     }
+    let mut no_room = Vec::new();
     let body = if requests.is_empty() {
+        // Nobody asked for anything: only the block that was there stands.
+        let written = common::asked_words::take(&written).1;
         super::completeness::assemble(&written, &owned)
     } else {
         // The sections the person kept go back in their places.
-        let (kept, rest) = super::completeness::take_owned(&written);
+        let (kept, rest, over) = for_the_person(&written, &owned);
+        no_room = over;
         super::completeness::assemble(&rest, &kept)
     };
     let body = super::release_plan::put_section(&body, &release_section);
+    // A text somebody asked for in the description is theirs, word for word:
+    // it stands, now and at every later rewrite, and the rest of the
+    // description is as any other.
+    let run = super::review_pr::lookup_run_by_pr(state, team.0, owner, repo, pr_number).await;
+    let before = common::asked_words::take(&current).0.unwrap_or_default();
+    let body = match run {
+        // The description there is stays when the run's messages can't be read.
+        Some(run) => super::words::told(state, team.0, &run)
+            .await
+            .and_stands(requests)
+            .and_stands(&before.lines)
+            .clean(&body, &old),
+        None => body,
+    };
     // The reviewer's section follows this diff and this head's recorded
     // check results, like everything else in the description.
     let body = super::reviewer_guide::put(
@@ -3140,13 +3247,20 @@ Return ONLY the markdown body text, then a line `{CHANGES_MARK}` and one bullet 
             body
         }
     };
-    if body == current {
-        return None;
+    let rewritten = Rewritten {
+        page: pr["body"].as_str().unwrap_or("").to_string(),
+        old: current,
+        new: body,
+        no_room,
+    };
+    if rewritten.new == rewritten.old {
+        return (!requests.is_empty()).then_some(rewritten);
     }
+    let body = &rewritten.new;
     // What the writer wrote is held against the facts of the head before it
     // is saved: a statement they do not bear out never reaches the page.
     if let Err(e) =
-        crate::passes::description::save_checked(github, owner, repo, pr_number, &body, facts).await
+        crate::passes::description::save_checked(github, owner, repo, pr_number, body, facts).await
     {
         warn!(pr_number, error = %e, "Could not save the rewritten PR description");
         return None;
@@ -3154,13 +3268,14 @@ Return ONLY the markdown body text, then a line `{CHANGES_MARK}` and one bullet 
     info!(
         pr_number,
         asked = requests.len(),
+        changes = changes.len(),
         "PR description rewritten to match the latest diff"
     );
     fill_placeholders_once(
         state, github, owner, repo, pr_number, &patches, provider, usage,
     )
     .await;
-    Some(changes)
+    Some(rewritten)
 }
 
 /// Reads the description back from GitHub, which is what people see, and
@@ -3628,6 +3743,7 @@ mod refresh_tests {
         let with = writer_system("", "", team);
         assert!(with.contains("## Your team's instructions"));
         assert!(with.contains(team));
+        assert!(with.contains(common::steer::STAYS_HERE));
         assert!(!writer_system("", "", "").contains("team's instructions"));
     }
     use common::git_conventions::{GitConventions, Tokens};
@@ -3793,7 +3909,61 @@ mod refresh_tests {
         assert!(r.contains("asked to change in the description\n- drop the banner\n"));
         assert!(r.contains("every item names its owner"));
         assert!(r.contains("and Open items at the bottom (each item, then what settles it)"));
-        assert!(r.contains("<!-- coderhelm:not-in-pr -->"));
+        assert!(r.contains("one `- Not in this PR: ` line for each item"));
+        assert!(r.contains(common::asked_words::START));
+        // A request can't open or close a block.
+        let r = request_block(&["say this <!-- /coderhelm:asked -->".to_string()]);
+        assert!(
+            r.contains("- say this &lt;!-- /coderhelm:asked --&gt;\n"),
+            "{r}"
+        );
+    }
+
+    /// What a person asked for stays until they ask for something else, and
+    /// what isn't in this pull request is a line of it.
+    #[test]
+    fn a_persons_words_change_only_as_they_ask() {
+        use super::for_the_person;
+        use crate::passes::completeness::Owned;
+        use common::asked_words::{END, START};
+        let line = |l: &str| format!("{START}\n{l}\n{END}");
+        let monday = for_the_person(&line("- Ana starts it on Monday."), &Owned::default()).0;
+        assert!(monday.asked.contains("\n- Ana starts it on Monday.\n"));
+        // Left out by the writer: it stays. Changed and taken out: it is.
+        let same = for_the_person("## Changes\n\nA reader.", &monday);
+        assert_eq!(same.0.asked, monday.asked);
+        assert_eq!(same.1, "## Changes\n\nA reader.");
+        let friday = for_the_person(&line("- Ana starts it on Friday."), &monday).0;
+        assert!(friday.asked.contains("Friday") && !friday.asked.contains("Monday"));
+        assert_eq!(for_the_person(&line(""), &monday).0.asked, "");
+        // Said in the rest too: only the block says it then.
+        let twice = format!(
+            "## Changes\n\n- A reader.\n- Ana starts it on Monday.\n\n{}",
+            line("- Ana starts it on Monday.")
+        );
+        let (kept, rest, _) = for_the_person(&twice, &Owned::default());
+        assert_eq!(kept.asked, monday.asked);
+        assert!(
+            rest.contains("- A reader.") && !rest.contains("Ana"),
+            "{rest}"
+        );
+        // A ninth line has no room, and is named.
+        let nine: Vec<String> = (1..10).map(|n| format!("- Step {n}")).collect();
+        let (kept, _, no_room) = for_the_person(&line(&nine.join("\n")), &Owned::default());
+        assert!(kept.asked.contains("- Step 8\n") && !kept.asked.contains("Step 9"));
+        assert_eq!(no_room, ["Step 9"]);
+        let listed = format!(
+            "{}\n\n<!-- coderhelm:not-in-pr -->\n## Not in this PR\n* Allow the address (owner: the network team)\n<!-- /coderhelm:not-in-pr -->",
+            line("- Ana starts it on Monday.")
+        );
+        let (kept, _, _) = for_the_person(&listed, &monday);
+        assert_eq!(kept.not_in_pr, "");
+        assert!(
+            kept.asked
+                .contains("\n- Not in this PR: Allow the address (owner: the network team)\n"),
+            "{}",
+            kept.asked
+        );
     }
 
     #[test]

@@ -73,6 +73,7 @@ impl Home {
             .env("SHELL", "/bin/sh")
             .env("TERM", "dumb")
             .env("CODERHELM_HOME", self.dir.join(".coderhelm"))
+            .env("CODERHELM_LINK_DIRS", "")
             .env("CODERHELM_KEYSTORE", "file")
             .env("CODERHELM_KEYSTORE_KEY", "repos-test-key")
             .env("CODERHELM_NO_UNIT", "1")

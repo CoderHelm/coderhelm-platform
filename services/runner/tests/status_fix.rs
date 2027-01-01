@@ -70,6 +70,7 @@ impl Home {
             .env("PATH", "/usr/bin:/bin")
             .env("TERM", "dumb")
             .env("CODERHELM_HOME", self.0.join(".coderhelm"))
+            .env("CODERHELM_LINK_DIRS", "")
             .env("CODERHELM_KEYSTORE", "file")
             .env("CODERHELM_KEYSTORE_KEY", "status-test-key")
             .env("CODERHELM_NO_UNIT", "1")

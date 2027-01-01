@@ -127,6 +127,7 @@ impl StartEnv for WorkerEnv<'_> {
             first_attempt_ms: 0,
             resume_from: None,
             retry_of_run: false,
+            plan_yes: None,
             model_retries: 0,
             ticket_type: None,
             ticket_update_note: None,
@@ -135,6 +136,7 @@ impl StartEnv for WorkerEnv<'_> {
             team_instructions: String::new(),
             coder_learning: String::new(),
             person_direction: None,
+            words: Vec::new(),
             answers: Vec::new(),
             related: Vec::new(),
             new_run_id: None,
@@ -151,6 +153,7 @@ impl StartEnv for WorkerEnv<'_> {
             // A new run: the one step settles who it is for.
             route_from: None,
             started_by: None,
+            recorded: false,
             origin: None,
         });
         let body = serde_json::to_string(&msg).map_err(|e| e.to_string())?;

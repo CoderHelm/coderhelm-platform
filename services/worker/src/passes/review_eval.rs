@@ -379,6 +379,7 @@ impl Sim {
             thread_root_id: None,
             mentioned: false,
             requested_by: String::new(),
+            by_person: false,
             check_head: String::new(),
             attempt: 0,
             wait_secs: 0,
@@ -513,6 +514,7 @@ impl Sim {
         }
         let mut view = GateView {
             draft: self.draft,
+            by_app: self.self_authored,
             require_human: cfg.require_human || self.self_authored,
             bot_holding: vec![],
             bot_verdict: self.bot_verdicts.get(&self.head).cloned(),
@@ -1550,6 +1552,7 @@ fn review_eval_replays_every_run_case() {
                     prs: vec![],
                     decisions: vec![],
                     prior: Default::default(),
+                    incomplete: false,
                 };
                 // What the run does: the planner's route, then the history.
                 let route = match history.guard(case.plan.as_ref(), &case.current_hash) {

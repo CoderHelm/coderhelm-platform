@@ -76,10 +76,12 @@ pub struct FailedCheck {
 }
 
 /// The failing checks in a `check-runs` listing, by name, newest run of
-/// each name only, in name order.
+/// each name only, in name order. CoderHelm's own UI proof is never CI to
+/// fix: what fails on it goes back to the coder on its own.
 pub fn failed_checks(checks: &[Value]) -> Vec<FailedCheck> {
     let mut out: Vec<FailedCheck> = latest_by_name(checks)
         .into_values()
+        .filter(|c| c["name"].as_str() != Some(common::ui_proof::CHECK_NAME))
         .filter(|c| c["status"].as_str() == Some("completed"))
         .filter_map(|c| {
             let conclusion = c["conclusion"].as_str().unwrap_or("");
@@ -225,7 +227,10 @@ pub async fn gate(
         return Gate::Real;
     }
     // A failing legacy commit status isn't a test run.
-    if let Ok(Some(v)) = github.commit_statuses(owner, repo, git_ref).await {
+    let Ok(statuses) = github.commit_statuses(owner, repo, git_ref).await else {
+        return Gate::Real;
+    };
+    if let Some(v) = statuses {
         let any = v["statuses"].as_array().is_some_and(|s| !s.is_empty());
         if any && matches!(v["state"].as_str(), Some("failure" | "error")) {
             return Gate::Real;
@@ -278,6 +283,21 @@ mod tests {
 
     fn at(s: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    /// CoderHelm's own UI proof is never listed as CI to fix, and still
+    /// counts as a failure no quarantine takes away.
+    #[test]
+    fn the_ui_proof_is_no_ci_to_fix_and_no_quarantined_test() {
+        let t = "2027-01-01T10:00:00Z";
+        let all = [
+            check("e2e", "failure", 7, t),
+            json!({"name": common::ui_proof::CHECK_NAME, "status": "completed",
+                "conclusion": "failure", "started_at": t}),
+        ];
+        let names: Vec<String> = failed_checks(&all).into_iter().map(|c| c.name).collect();
+        assert_eq!(names, ["e2e"]);
+        assert!(failing_checks(&all).other);
     }
 
     fn check(name: &str, conclusion: &str, run: u64, started: &str) -> Value {

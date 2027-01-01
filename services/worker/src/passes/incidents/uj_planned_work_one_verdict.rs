@@ -29,6 +29,7 @@ fn one_head_has_one_planned_verdict() {
     let stored = PlannedVerdict {
         head: "c0ffee1".into(),
         left: vec![],
+        ..Default::default()
     };
     // The proof check's own judge says one is left on the same head.
     let judged = vec![

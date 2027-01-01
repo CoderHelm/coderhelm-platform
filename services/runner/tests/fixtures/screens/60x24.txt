@@ -1,67 +1,67 @@
 == busy
- CoderHelm  ● Ready  Priya's MacBook         2 of 2 running
+ CoderHelm  ● Ready  Priya's MacBook         2 here, 0 free
 ───────────────────────────────────────────────────────────
 
  Needs you  2
- FERN-131  Load the brand font from our own server   5m ago
- ? Claude wants to reach fonts.example.com · no by itself
+ ? FERN-131  Load the brand font from our own…       5m ago
+   Claude wants to reach fonts.example.com · no by itself
    in 7m
-   y allow once
+   ■■■□□□□  3 of 7 tasks
 
- FERN-133  Sort sizes by their real order in the…    4m ago
- ? waiting for your yes                          y start it
+ ? FERN-133  Sort sizes by their real order in the…  4m ago
+   Waiting for your yes
+   ■■■□□□□  3 of 7 tasks
 
- Running  2
-▎FERN-128  Let shoppers save a cart for later       12m 00s
-▎⠋ Coding · editing src/cart/SavedItems.tsx
-▎━━━━───────  3 of 7 tasks  Show saved items under the cart
+ Running  3
+▎⠋ FERN-128  Let shoppers save a cart for later     12m 00s
+▎  Coding · editing src/cart/SavedItems.tsx
+▎  ■■■▣□□□  3 of 7 tasks  Show saved items under the cart
 
- FERN-130  Say when the shop is closed              21m 00s
- ● Reviewing
+ ● FERN-130  Say when the shop is closed                21m
+   Reviewing in CoderHelm's cloud
 
- Recent
  … more below
 ───────────────────────────────────────────────────────────
- enter look inside   s say   i interrupt   ? help   q quit
+ enter look inside   s say   ? all keys   q quit
 == asked
- CoderHelm  ● Ready  Priya's MacBook         2 of 2 running
+ CoderHelm  ● Ready  Priya's MacBook         2 here, 0 free
 ───────────────────────────────────────────────────────────
 
  Needs you  2
-▎FERN-131  Load the brand font from our own server   5m ago
-▎? Claude wants to reach fonts.example.com · no by itself
+▎? FERN-131  Load the brand font from our own…       5m ago
+▎  Claude wants to reach fonts.example.com · no by itself
 ▎  in 7m
-▎  y allow once
+▎  y allow once   w always allow   n deny
+▎  ■■■□□□□  3 of 7 tasks
 
- FERN-133  Sort sizes by their real order in the…    4m ago
- ? waiting for your yes                          y start it
+ ? FERN-133  Sort sizes by their real order in the…  4m ago
+   Waiting for your yes
+   ■■■□□□□  3 of 7 tasks
 
- Running  2
- FERN-128  Let shoppers save a cart for later       12m 00s
- ⠋ Coding · editing src/cart/SavedItems.tsx
- ━━━━───────  3 of 7 tasks  Show saved items under the cart
+ Running  3
+ ⠋ FERN-128  Let shoppers save a cart for later     12m 00s
+   Coding · editing src/cart/SavedItems.tsx
+   ■■■▣□□□  3 of 7 tasks  Show saved items under the cart
 
- FERN-130  Say when the shop is closed              21m 00s
- ● Reviewing
-
- Recent
+ ● FERN-130  Say when the shop is closed                21m
+   Reviewing in CoderHelm's cloud
  … more below
 ───────────────────────────────────────────────────────────
- y allow once   w always allow   n deny   ? help   q quit
+ y allow once   w always allow   ? all keys   q quit
 == quiet
- CoderHelm  ● Ready  Priya's MacBook · Fernway
+ CoderHelm  ● Ready  Priya's MacBook         1 in the cloud
 ───────────────────────────────────────────────────────────
 
- Nothing is running, and this Mac is ready.
- 1 pull request to review: FERN-121
- + start a ticket
+ Running  1
+ ● FERN-126  Keep the gift note when an address changes
+   Planned, coding comes next
+   ■■■▣□□□  3 of 7 tasks
 
  Recent
- ○ FERN-126  Keep the gift note when an…  planned
-▎✓ FERN-121  Show the delivery date on…   PR #412
- ✓ FERN-119  Round prices the same way…   no change  3 runs
- ✗ FERN-117  Load the size chart…         failed
- ✓ FERN-112  配送日を商品ページに表示す…  merged
+▎✓ FERN-121  Show the delivery date on…   PR #412    1h ago
+ ✓ FERN-119  Round prices the same way…   no change  2h ago
+ ✗ FERN-117  Load the size chart…         failed     5h ago
+ ✓ FERN-112  配送日を商品ページに表示す…  merged     1d ago
 
 
 
@@ -72,22 +72,22 @@
 
 
 ───────────────────────────────────────────────────────────
- enter look inside   s say   o web page   ? help   q quit
+ enter look inside   p pull request   ? all keys   q quit
 == no change
- CoderHelm  ● Ready  Priya's MacBook · Fernway
+ CoderHelm  ● Ready  Priya's MacBook         1 in the cloud
 ───────────────────────────────────────────────────────────
 
- Nothing is running, and this Mac is ready.
- 1 pull request to review: FERN-121
- + start a ticket
+ Running  1
+ ● FERN-126  Keep the gift note when an address changes
+   Planned, coding comes next
+   ■■■▣□□□  3 of 7 tasks
 
  Recent
- ○ FERN-126  Keep the gift note when an…  planned
- ✓ FERN-121  Show the delivery date on…   PR #412
-▎✓ FERN-119  Round prices the same way…   no change  3 runs
+ ✓ FERN-121  Show the delivery date on…   PR #412    1h ago
+▎✓ FERN-119  Round prices the same way…   no change  2h ago
 ▎            The cart and checkout already round with the…
- ✗ FERN-117  Load the size chart…         failed
- ✓ FERN-112  配送日を商品ページに表示す…  merged
+ ✗ FERN-117  Load the size chart…         failed     5h ago
+ ✓ FERN-112  配送日を商品ページに表示す…  merged     1d ago
 
 
 
@@ -97,24 +97,24 @@
 
 
 ───────────────────────────────────────────────────────────
- enter look inside   e earlier runs   ? help   q quit
+ enter look inside   e earlier runs   ? all keys   q quit
 == earlier runs
- CoderHelm  ● Ready  Priya's MacBook · Fernway
+ CoderHelm  ● Ready  Priya's MacBook         1 in the cloud
 ───────────────────────────────────────────────────────────
 
- Nothing is running, and this Mac is ready.
- 1 pull request to review: FERN-121
- + start a ticket
+ Running  1
+ ● FERN-126  Keep the gift note when an address changes
+   Planned, coding comes next
+   ■■■▣□□□  3 of 7 tasks
 
  Recent
- ○ FERN-126  Keep the gift note when…   planned
- ✓ FERN-121  Show the delivery date…    PR #412
- ✓ FERN-119  Round prices the same…     no change    3 runs
-▎            earlier run                tried again
+ ✓ FERN-121  Show the delivery date…    PR #412      1h ago
+ ✓ FERN-119  Round prices the same…     no change    2h ago
+▎            earlier run                tried again  6h ago
 ▎            The sandbox didn't start
-             earlier run                tried again
- ✗ FERN-117  Load the size chart…       failed
- ✓ FERN-112  配送日を商品ページに表示…  merged
+             earlier run                tried again  1d ago
+ ✗ FERN-117  Load the size chart…       failed       5h ago
+ ✓ FERN-112  配送日を商品ページに表示…  merged       1d ago
 
 
 
@@ -122,7 +122,7 @@
 
 
 ───────────────────────────────────────────────────────────
- enter look inside   e hide earlier runs   ? help   q quit
+ enter look inside   ? all keys   q quit
 == one ticket
  CoderHelm  ● Ready  Priya's MacBook · Fernway
 ───────────────────────────────────────────────────────────
@@ -132,7 +132,7 @@
  + start a ticket
 
  Recent
-▎✓ FERN-119  Round prices the same way…   no change  3 runs
+▎✓ FERN-119  Round prices the same way…   no change  2h ago
 ▎            The cart and checkout already round with the…
 
 
@@ -147,34 +147,34 @@
 
 
 ───────────────────────────────────────────────────────────
- enter look inside   e earlier runs   ? help   q quit
+ enter look inside   e earlier runs   ? all keys   q quit
 == queued
- CoderHelm  ● Ready  Priya's MacBook · Fernway
+ CoderHelm  ● Ready  Priya's MacBook         1 in the cloud
 ───────────────────────────────────────────────────────────
 
- Nothing is running, and this Mac is ready.
- 1 ticket queued · 1 pull request to review: FERN-121
- + start a ticket
+ Running  1
+ ● FERN-126  Keep the gift note when an address changes
+   Planned, coding comes next
+   ■■■▣□□□  3 of 7 tasks
 
- Queued  1
-▎FERN-140  Remember the last size a shopper picked   2m 00s
-▎○ Waiting for its turn
+ Waiting  1
+▎◇ FERN-140  Remember the last size a shopper picked
+▎  Waits for this Mac to pick it up · for 2m
 
  Recent
- ○ FERN-126  Keep the gift note when an…  planned
- ✓ FERN-121  Show the delivery date on…   PR #412
- ✓ FERN-119  Round prices the same way…   no change  3 runs
- ✗ FERN-117  Load the size chart…         failed
- ✓ FERN-112  配送日を商品ページに表示す…  merged
+ ✓ FERN-121  Show the delivery date on…   PR #412    1h ago
+ ✓ FERN-119  Round prices the same way…   no change  2h ago
+ ✗ FERN-117  Load the size chart…         failed     5h ago
+ ✓ FERN-112  配送日を商品ページに表示す…  merged     1d ago
 
 
 
 
 
 ───────────────────────────────────────────────────────────
- enter look inside   s say   x cancel   ? help   q quit
+ enter look inside   s say   x cancel   ? all keys   q quit
 == not ready
- CoderHelm  ● Not ready  Priya's MacBook · Fernway
+ CoderHelm  ● Not ready  Priya's MacBook     1 in the cloud
 ───────────────────────────────────────────────────────────
  Not running tickets: Claude is signed out for CoderHelm
  runs.
@@ -182,22 +182,22 @@
  Run coderhelm claude-login
 ───────────────────────────────────────────────────────────
 
- Nothing is running.
- 1 pull request to review: FERN-121
+ Running  1
+ ● FERN-126  Keep the gift note when an address changes
+   Planned, coding comes next
+   ■■■▣□□□  3 of 7 tasks
 
  Recent
- ○ FERN-126  Keep the gift note when an…  planned
- ✓ FERN-121  Show the delivery date on…   PR #412
- ✓ FERN-119  Round prices the same way…   no change  3 runs
-▎✗ FERN-117  Load the size chart…         failed
+ ✓ FERN-121  Show the delivery date on…   PR #412    1h ago
+ ✓ FERN-119  Round prices the same way…   no change  2h ago
+▎✗ FERN-117  Load the size chart…         failed     5h ago
 ▎            The same test kept failing
- ✓ FERN-112  配送日を商品ページに表示す…  merged
-
+ ✓ FERN-112  配送日を商品ページに表示す…  merged     1d ago
 
 
 
 ───────────────────────────────────────────────────────────
- enter look inside   s say   o web page   ? help   q quit
+ enter look inside   o web page   ? all keys   q quit
 == nothing yet
  CoderHelm  ● Ready  Priya's MacBook · Fernway
 ───────────────────────────────────────────────────────────
@@ -222,52 +222,52 @@
 
 
 ───────────────────────────────────────────────────────────
- ? help   q quit
+ tab tickets   ? all keys   q quit
 == inside
- FERN-128  Let shoppers save a cart for later       12m 00s
- ⠋ Coding
-   fernway/shop · 416k tokens on your Claude plan · 800k
-   reread from cache
-   https://app.coderhelm.com/runs/detail?id=r1
+ FERN-128  Let shoppers save a cart for later
+ ⠋ Coding for 12m 00s
+   fernway/shop · 416k tokens on your Claude plan
 ───────────────────────────────────────────────────────────
- Plan  3 of 7 done
- ✓ Keep saved items after sign in
+ Plan  ■■■▣□□□  3 of 7 tasks
+ … 2 done before
  ✓ Add the save and move back buttons
- ● Show saved items under the cart
+ ▸ Show saved items under the cart
  ○ Say when a saved item is sold out
+ … 2 more to come
 ───────────────────────────────────────────────────────────
+▎  -   return null;
+▎  +   const items = useSaved();
 ▎  +   return <SavedList items={items} />;
- ✗ Run the cart tests  failed
+ ✗ Run the cart tests  2 failed, 41 passed
    RUN  cart
     saved.test.ts
      keeps the order
      moves back
    Tests  2 failed | 41 passed
- ● Check the types
 
  ⠋ Checking the types  12s
 ───────────────────────────────────────────────────────────
- up down pick   enter open   e open all   esc back   ? help
+ up down pick   enter open   esc back   ? all keys
 == typing
- FERN-128  Let shoppers save a cart for later       12m 00s
- ⠋ Coding
-   fernway/shop · 416k tokens on your Claude plan · 800k
-   reread from cache
-   https://app.coderhelm.com/runs/detail?id=r1
+ FERN-128  Let shoppers save a cart for later
+ ⠋ Coding for 12m 00s
+   fernway/shop · 416k tokens on your Claude plan
 ───────────────────────────────────────────────────────────
- Plan  3 of 7 done
- ✓ Keep saved items after sign in
+ Plan  ■■■▣□□□  3 of 7 tasks
  ✓ Add the save and move back buttons
- ● Show saved items under the cart
+ ▸ Show saved items under the cart
  ○ Say when a saved item is sold out
+ ○ Cover the list with tests
 ───────────────────────────────────────────────────────────
- ✗ Run the cart tests  failed
+▎  -   return null;
+▎  +   const items = useSaved();
+▎  +   return <SavedList items={items} />;
+ ✗ Run the cart tests  2 failed, 41 passed
    RUN  cart
     saved.test.ts
      keeps the order
      moves back
    Tests  2 failed | 41 passed
- ● Check the types
 
  ⠋ Checking the types  12s
 ───────────────────────────────────────────────────────────
@@ -283,40 +283,40 @@
  ● The saved list can use the same row as the cart. I'll
    read it, then add the list under it.
 
- ● Read src/cart/CartLine.tsx  84 lines
- ● Edit src/cart/SavedItems.tsx  +2 -1
+ ✓ Read src/cart/CartLine.tsx  84 lines
+ ✓ Edit src/cart/SavedItems.tsx  +2 -1
    -   return null;
    +   const items = useSaved();
    +   return <SavedList items={items} />;
- ✗ Run the cart tests  failed
+ ✗ Run the cart tests  2 failed, 41 passed
    RUN  cart
     saved.test.ts
      keeps the order
      moves back
    Tests  2 failed | 41 passed
- ● Check the types
+ ▸ Check the types
 ───────────────────────────────────────────────────────────
  Find › saved
  enter find   esc don't
 == cancelling
- CoderHelm  ● Ready  Priya's MacBook         2 of 2 running
+ CoderHelm  ● Ready  Priya's MacBook         2 here, 0 free
 ───────────────────────────────────────────────────────────
 
  Needs you  2
- FERN-131  Load the brand font from our own server   5m ago
- ? Claude wants to reach fonts.example.com · no by itself
+ ? FERN-131  Load the brand font from our own…       5m ago
+   Claude wants to reach fonts.example.com · no by itself
    in 7m
-   y allow once
+   ■■■□□□□  3 of 7 tasks
 
- FERN-133  Sort sizes by their real order in the…    4m ago
- ? waiting for your yes                          y start it
+ ? FERN-133  Sort sizes by their real order in the…  4m ago
+   Waiting for your yes
+   ■■■□□□□  3 of 7 tasks
 
- Running  2
-▎FERN-128  Let shoppers save a cart for later       12m 00s
-▎⠋ Coding · editing src/cart/SavedItems.tsx
-▎━━━━───────  3 of 7 tasks  Show saved items under the cart
+ Running  3
+▎⠋ FERN-128  Let shoppers save a cart for later     12m 00s
+▎  Coding · editing src/cart/SavedItems.tsx
+▎  ■■■▣□□□  3 of 7 tasks  Show saved items under the cart
 
- FERN-130  Say when the shop is closed              21m 00s
  … more below
 ───────────────────────────────────────────────────────────
  Cancel FERN-131? The run ends and can't go on. Work it
@@ -324,10 +324,10 @@
  log says where. No pull request opens, and its branch and
  y cancel the run   n keep going
 == inside a failed run
- FERN-117  Load the size chart without moving the…      40m
- ✗ failed: the same test kept failing
-   fernway/shop · 802k tokens on your Claude plan · 5h ago
-   https://app.coderhelm.com/runs/detail?id=r8
+ FERN-117  Load the size chart without moving the page
+ ✗ Failed: the same test kept failing
+   shop · 5h ago · took 40m · 802k tokens on your Claude
+   plan
 ───────────────────────────────────────────────────────────
  This run's steps aren't kept here. Open its page to read
  them.
@@ -347,4 +347,4 @@
 
 
 ───────────────────────────────────────────────────────────
- s say   o web page   l log   esc back   ? help
+ o web page   l log   L copy link   esc back   ? all keys

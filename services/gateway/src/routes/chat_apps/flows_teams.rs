@@ -653,3 +653,22 @@ async fn a_secret_that_ended_ends_the_connection_and_nothing_is_lost() {
         .0;
     assert_eq!(now.groups.len(), 1);
 }
+
+/// An activity's id says which one it is only within its conversation.
+#[tokio::test]
+async fn the_same_id_in_two_channels_is_two_messages() {
+    let t = Teams::new().await;
+    let c = t.w.cookie(TEAM, "USER#mara", "admin");
+    let uri = "/api/chat-apps/teams/channels/19:partner";
+    let (s, _) = t.w.page("PUT", uri, &c, json!({ "on": true })).await;
+    assert_eq!(s, StatusCode::OK);
+    for (i, channel) in [CH, "19:partner"].iter().enumerate() {
+        let mut a = Teams::said("dana", "1001", "1001", "fix it in fernway/web", true);
+        a["conversation"]["id"] = json!(format!("{channel};messageid=1001"));
+        a["channelData"]["channel"]["id"] = json!(channel);
+        for _ in 0..2 {
+            t.send(a.clone()).await;
+        }
+        assert_eq!(t.w.starts().len(), i + 1, "{channel}");
+    }
+}

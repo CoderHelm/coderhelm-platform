@@ -482,7 +482,7 @@ fn a_teammates_branch_is_left_as_it_is_and_the_run_starts_on_a_new_one() {
     // Only a branch that is free or CoderHelm's own is taken.
     let clear = fn_body(GITHUB, "\n    pub async fn branch_clear_of_others(");
     assert!(clear.contains(".held_by_others(owner, repo, &alt, &base)"));
-    let held = fn_body(GITHUB, "\n    async fn held_by_others(");
+    let held = fn_body(GITHUB, "\n    pub(crate) async fn held_by_others(");
     assert!(held.contains("ResetDecision::NotOurs(who) => Some(who)"));
 }
 

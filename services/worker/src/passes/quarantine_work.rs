@@ -591,7 +591,9 @@ pub(crate) async fn start_removal(
 /// team's on-approve setting (it reads this record right before merging).
 async fn never_merge(state: &WorkerState, team: &str, owner: &str, name: &str, number: u64) {
     use aws_sdk_dynamodb::types::AttributeValue as A;
-    let mut c = super::review_fix::pr_constraints(state, team, owner, name, number).await;
+    // Unread: never merging it is what counts.
+    let read = super::review_fix::pr_constraints(state, team, owner, name, number).await;
+    let mut c = read.unwrap_or_default();
     if c.no_merge {
         return;
     }

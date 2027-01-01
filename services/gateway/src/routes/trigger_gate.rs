@@ -9,6 +9,9 @@
 //!   run would force-reset the branch out from under the active one
 //! - a run waiting for the install's "AWS role reads" item
 //!   (`awaiting_setup`) blocks too: it goes on by itself once the role reads
+//! - a run its person took over blocks until they give it back or it ends
+//!   ([`TicketGate::WithPerson`]): another run would work on their branch
+//!   beside them. It holds back explicit starts too
 //! - a completed latest run whose PR is still open (auto-merge armed
 //!   included) has handled the ticket: no new run starts. An edit that
 //!   changes the ticket's CONTENT goes to that PR's feedback path
@@ -66,6 +69,10 @@ use crate::AppState;
 pub enum TicketGate {
     Enqueue,
     SkipInFlight,
+    /// A person took the ticket's run over and has it now: nothing starts
+    /// beside them. Why, in words for whoever asked; their run says that the
+    /// ticket came in again.
+    WithPerson(String),
     SkipUnchanged,
     /// The ticket's PR is open and its content changed: the change goes to
     /// that PR's feedback path, never a new run. The gate has already
@@ -290,21 +297,35 @@ pub(super) async fn ticket_runs(
     team_id: &str,
     ticket_id: &str,
 ) -> Result<Vec<Item>, String> {
-    state
-        .dynamo
-        .query()
-        .table_name(&state.config.runs_table_name)
-        .index_name("ticket-index")
-        .key_condition_expression("team_id = :tid AND ticket_id = :ticket")
-        .expression_attribute_values(":tid", attr_s(team_id))
-        .expression_attribute_values(":ticket", attr_s(ticket_id))
-        .send()
-        .await
-        .map(|out| out.items.unwrap_or_default())
-        .map_err(|e| e.to_string())
+    // A run without a ticket shares it with no other, and an index has no
+    // empty key to ask for.
+    if ticket_id.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut start = None;
+    loop {
+        let page = state
+            .dynamo
+            .query()
+            .table_name(&state.config.runs_table_name)
+            .index_name("ticket-index")
+            .key_condition_expression("team_id = :tid AND ticket_id = :ticket")
+            .expression_attribute_values(":tid", attr_s(team_id))
+            .expression_attribute_values(":ticket", attr_s(ticket_id))
+            .set_exclusive_start_key(start)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        out.extend(page.items.unwrap_or_default());
+        start = page.last_evaluated_key.filter(|k| !k.is_empty());
+        if start.is_none() {
+            return Ok(out);
+        }
+    }
 }
 
-type Item = std::collections::HashMap<String, AttributeValue>;
+pub(super) type Item = std::collections::HashMap<String, AttributeValue>;
 
 /// Whether the newest of a GitHub issue's runs in `repo` (`owner/name`; an
 /// issue number names an issue only within its repository) ended on a
@@ -329,7 +350,7 @@ pub fn retry_note(i: &Item) -> Option<String> {
     common::merged_ticket::carried_note(i)
 }
 
-fn field<'a>(i: &'a Item, k: &str) -> &'a str {
+pub(super) fn field<'a>(i: &'a Item, k: &str) -> &'a str {
     i.get(k)
         .and_then(|v| v.as_s().ok())
         .map(|v| v.as_str())
@@ -345,10 +366,20 @@ fn own_runs(items: Vec<Item>, repo: Option<&str>) -> Vec<Item> {
         .collect()
 }
 
-/// The newest run (ULIDs sort lexicographically by creation time).
+/// The earlier run that had the ticket when `i` was to start: `i` never
+/// started, and the ticket is still that one's.
+pub(super) fn gave_way_to(i: &Item) -> Option<&str> {
+    let to = field(i, "retried_as");
+    let earlier = !to.is_empty() && to < field(i, "run_id");
+    (earlier && field(i, "status") == common::run_status::RETRIED).then_some(to)
+}
+
+/// The newest run that started (ULIDs sort lexicographically by creation
+/// time).
 fn latest_run(items: &[Item]) -> Option<&Item> {
     items
         .iter()
+        .filter(|i| gave_way_to(i).is_none())
         .max_by(|a, b| field(a, "run_id").cmp(field(b, "run_id")))
 }
 
@@ -368,6 +399,160 @@ pub async fn github_issue_ended_on_merge(
             false
         }
     }
+}
+
+/// The run among `items` a person has now, and who.
+fn with_person(items: &[Item]) -> Option<(&Item, String)> {
+    let person = common::local_runs::store::person_of;
+    items.iter().find_map(|i| person(i).map(|who| (i, who)))
+}
+
+/// Why nothing starts on a ticket whose run `who` has.
+fn theirs(who: &str) -> String {
+    format!("{who} is working on this ticket. Its run goes on when they give it back.")
+}
+
+/// Whether the run's notes say `line` already.
+fn noted(run: &Item, line: &str) -> bool {
+    let notes = run.get("progress_notes").and_then(|v| v.as_l().ok());
+    notes.into_iter().flatten().any(|n| {
+        let said = n.as_m().ok().and_then(|m| m.get("message"));
+        said.and_then(|v| v.as_s().ok()).is_some_and(|s| s == line)
+    })
+}
+
+/// The runs of `item`'s ticket: a GitHub issue's in its own repository.
+pub(super) async fn runs_of(
+    state: &AppState,
+    team_id: &str,
+    item: &Item,
+) -> Result<Vec<Item>, String> {
+    let runs = ticket_runs(state, team_id, field(item, "ticket_id")).await?;
+    let issue = field(item, "ticket_source") == "github";
+    Ok(own_runs(runs, issue.then(|| field(item, "repo"))))
+}
+
+/// Whether the newest run of `item`'s ticket went on in one that isn't
+/// recorded yet. `item` is as its record says now, `runs` may lag behind.
+pub(super) fn next_is_due(runs: &[Item], item: &Item) -> bool {
+    let newest = latest_run(runs).filter(|r| field(r, "run_id") > field(item, "run_id"));
+    field(newest.unwrap_or(item), "status") == common::run_status::RETRIED
+}
+
+/// The run of `item`'s ticket a person has, and why nothing starts beside it.
+pub(crate) async fn person_on_ticket_of(
+    state: &AppState,
+    team_id: &str,
+    item: &Item,
+) -> Result<Option<(String, String)>, String> {
+    let runs = runs_of(state, team_id, item).await?;
+    Ok(with_person(&runs).map(|(run, who)| (field(run, "run_id").to_string(), theirs(&who))))
+}
+
+/// The run of `item`'s ticket to go to instead of starting `item` again, and
+/// why: a person has it, it works or waits, or it is a later one that waits
+/// for an answer.
+pub(crate) async fn other_run_of(
+    state: &AppState,
+    team_id: &str,
+    item: &Item,
+) -> Result<Option<(String, String)>, String> {
+    Ok(beside(&runs_of(state, team_id, item).await?, item))
+}
+
+/// [`other_run_of`] among runs that were `read` already, of any ticket.
+pub(crate) fn other_run_among(read: &[Item], item: &Item) -> Option<(String, String)> {
+    let ticket = field(item, "ticket_id");
+    if ticket.is_empty() {
+        return None;
+    }
+    let same = |r: &&Item| field(r, "ticket_id") == ticket;
+    let issue = field(item, "ticket_source") == "github";
+    let runs = read.iter().filter(same).cloned().collect();
+    beside(&own_runs(runs, issue.then(|| field(item, "repo"))), item)
+}
+
+/// The run among a ticket's `runs` to go to instead of `item`, and why.
+fn beside(runs: &[Item], item: &Item) -> Option<(String, String)> {
+    let id = |r: &Item| field(r, "run_id").to_string();
+    if let Some((run, who)) = with_person(runs) {
+        return Some((id(run), theirs(&who)));
+    }
+    at_work(runs, field(item, "run_id"), chrono::Utc::now()).map(|(r, why)| (id(r), why))
+}
+
+/// The run among `runs`, other than `mine`, that works or waits, and why
+/// `mine` isn't started again beside it.
+fn at_work<'a>(
+    runs: &'a [Item],
+    mine: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<(&'a Item, String)> {
+    use common::local_runs::store::{idle_hours, waits_for};
+    let others = || {
+        runs.iter()
+            .filter(|r| field(r, "run_id") != mine && gave_way_to(r).is_none())
+    };
+    if let Some(r) = others().find(|r| in_flight(field(r, "status"), idle_hours(r, now))) {
+        let does = match waits_for(r, now.timestamp()) {
+            Some(w) => format!("This ticket has another run. {}", w.said()),
+            None => "Another run works on this ticket now.".to_string(),
+        };
+        return Some((r, format!("{does} Go on with that one.")));
+    }
+    let asks = latest_run(runs).filter(|r| {
+        field(r, "run_id") > mine && field(r, "status") == common::run_status::NEEDS_INPUT
+    })?;
+    let paused = common::run_wait::WaitingOn::of_item(asks).is_some_and(|w| w.pause.is_some());
+    let why = match paused {
+        true => "This ticket has a newer run that waits and goes on by itself.",
+        false => "This ticket has a newer run that waits for a person. Answer it, or close it to retry this one.",
+    };
+    Some((asks, why.to_string()))
+}
+
+/// A run of `item`'s ticket later than `item` that its branch may matter to
+/// ([`branch_counts`]): `item` isn't started over then.
+pub(crate) async fn later_run_counts(
+    state: &AppState,
+    team_id: &str,
+    item: &Item,
+) -> Result<Option<String>, String> {
+    let runs = runs_of(state, team_id, item).await?;
+    let mine = field(item, "run_id");
+    let mut later = runs.iter().filter(|r| field(r, "run_id") > mine);
+    Ok(later
+        .find(|r| branch_counts(r))
+        .map(|r| field(r, "run_id").to_string()))
+}
+
+/// Whether the branch of the run `i` still matters: always, until the run
+/// failed, was cancelled, closed or archived, or went on in another run, and
+/// after that while a person's commits may be on it.
+fn branch_counts(i: &Item) -> bool {
+    use common::run_status::{ARCHIVED, CANCELLED, CLOSED, FAILED, RETRIED};
+    let over = [FAILED, CANCELLED, CLOSED, RETRIED, ARCHIVED].contains(&field(i, "status"));
+    let persons = !field(i, "local_taken_over_by").is_empty()
+        || !field(i, common::local_runs::given::BRANCH).is_empty()
+        // The worker writes "-" when it looked and found none.
+        || !["", "-"].contains(&field(i, "kept_branch"));
+    !over || persons
+}
+
+/// Why an older run isn't reopened or started over.
+pub(crate) fn has_newer(later: &str) -> String {
+    format!("The ticket has a newer run ({later}). Go on with that one.")
+}
+
+/// The newest run of `item`'s ticket when that is a later one than `item`.
+pub(crate) async fn later_run(
+    state: &AppState,
+    team_id: &str,
+    item: &Item,
+) -> Result<Option<String>, String> {
+    let runs = runs_of(state, team_id, item).await?;
+    let newest = latest_run(&runs).map(|r| field(r, "run_id").to_string());
+    Ok(newest.filter(|id| id.as_str() > field(item, "run_id")))
 }
 
 /// Whether a run with this status, last changed `h` hours ago, is still
@@ -432,18 +617,25 @@ pub async fn gate_ticket_trigger(
     // (worker crashed pre-terminal) or an abandoned awaiting_ci would
     // otherwise block the ticket forever. Bounds: running/queued can't
     // outlive a 15-min Lambda by much (2h is generous across retries);
-    // awaiting_ci is finalized by the 24h wall cap (26h adds slack).
+    // awaiting_ci is finalized by the 24h wall cap (26h adds slack). One that
+    // waits for a machine is alive until that wait is over.
     let now = chrono::Utc::now();
-    let age_hours = |i: &std::collections::HashMap<String, AttributeValue>| {
-        i.get("updated_at")
-            .and_then(|v| v.as_s().ok())
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .map(|t| now.signed_duration_since(t).num_hours())
-            .unwrap_or(i64::MAX)
-    };
+    let age_hours = |i: &Item| common::local_runs::store::idle_hours(i, now);
     if items.iter().any(|i| in_flight(&status_of(i), age_hours(i))) {
         info!(team_id, ticket_id, "Trigger gate: run in flight — skipping");
         return TicketGate::SkipInFlight;
+    }
+
+    if let Some((run, who)) = with_person(&items) {
+        let line = common::one_run::taken_note(&who);
+        if !noted(run, &line) {
+            super::ticket_comments::note(state, team_id, field(run, "run_id"), &line).await;
+        }
+        info!(
+            team_id,
+            ticket_id, "Trigger gate: a person has the ticket's run, skipping"
+        );
+        return TicketGate::WithPerson(theirs(&who));
     }
 
     if explicit {

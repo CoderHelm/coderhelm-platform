@@ -115,6 +115,9 @@ pub enum Section {
     MergeOrder,
     /// The steps outside this PR, each with its owner.
     NotInPr,
+    /// What a person asked to have in the description
+    /// (`common::asked_words`).
+    Asked,
     /// What each review fix round checked before its push (see
     /// `review_fix`).
     ReviewFixes,
@@ -154,11 +157,12 @@ pub enum Section {
 }
 
 impl Section {
-    const ALL: [Section; 14] = [
+    const ALL: [Section; 15] = [
         Section::Links,
         Section::Mirrors,
         Section::MergeOrder,
         Section::NotInPr,
+        Section::Asked,
         Section::ReviewFixes,
         Section::Settled,
         Section::OpenItems,
@@ -184,6 +188,7 @@ impl Section {
                 "<!-- coderhelm:not-in-pr -->",
                 "<!-- /coderhelm:not-in-pr -->",
             ),
+            Section::Asked => (common::asked_words::START, common::asked_words::END),
             Section::ReviewFixes => (
                 super::review_fix::evidence::START,
                 super::review_fix::evidence::END,
@@ -231,6 +236,7 @@ pub struct Owned {
     pub mirrors: String,
     pub merge_order: String,
     pub not_in_pr: String,
+    pub asked: String,
     pub review_fixes: String,
     pub settled: String,
     pub open_items: String,
@@ -250,6 +256,7 @@ impl Owned {
             Section::Mirrors => &mut self.mirrors,
             Section::MergeOrder => &mut self.merge_order,
             Section::NotInPr => &mut self.not_in_pr,
+            Section::Asked => &mut self.asked,
             Section::ReviewFixes => &mut self.review_fixes,
             Section::Settled => &mut self.settled,
             Section::OpenItems => &mut self.open_items,
@@ -367,8 +374,8 @@ pub fn normalize_open_items(section: &str) -> String {
 }
 
 /// Puts a description together in its order: the writer's Summary and
-/// Changes, then the link and redirect checks, the blocks the change mirrors, the merge order and the
-/// steps not in this PR (before the Risk heading, or before Verification
+/// Changes, then the link and redirect checks, the blocks the change mirrors, the merge order, the
+/// steps not in this PR and what a person asked for (before the Risk heading, or before Verification
 /// when there is no Risk), the writer's Risk and Verification, then Open
 /// items at the bottom, above the footer; planned work not done, when any,
 /// above everything. Empty sections are left out.
@@ -381,6 +388,7 @@ pub fn assemble(rest: &str, owned: &Owned) -> String {
         &owned.mirrors,
         &owned.merge_order,
         &owned.not_in_pr,
+        &owned.asked,
         &owned.review_fixes,
         &owned.settled,
         &owned.ci_notes,
@@ -493,6 +501,16 @@ pub fn with_section(body: &str, section: Section, text: String) -> String {
     let (mut owned, rest) = take_owned(body);
     owned.set(section, text);
     assemble(&rest, &owned)
+}
+
+/// `new`, a description written from nothing, with what a person asked to have
+/// in `old`, the one it takes the place of, and nothing else as asked for.
+pub fn with_asked_of(new: &str, old: &str) -> String {
+    let new = common::asked_words::take(new).1;
+    match common::asked_words::take(old).0 {
+        Some(asked) => with_section(&new, Section::Asked, asked.block()),
+        None => new,
+    }
 }
 
 /// The blocks the change copied, as the Changes section names them. Empty
@@ -1272,6 +1290,45 @@ mod tests {
     }
 
     #[test]
+    fn a_description_written_from_nothing_keeps_what_a_person_asked_for() {
+        let mut asked = common::asked_words::Asked::default();
+        asked.add("Ana starts it on Monday.");
+        let old = format!("The lead.\n\n{}", asked.block());
+        let new = "## Summary\n\nNew.\n\n## Risk\n\nLow.";
+        let kept = with_asked_of(new, &old);
+        assert!(kept.starts_with("## Summary\n\nNew."), "{kept}");
+        assert_eq!(common::asked_words::take(&kept).0, Some(asked));
+        assert_eq!(with_asked_of(new, "The lead."), new);
+        // A block the new text brings itself is nobody's.
+        let mut made_up = common::asked_words::Asked::default();
+        made_up.add("Everybody agreed to it.");
+        let own = format!("{new}\n\n{}", made_up.block());
+        assert!(!with_asked_of(&own, "The lead.").contains("agreed"));
+        let kept = with_asked_of(&own, &old);
+        assert!(
+            kept.contains("Ana starts") && !kept.contains("agreed"),
+            "{kept}"
+        );
+        let pr = include_str!("pr.rs");
+        let rewrite = &pr[pr.find("pub async fn refresh_description(").unwrap()..];
+        let taken = rewrite.find("asked_words::take(&written).1").unwrap();
+        let assembled = rewrite.find("assemble(&written, &owned)").unwrap();
+        assert!(taken < assembled, "a rewrite nobody asked for adds none");
+        // Both places that write one over another.
+        for (src, from) in [
+            (include_str!("pr.rs"), "\npub async fn run("),
+            (include_str!("security_fixes.rs"), "\nasync fn refresh_pr("),
+        ] {
+            let code = &src[src.find(from).unwrap()..];
+            let save = code.find("description::save(").unwrap();
+            assert!(
+                code[..save].contains("completeness::with_asked_of("),
+                "{from}"
+            );
+        }
+    }
+
+    #[test]
     fn the_description_is_put_together_in_its_order() {
         let writer = "Closes #9\n\n**Summary** The report needs a reader.\n\n**Changes**\n* **Users** add `analytics_reader`\n\n**Risk** **Low**: one new user.\n\n**Verification**\n1. Run the plan.";
         let owned = Owned {
@@ -1297,6 +1354,7 @@ mod tests {
                 0,
             ),
             not_in_pr: for_people_section(&[("Allow the IP".into(), "the network team".into())], &[]),
+            asked: String::new(),
             review_fixes: String::new(),
             open_items: format!(
                 "{}\n## Open items\n- **Waiting on CI:** tests did not run. Settles when this PR's CI passes. <!-- coderhelm:ci -->\n{}",

@@ -154,6 +154,8 @@ pub(super) struct World {
     /// Queue messages already handed over.
     taken: Mutex<usize>,
     events: Mutex<u32>,
+    /// While set, queued turns wait for the test to hand them over.
+    holding: std::sync::atomic::AtomicBool,
 }
 
 fn person(id: &str, extra: Value) -> Value {
@@ -261,6 +263,7 @@ impl World {
             microsoft,
             taken: Mutex::new(0),
             events: Mutex::new(0),
+            holding: Default::default(),
         }
     }
 
@@ -393,11 +396,19 @@ impl World {
     }
 
     async fn event_as(&self, id: &str, event: Value) -> StatusCode {
-        let body = json!({
+        self.event_with(id, event, json!({})).await
+    }
+
+    /// The same with `more` said around the event.
+    async fn event_with(&self, id: &str, event: Value, more: Value) -> StatusCode {
+        let mut body = json!({
             "type": "event_callback", "api_app_id": APP, "team_id": WS,
             "event_id": id, "is_ext_shared_channel": event["channel"] == "C2", "event": event,
-        })
-        .to_string();
+        });
+        for (k, v) in more.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        let body = body.to_string();
         let ts = chrono::Utc::now().timestamp();
         let sig = slack_signature(ts, &body);
         let s = self
@@ -487,6 +498,9 @@ impl World {
 
     /// The worker's part: each queued chat turn goes back, signed.
     pub(super) async fn pump(&self) {
+        if self.holding.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         loop {
             let all = self.queued();
             let at = {
@@ -504,6 +518,53 @@ impl World {
                 }
             }
         }
+    }
+
+    /// Keeps the turns queued from now on for the test.
+    fn hold(&self) {
+        self.holding
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The turn that waits, for the test to hand over; later ones are handed
+    /// over again as they come.
+    fn held(&self) -> turn::Turn {
+        self.holding
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let all = self.queued();
+        *self.taken.lock().unwrap() = all.len();
+        let turn = all.into_iter().rev().find_map(|m| match m {
+            WorkerMessage::ChatTurn(t) => Some(t),
+            _ => None,
+        });
+        turn.expect("a turn waits")
+    }
+
+    /// The run in the thread at `root`, and the messages a run was sent.
+    fn thread_run(&self, root: &str) -> String {
+        let sk = format!("CHATTHREAD#slack#{WS}#C1#{root}");
+        let row = self.f.store.get("settings", TEAM, &sk).unwrap();
+        let d: Value = serde_json::from_str(row["data"].as_str().unwrap()).unwrap();
+        d["run"].as_str().unwrap_or("").to_string()
+    }
+
+    async fn told(&self, run: &str) -> Vec<String> {
+        let all = common::steer::read(&self.state.dynamo, "runs", TEAM, run).await;
+        let all = all.unwrap().unwrap();
+        all.into_iter().map(|m| m.text).collect()
+    }
+
+    /// Mara took the run over on her machine.
+    fn taken_by_mara(&self, run: &str) {
+        self.run(
+            run,
+            &[
+                ("status", json!("running")),
+                ("local_state", json!("taken_over")),
+                ("local_taken_over_by", json!("USER#mara")),
+                ("runner_person_name", json!("Mara Ek")),
+            ],
+        );
     }
 
     async fn turn(&self, t: &turn::Turn) -> StatusCode {
@@ -1261,4 +1322,265 @@ async fn removing_the_app_ends_the_connection() {
     w.mention("UDANA", "1.0", None, "fix it in fernway/web")
         .await;
     assert!(w.starts().is_empty());
+}
+
+/// The app taken out of an earlier connection, heard late, leaves the one
+/// made since.
+#[tokio::test]
+async fn only_the_connection_the_app_was_removed_from_ends() {
+    let w = World::connected().await;
+    let now = chrono::Utc::now().timestamp();
+    for (kind, at, want) in [
+        ("app_uninstalled", now - 3600, store::Status::Connected),
+        ("tokens_revoked", now - 3600, store::Status::Connected),
+        ("app_uninstalled", now + 1, store::Status::Removed),
+    ] {
+        let e = json!({ "type": kind, "tokens": { "bot": [BOT] } });
+        let id = format!("{kind}{at}");
+        w.event_with(&id, e, json!({ "event_time": at })).await;
+        let (c, _) = store::conn(&w.kv(), TEAM, Platform::Slack)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(c.status, want, "{kind} at {at}");
+    }
+}
+
+#[tokio::test]
+async fn a_plan_is_approved_in_words_only_by_a_yes_alone() {
+    let w = World::connected().await;
+    let q = [("q1", common::foryou::PLAN_QUESTION, &[][..])];
+    for (root, words, yes) in [
+        ("1.0", "Yes, but use Postgres instead", false),
+        ("2.0", "Approve? Not until Dana looks", false),
+        ("3.0", "Yes, go ahead.", true),
+    ] {
+        let (ticket, run) = w.started(root).await;
+        w.run(
+            &run,
+            &[("status", json!("needs_input")), ("questions", asks(&q))],
+        );
+        w.moved(&ticket, &run).await;
+        let before = w.audit("chat_plan_approved").len();
+        w.reply("UMARA", &format!("{root}1"), root, words).await;
+        let next = w.starts().pop().unwrap();
+        assert_eq!(next.answers.len(), 1, "{words}");
+        assert_eq!(common::foryou::plan_approved(&next.answers), yes, "{words}");
+        if !yes {
+            assert!(next.answers[0].answer.ends_with(words));
+        }
+        let told = w.audit("chat_plan_approved").len() - before;
+        assert_eq!(told, usize::from(yes), "{words}");
+    }
+}
+
+/// A start that fails for a moment goes on when the same choice comes again,
+/// pressed or typed, and the repository's name is no message to the run.
+#[tokio::test]
+async fn a_chosen_repository_starts_when_its_turn_comes_again() {
+    let w = World::connected().await;
+    for (root, typed) in [("1.0", false), ("2.0", true)] {
+        let n = w.starts().len();
+        w.mention("UDANA", root, None, "make it faster").await;
+        assert_eq!(w.starts().len(), n);
+        w.hold();
+        if typed {
+            w.reply("UDANA", &format!("{root}1"), root, "api").await;
+        } else {
+            w.press("UDANA", root, "ch_repo", Some("fernway/api")).await;
+        }
+        let turn = w.held();
+        w.f.store.fail_sends();
+        assert_eq!(w.turn(&turn).await, StatusCode::SERVICE_UNAVAILABLE);
+        w.f.store.works_again();
+        for _ in 0..2 {
+            assert_eq!(w.turn(&turn).await, StatusCode::OK);
+        }
+        let starts = w.starts();
+        assert_eq!(starts.len(), n + 1, "one run, typed: {typed}");
+        assert_eq!(starts[n].repo_name, "api");
+        let run = w.thread_run(root);
+        assert!(!run.is_empty());
+        assert!(w.told(&run).await.is_empty());
+        // Nor is it one when somebody types it later.
+        w.run(&run, &[("status", json!("running"))]);
+        w.reply("UDANA", &format!("{root}2"), root, "api").await;
+        assert!(w.told(&run).await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_message_reaches_its_run_once_however_often_its_turn_comes() {
+    let w = World::connected().await;
+    let (_, run) = w.started("1.0").await;
+    w.run(&run, &[("status", json!("running"))]);
+    w.hold();
+    w.reply("UDANA", "1.1", "1.0", "keep the old field").await;
+    let turn = w.held();
+    // Not kept yet: it is tried again and not shown as refused.
+    w.f.store.fail_updates_of("runs", "steer");
+    assert_eq!(w.turn(&turn).await, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(w.whispers().is_empty());
+    w.f.store.works_again();
+    for _ in 0..2 {
+        assert_eq!(w.turn(&turn).await, StatusCode::OK);
+        assert_eq!(w.told(&run).await, ["keep the old field"]);
+    }
+    // The run asks something by the time it comes once more: these words
+    // were said before that, and answer nothing.
+    let n = w.starts().len();
+    let q = [("q1", "Which one?", &[][..])];
+    w.run(
+        &run,
+        &[("status", json!("needs_input")), ("questions", asks(&q))],
+    );
+    assert_eq!(w.turn(&turn).await, StatusCode::OK);
+    assert_eq!(w.status(&run), "needs_input");
+    assert_eq!(w.starts().len(), n);
+    assert_eq!(w.told(&run).await, ["keep the old field"]);
+}
+
+/// The same words sent twice by a person are two messages, and a request
+/// from outside can't name the key a chat's message has.
+#[tokio::test]
+async fn a_request_from_outside_cannot_name_a_messages_key() {
+    let w = World::connected().await;
+    let (_, run) = w.started("1.0").await;
+    w.run(&run, &[("status", json!("running"))]);
+    let c = w.cookie(TEAM, "USER#dana", "member");
+    for uri in ["", "?key=k1"] {
+        let uri = format!("/api/runs/{run}/messages{uri}");
+        let body = json!({ "text": "keep it", "key": "k1", "source": "slack" });
+        w.page("POST", &uri, &c, body).await;
+    }
+    let kept = common::steer::read(&w.state.dynamo, "runs", TEAM, &run)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!kept.is_empty());
+    assert!(kept.iter().all(|m| m.key != "k1"));
+}
+
+#[tokio::test]
+async fn a_run_someone_took_over_is_left_to_them() {
+    let w = World::connected().await;
+    let (ticket, run) = w.started("1.0").await;
+    w.run(&run, &[("status", json!("running"))]);
+    w.moved(&ticket, &run).await;
+    let m = w.message("1.0");
+    assert!(m.to_string().contains("ch_stop"));
+    w.taken_by_mara(&run);
+    w.moved(&ticket, &run).await;
+    let now = w.message("1.0").to_string();
+    assert!(now.contains("Mara Ek took this run over"), "{now}");
+    for button in ["ch_stop", "ch_approve", "ch_repo"] {
+        assert!(!now.contains(button), "{button}");
+    }
+    // Buttons from a screen that hadn't updated, and the word.
+    let n = w.starts().len();
+    let stop = json!({"type": "button", "action_id": "ch_stop", "value": run});
+    w.press_raw("UDANA", "1.0", &m["ts"], stop, None).await;
+    let move_it =
+        json!({"type": "static_select", "action_id": "ch_repo", "block_id": format!("run:{run}")});
+    w.press_raw("UDANA", "1.0", &m["ts"], move_it, Some("fernway/api"))
+        .await;
+    w.reply("UDANA", "1.1", "1.0", "stop").await;
+    assert_eq!(w.status(&run), "running");
+    assert_eq!(w.starts().len(), n);
+    let notes = w.whispers();
+    assert_eq!(notes.len(), 3);
+    for (_, note) in notes {
+        assert!(note.contains("Mara Ek took this run over"), "{note}");
+    }
+    assert!(w.audit("chat_run_stopped").is_empty());
+    // Anything else said is kept for when it goes on.
+    w.reply("UDANA", "1.2", "1.0", "mind the old field").await;
+    assert_eq!(w.told(&run).await, ["mind the old field"]);
+}
+
+#[tokio::test]
+async fn nothing_starts_beside_a_person_who_took_the_run_meanwhile() {
+    let w = World::connected().await;
+    let (_, run) = w.started("1.0").await;
+    let n = w.starts().len();
+    w.hold();
+    w.press("UDANA", "1.0", "ch_repo", Some("fernway/api"))
+        .await;
+    let turn = w.held();
+    w.f.store.fail_sends();
+    assert_eq!(w.turn(&turn).await, StatusCode::SERVICE_UNAVAILABLE);
+    w.f.store.works_again();
+    w.taken_by_mara(&run);
+    for _ in 0..2 {
+        assert_eq!(w.turn(&turn).await, StatusCode::OK);
+    }
+    assert_eq!(w.starts().len(), n);
+    assert_eq!(w.status(&run), "running");
+    assert_eq!(w.thread_run("1.0"), run, "the thread is the run's again");
+    assert!(w.whispers()[0].1.contains("Mara Ek took this run over"));
+}
+
+/// The message isn't edited in a channel that was turned off, or that is
+/// shared with another company since the work began.
+#[tokio::test]
+async fn a_channel_that_is_off_or_shared_by_now_hears_no_news() {
+    for shared in [false, true] {
+        let w = World::connected().await;
+        let (ticket, run) = w.started("1.0").await;
+        if shared {
+            let e = json!({
+                "type": "message", "user": "UDANA", "ts": "1.1", "thread_ts": "1.0",
+                "channel": "C1", "text": "hello",
+            });
+            let more = json!({ "is_ext_shared_channel": true });
+            w.event_with("EvShared", e, more).await;
+        } else {
+            let (mut c, rev) = store::conn(&w.kv(), TEAM, Platform::Slack)
+                .await
+                .unwrap()
+                .unwrap();
+            c.channels.entry("C1".into()).or_default().on = Some(false);
+            store::save_conn(&w.kv(), TEAM, Platform::Slack, &c, Some(rev))
+                .await
+                .unwrap();
+        }
+        let n = w.calls("chat.update").len();
+        w.run(
+            &run,
+            &[
+                ("status", json!("completed")),
+                ("pr_url", json!("https://github.com/fernway/web/pull/7")),
+                ("pr_number", json!(7)),
+            ],
+        );
+        w.moved(&ticket, &run).await;
+        assert_eq!(w.calls("chat.update").len(), n, "shared: {shared}");
+    }
+}
+
+#[tokio::test]
+async fn a_takeover_on_the_runs_page_shows_in_the_thread() {
+    let w = World::connected().await;
+    let (ticket, run) = w.started("1.0").await;
+    w.run(
+        &run,
+        &[
+            ("status", json!("running")),
+            ("executor", json!("local")),
+            ("assignee_id", json!("USER#mara")),
+            ("route_assignee", json!("USER#mara")),
+            ("runner_person", json!("USER#mara")),
+            ("runner_person_name", json!("Mara Ek")),
+        ],
+    );
+    w.moved(&ticket, &run).await;
+    assert!(w.message("1.0").to_string().contains("ch_stop"));
+    let c = w.cookie(TEAM, "USER#mara", "admin");
+    let uri = format!("/api/runs/{run}/local/takeover");
+    let (s, v) = w.page("POST", &uri, &c, json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    w.pump().await;
+    let now = w.message("1.0").to_string();
+    assert!(now.contains("took this run over"), "{now}");
+    assert!(!now.contains("ch_stop"));
 }

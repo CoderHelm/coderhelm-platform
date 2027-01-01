@@ -6,6 +6,7 @@
 //! changed: changes stay on the machine, with how to push them. Invented
 //! data only.
 
+use crate::behind::on_heap;
 use aws_sdk_dynamodb::types::AttributeValue;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -26,13 +27,13 @@ use super::tests::{
 };
 use crate::fake_aws;
 
-async fn claimed(
+pub(super) async fn claimed(
     f: &fake_aws::Fake,
     state: &std::sync::Arc<crate::AppState>,
     run: &str,
 ) -> (String, String) {
-    let (tok, _refresh, device) = enrol(state, "Priya's MacBook").await;
-    seed_run(f, state, run, "SHOP-500").await;
+    let (tok, _refresh, device) = on_heap(|| enrol(state, "Priya's MacBook")).await;
+    on_heap(|| seed_run(f, state, run, "SHOP-500")).await;
     f.store.put(
         "main",
         &[
@@ -44,12 +45,14 @@ async fn claimed(
     let (_, v) = poll(state, &tok, beat()).await;
     let offer = v["offers"][0]["offer_id"].as_str().unwrap().to_string();
     let (s, c) = read(
-        super::runner::claim(
-            State(state.clone()),
-            bearer(&tok),
-            Path(run.into()),
-            Json(ClaimRequest { offer_id: offer }),
-        )
+        on_heap(|| {
+            super::runner::claim(
+                State(state.clone()),
+                bearer(&tok),
+                Path(run.into()),
+                Json(ClaimRequest { offer_id: offer }),
+            )
+        })
         .await,
     )
     .await;
@@ -66,7 +69,10 @@ async fn claimed(
 }
 
 /// A run's item as plain JSON (`S` strings and `N` numbers).
-async fn run_item(state: &std::sync::Arc<crate::AppState>, run: &str) -> serde_json::Value {
+pub(super) async fn run_item(
+    state: &std::sync::Arc<crate::AppState>,
+    run: &str,
+) -> serde_json::Value {
     let item = state
         .dynamo
         .get_item()
@@ -101,7 +107,7 @@ fn held(run: &str) -> HeldRun {
     }
 }
 
-fn post(kind: HandedKind, path: &str, body: &str) -> HandedPost {
+pub(super) fn post(kind: HandedKind, path: &str, body: &str) -> HandedPost {
     let commits = commit(path, body);
     HandedPost {
         kind,
@@ -109,16 +115,24 @@ fn post(kind: HandedKind, path: &str, body: &str) -> HandedPost {
         base_sha: BASE.into(),
         diff_hash: diff_hash(&commits),
         commits,
+        pushed: None,
+        note: String::new(),
+        answers: None,
+        from_branch: None,
     }
 }
 
-async fn send(
+pub(super) async fn send(
     state: &std::sync::Arc<crate::AppState>,
     tok: &str,
     run: &str,
     p: HandedPost,
 ) -> (StatusCode, serde_json::Value) {
-    read(handed::handed(State(state.clone()), bearer(tok), Path(run.into()), Json(p)).await).await
+    read(
+        on_heap(|| handed::handed(State(state.clone()), bearer(tok), Path(run.into()), Json(p)))
+            .await,
+    )
+    .await
 }
 
 #[tokio::test]
@@ -138,7 +152,13 @@ async fn a_takeover_from_the_terminal_keeps_the_copy_on_the_machine() {
 
     // `coderhelm takeover` on Priya's machine.
     let (s, v) = read(
-        handed::runner_takeover(State(state.clone()), bearer(&tok), Path("RUNH1".into())).await,
+        handed::runner_takeover(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUNH1".into()),
+            None,
+        )
+        .await,
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
@@ -194,7 +214,11 @@ async fn a_takeover_from_the_terminal_keeps_the_copy_on_the_machine() {
     assert!(v["leases"][0].get("run_token").is_none());
 
     // The copy it sends is kept as the run's work so far, and the run stays
-    // with Priya.
+    // with Priya. It has what the round sent; an earlier round's work stays
+    // open.
+    let sent = |round| Tables::blob_key(TEAM, "RUNH1", round, "checkpoint-1");
+    let open = common::local_runs::sent::opened(&[&sent(0), &sent(1)]);
+    t.set_run(TEAM, "RUNH1", &[open]).await.unwrap();
     let (s, v) = send(
         &state,
         &tok,
@@ -209,6 +233,7 @@ async fn a_takeover_from_the_terminal_keeps_the_copy_on_the_machine() {
     );
     let rec = t.run_local(TEAM, "RUNH1").await.unwrap().unwrap();
     assert_eq!(rec.state, Some(LocalState::TakenOver));
+    assert_eq!(rec.kept.open(), [sent(0)]);
     let run = &run_item(&state, "RUNH1").await;
     assert!(
         run["local_checkpoint"]
@@ -270,7 +295,8 @@ async fn a_heartbeat_read_before_the_takeover_leaves_it_alone() {
         };
         stop.came.notified().await;
         let (s, v) = read(
-            handed::runner_takeover(State(state.clone()), bearer(&tok), Path(run.into())).await,
+            handed::runner_takeover(State(state.clone()), bearer(&tok), Path(run.into()), None)
+                .await,
         )
         .await;
         assert_eq!(s, StatusCode::OK, "{what}: {v}");
@@ -339,11 +365,13 @@ async fn a_give_back_goes_on_once_and_only_from_the_person() {
     let (tok, device) = claimed(&f, &state, "RUNH2").await;
     let priya = claims(PRIYA, "member", Some("priya-raman"));
     let (s, _) = read(
-        super::session::takeover(
-            State(state.clone()),
-            Extension(priya.clone()),
-            Path("RUNH2".into()),
-        )
+        on_heap(|| {
+            super::session::takeover(
+                State(state.clone()),
+                Extension(priya.clone()),
+                Path("RUNH2".into()),
+            )
+        })
         .await,
     )
     .await;
@@ -351,11 +379,13 @@ async fn a_give_back_goes_on_once_and_only_from_the_person() {
 
     // Someone else can't give it back from the run page.
     let (s, _) = read(
-        handed::give_back(
-            State(state.clone()),
-            Extension(claims(SAM, "member", None)),
-            Path("RUNH2".into()),
-        )
+        on_heap(|| {
+            handed::give_back(
+                State(state.clone()),
+                Extension(claims(SAM, "member", None)),
+                Path("RUNH2".into()),
+            )
+        })
         .await,
     )
     .await;
@@ -364,11 +394,13 @@ async fn a_give_back_goes_on_once_and_only_from_the_person() {
     // Priya presses Give it back: the machine keeping the copy is asked in
     // its next poll, only for the copies it says it keeps.
     let (s, v) = read(
-        handed::give_back(
-            State(state.clone()),
-            Extension(priya.clone()),
-            Path("RUNH2".into()),
-        )
+        on_heap(|| {
+            handed::give_back(
+                State(state.clone()),
+                Extension(priya.clone()),
+                Path("RUNH2".into()),
+            )
+        })
         .await,
     )
     .await;
@@ -418,11 +450,13 @@ async fn a_give_back_goes_on_once_and_only_from_the_person() {
     // copy, and she reads how to push it. The page's request is answered.
     let press = || async {
         read(
-            handed::give_back(
-                State(state.clone()),
-                Extension(priya.clone()),
-                Path("RUNH2".into()),
-            )
+            on_heap(|| {
+                handed::give_back(
+                    State(state.clone()),
+                    Extension(priya.clone()),
+                    Path("RUNH2".into()),
+                )
+            })
             .await,
         )
         .await
@@ -478,10 +512,11 @@ async fn a_give_back_goes_on_once_and_only_from_the_person() {
     set(&state, "RUNH2", "local_handed_device", "").await;
     let (s, v) = press().await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
-    assert!(v.to_string().contains("start the ticket again"), "{v}");
+    assert!(v.to_string().contains("another machine of yours"), "{v}");
     stays_hers(&state, "RUNH2").await;
     // Nor from a machine that isn't the one with the copy.
     set(&state, "RUNH2", "local_checkpoint", "").await;
+    set(&state, "RUNH2", "local_handed_device", "another").await;
     refused(&state, &tok, "RUNH2", nothing()).await;
     set(&state, "RUNH2", "local_handed_device", &device).await;
 
@@ -517,7 +552,13 @@ async fn the_commands_name_every_copy_and_a_fix_rounds_pull_request() {
     let (f, state) = setup().await;
     let (tok, _) = claimed(&f, &state, "RUNH4").await;
     let (s, _) = read(
-        handed::runner_takeover(State(state.clone()), bearer(&tok), Path("RUNH4".into())).await,
+        handed::runner_takeover(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUNH4".into()),
+            None,
+        )
+        .await,
     )
     .await;
     assert_eq!(s, StatusCode::OK);
@@ -571,13 +612,17 @@ async fn the_commands_name_every_copy_and_a_fix_rounds_pull_request() {
 }
 
 /// A give-back with nothing changed.
-fn nothing() -> HandedPost {
+pub(super) fn nothing() -> HandedPost {
     HandedPost {
         kind: HandedKind::GiveBack,
         round: 1,
         base_sha: BASE.into(),
         diff_hash: diff_hash(&[]),
         commits: Vec::new(),
+        pushed: None,
+        note: String::new(),
+        answers: None,
+        from_branch: None,
     }
 }
 
@@ -603,7 +648,7 @@ async fn refused(
     v["notes"][0]["message"].as_str().unwrap().to_string()
 }
 
-async fn set(state: &std::sync::Arc<crate::AppState>, run: &str, field: &str, to: &str) {
+pub(super) async fn set(state: &std::sync::Arc<crate::AppState>, run: &str, field: &str, to: &str) {
     tables(state)
         .set_run(TEAM, run, &[(field, AttributeValue::S(to.into()))])
         .await
@@ -611,7 +656,7 @@ async fn set(state: &std::sync::Arc<crate::AppState>, run: &str, field: &str, to
 }
 
 /// The run page's notes.
-async fn notes(state: &std::sync::Arc<crate::AppState>, run: &str) -> Vec<String> {
+pub(super) async fn notes(state: &std::sync::Arc<crate::AppState>, run: &str) -> Vec<String> {
     let o = state
         .dynamo
         .get_item()
@@ -704,4 +749,34 @@ async fn a_machine_that_slept_through_the_takeover_still_has_the_copy() {
     assert_eq!(s, StatusCode::OK, "{v}");
     let change = post(HandedKind::GiveBack, "src/cart.ts", "b\n");
     refused(&state, &tok, "RUNH5", change).await;
+}
+
+/// The page asked the machine for a give-back that didn't happen: the page
+/// says why, once, and the run stays with its person.
+#[tokio::test]
+async fn the_page_hears_why_a_machine_gave_nothing_back() {
+    let (f, state) = setup().await;
+    let (tok, _) = claimed(&f, &state, "RUNH6").await;
+    let priya = claims(PRIYA, "member", Some("priya-raman"));
+    let (s, v) = read(
+        super::session::takeover(State(state.clone()), Extension(priya), Path("RUNH6".into()))
+            .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let why = "The run went on without the copy on this computer.";
+    let mut p = nothing();
+    p.kind = HandedKind::Stays;
+    p.note = format!("{why}\n");
+    let said = |all: Vec<String>| all.iter().filter(|n| n.contains(why)).count();
+    // Nobody asked on the page: it says nothing.
+    send(&state, &tok, "RUNH6", p.clone()).await;
+    assert_eq!(said(notes(&state, "RUNH6").await), 0);
+    set(&state, "RUNH6", handed::ASKED, "2026-12-24T15:00:00Z").await;
+    for _ in 0..2 {
+        let (s, v) = send(&state, &tok, "RUNH6", p.clone()).await;
+        assert_eq!((s, &v["verdict"]), (StatusCode::OK, &json!("refused")));
+        assert_eq!(said(notes(&state, "RUNH6").await), 1);
+        stays_hers(&state, "RUNH6").await;
+    }
 }

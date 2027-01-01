@@ -45,28 +45,13 @@ fn text<'a>(item: &'a Item, k: &str) -> &'a str {
         .unwrap_or("")
 }
 
-/// Whether a comment on the ticket of the run `item` resumes it, and what
-/// the run waits for (its wait's action), for the worker's reading of the
-/// comment.
-pub fn comment_wakes(item: &Item) -> (bool, String) {
-    let wait = WaitingOn::of_item(item).unwrap_or_default();
-    let resumes = run_wake::wakes_run(text(item, "status"), &wait.handback, Wake::Comment);
-    (resumes, if resumes { wait.action } else { String::new() })
-}
+pub use common::run_wake::{comment_wakes, resumed_from};
 
-/// The run a ticket run started for a waiting run takes up (its plan and
-/// branch), as Retry does: unless the plan was what stopped it
-/// (`run_status::retry_resumes_stop`).
-pub fn resumed_from(item: &Item) -> Option<String> {
-    let run_id = text(item, "run_id");
-    let error = format!("{} {}", text(item, "error_message"), text(item, "error"));
-    (!run_id.is_empty()
-        && common::run_status::retry_resumes_stop(
-            text(item, "current_pass"),
-            text(item, common::run_recovery::FIELD_ERROR_KIND),
-            &error,
-        ))
-    .then(|| run_id.to_string())
+/// Whether the run waits for a yes to its plan, which only the run page takes.
+pub fn waits_for_plan_yes(item: &Item) -> bool {
+    let asked = text(item, common::run_questions::FIELD_QUESTIONS);
+    super::run_answer::person_has(item).is_none()
+        && common::foryou::waits_for_plan_yes(text(item, "status"), asked)
 }
 
 /// What GitHub's installation event grants: the repositories added (`Some`
@@ -222,6 +207,10 @@ pub async fn wake_aws_access(
 /// ticket again. When the new run can't be queued, the waiting run is put
 /// back to waiting (`common::run_wake::put_back`).
 async fn wake_one(state: &AppState, team_id: &str, item: &Item, what: &str) -> bool {
+    // Its person has it: it goes on when they give it back.
+    if super::run_answer::person_has(item).is_some() {
+        return false;
+    }
     let run_id = text(item, "run_id").to_string();
     let ticket_id = text(item, "ticket_id").to_string();
     let start = match super::security::retry_event(state, team_id, &ticket_id, "CoderHelm").await {
@@ -271,7 +260,14 @@ async fn wake_one(state: &AppState, team_id: &str, item: &Item, what: &str) -> b
         .key("team_id", AttributeValue::S(team_id.to_string()))
         .key("run_id", AttributeValue::S(run_id.clone()))
         .update_expression("SET #status = :s, status_run_id = :sri, updated_at = :t")
-        .condition_expression("#status = :waiting")
+        .condition_expression(format!(
+            "#status = :waiting AND {}",
+            common::local_runs::store::NOT_TAKEN
+        ))
+        .expression_attribute_values(
+            ":taken",
+            AttributeValue::S(common::local_runs::store::TAKEN.into()),
+        )
         .expression_attribute_names("#status", "status")
         .run_status(":s", &woken)
         .expression_attribute_values(":waiting", AttributeValue::S(run_wake::WAITING.into()))
@@ -396,7 +392,14 @@ pub async fn approval_answered(
         .update_expression(
             "SET #status = :s, status_run_id = :sri, updated_at = :t REMOVE waiting_on",
         )
-        .condition_expression("#status = :waiting AND policy_approval = :a")
+        .condition_expression(format!(
+            "#status = :waiting AND policy_approval = :a AND {}",
+            common::local_runs::store::NOT_TAKEN
+        ))
+        .expression_attribute_values(
+            ":taken",
+            AttributeValue::S(common::local_runs::store::TAKEN.into()),
+        )
         .expression_attribute_names("#status", "status")
         .run_status(
             ":s",

@@ -132,12 +132,31 @@ pub fn clip(s: &str, max: usize) -> String {
     out
 }
 
+/// Words for the message: what looks like a secret is taken out first, while
+/// it is whole, and then they are cut.
+fn shown(text: &str, max: usize) -> String {
+    clip(&crate::left_out::tidied(text), max)
+}
+
 /// The first line of what was asked.
 fn title_of(text: &str) -> String {
+    let text = crate::left_out::tidied(text);
     clip(
         text.lines().find(|l| !l.trim().is_empty()).unwrap_or(""),
         MAX_TITLE,
     )
+}
+
+/// A question as the message shows it. What is pressed or picked names a
+/// suggestion by its place, so the run gets its own words back.
+fn shown_question(q: &Question) -> Question {
+    let clean = |t: &String| crate::left_out::tidied(t);
+    Question {
+        question: clean(&q.question),
+        why: clean(&q.why),
+        suggestions: q.suggestions.iter().map(clean).collect(),
+        ..q.clone()
+    }
 }
 
 /// The message before there is a run: asked, or choosing.
@@ -145,7 +164,7 @@ pub fn waiting(t: &Thread) -> Card {
     let mut c = Card {
         title: title_of(&t.text),
         repo: t.repo.clone(),
-        detail: clip(&t.note, MAX_LINE),
+        detail: shown(&t.note, MAX_LINE),
         ..Default::default()
     };
     match t.stage {
@@ -200,7 +219,7 @@ pub fn of_run(t: &Thread, item: &Item, asked: Option<&Asked>, plan: &PlanView, u
         title: if title.trim().is_empty() {
             title_of(&t.text)
         } else {
-            clip(&title, MAX_TITLE)
+            shown(&title, MAX_TITLE)
         },
         url: url.to_string(),
         repo: Some(s(item, "repo"))
@@ -226,6 +245,13 @@ pub fn of_run(t: &Thread, item: &Item, asked: Option<&Asked>, plan: &PlanView, u
             url: pr_url,
         });
     }
+    // Someone works on it: nothing is asked and nothing can be pressed.
+    if let Some(why) = crate::local_runs::store::person_has(item) {
+        c.state = "Taken over".into();
+        c.detail = shown(&why, MAX_LINE);
+        c.can_stop = false;
+        return c;
+    }
     let wait = crate::run_wait::WaitingOn::of_item(item);
     match status.as_str() {
         st::NEEDS_INPUT => {
@@ -236,20 +262,20 @@ pub fn of_run(t: &Thread, item: &Item, asked: Option<&Asked>, plan: &PlanView, u
             if c.approve {
                 c.state = "Plan ready for your OK".into();
             } else if !qs.is_empty() {
-                c.questions = qs.to_vec();
+                c.questions = qs.iter().map(shown_question).collect();
             } else if let Some(w) = wait {
-                c.detail = clip(&w.sentences(), MAX_LINE);
+                c.detail = shown(&w.sentences(), MAX_LINE);
             }
         }
         st::AWAITING_SETUP | st::AWAITING_CHANGE | st::NEEDS_OUTSIDE_CHANGE => {
             c.detail = wait
-                .map(|w| clip(&w.sentences(), MAX_LINE))
+                .map(|w| shown(&w.sentences(), MAX_LINE))
                 .unwrap_or_default();
         }
         st::FAILED | st::CANCELLED | st::CLOSED => {
-            c.detail = clip(&s(item, "error_message"), MAX_LINE);
+            c.detail = shown(&s(item, "error_message"), MAX_LINE);
         }
-        st::NO_CHANGE => c.detail = clip(&s(item, "no_change"), MAX_LINE),
+        st::NO_CHANGE => c.detail = shown(&s(item, "no_change"), MAX_LINE),
         _ => {}
     }
     // The plan while it is what the run works from or waits on.
@@ -259,13 +285,13 @@ pub fn of_run(t: &Thread, item: &Item, asked: Option<&Asked>, plan: &PlanView, u
         c.steps = steps
             .iter()
             .take(MAX_STEPS)
-            .map(|x| (clip(&x.text, 200), x.done))
+            .map(|x| (shown(&x.text, 200), x.done))
             .collect();
     }
     // Why this repository, and another one while there is nothing to lose.
     if c.can_stop && c.pr.is_none() {
         if c.detail.is_empty() && matches!(status.as_str(), st::PENDING | st::QUEUED) {
-            c.detail = clip(&t.note, MAX_LINE);
+            c.detail = shown(&t.note, MAX_LINE);
         }
         c.repos = t
             .offered
@@ -368,6 +394,61 @@ mod tests {
         let c = of_run(&thread(), &i, None, &none, "u");
         assert!(c.repos.is_empty());
         assert_eq!(c.pr.unwrap().text, "Pull request #3");
+    }
+
+    #[test]
+    fn a_run_someone_has_says_who_and_offers_nothing_to_press() {
+        let none = PlanView::default();
+        let plan = asked(crate::foryou::PLAN_QUESTION, 1);
+        let other = asked("Which one?", 1);
+        for (status, a) in [
+            (st::NEEDS_INPUT, Some(&plan)),
+            (st::NEEDS_INPUT, Some(&other)),
+            (st::RUNNING, None),
+        ] {
+            let mut i = run(status);
+            i.insert("local_state".into(), av("taken_over"));
+            i.insert("runner_person_name".into(), av("Mara Ek"));
+            let c = of_run(&thread(), &i, a, &none, "u");
+            assert!(c.detail.starts_with("Mara Ek took this run over"));
+            assert_eq!(c.state, "Taken over");
+            assert!(!c.approve && !c.can_stop, "{status}");
+            assert!(c.questions.is_empty() && c.repos.is_empty(), "{status}");
+        }
+        // Once it ended it is nobody's.
+        let mut i = run(st::MERGED);
+        i.insert("local_state".into(), av("taken_over"));
+        assert_eq!(of_run(&thread(), &i, None, &none, "u").state, "Merged");
+    }
+
+    #[test]
+    fn nothing_the_message_shows_looks_like_a_secret() {
+        let key = format!("AKIA{}", "Q3EGRIPLJ7ZT5XWN");
+        let text = format!("use {key} here");
+        let mut i = run(st::NEEDS_INPUT);
+        i.insert("title".into(), av(&text));
+        let mut a = asked(&text, 1);
+        a.questions[0].why = text.clone();
+        a.questions[0].suggestions = vec![text.clone()];
+        let none = PlanView::default();
+        let mut cards = vec![of_run(&thread(), &i, Some(&a), &none, "u")];
+        i.insert("status".into(), av(st::FAILED));
+        // Cut in the middle of it, half of it would show.
+        let long = format!("{} {key}", "x".repeat(MAX_LINE - 15));
+        i.insert("error_message".into(), av(&long));
+        cards.push(of_run(&thread(), &i, None, &none, "u"));
+        i.insert("status".into(), av(st::RUNNING));
+        let plan = plan_view::parse(&format!("- [ ] {text}\n"), "");
+        cards.push(of_run(&thread(), &i, None, &plan, "u"));
+        cards.push(waiting(&Thread {
+            text: text.clone(),
+            note: text.clone(),
+            ..Default::default()
+        }));
+        for c in cards {
+            let all = serde_json::to_string(&c).unwrap();
+            assert!(!all.contains("AKIA"), "{all}");
+        }
     }
 
     #[test]

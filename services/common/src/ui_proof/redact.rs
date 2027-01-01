@@ -11,10 +11,10 @@
 //!    the trace's screenshots never show them) and passes them to
 //!    Playwright's `mask` for every frame.
 //! 2. **OCR** ([`Patterns`]): every frame, and frames sampled from each
-//!    video and GIF, is read as text. A frame that shows a secret value
+//!    video, is read as text. A frame that shows a secret value
 //!    CoderHelm holds for the repository ([`held_values`]), an email address
 //!    outside the reserved example domains, or a phone number is dropped and
-//!    named in the check; a video or GIF with such a frame is dropped whole.
+//!    named in the check; a video with such a frame is dropped whole.
 //!    A frame the OCR couldn't read in its budget is dropped too: nothing
 //!    unread leaves.
 //!

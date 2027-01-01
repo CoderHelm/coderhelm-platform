@@ -60,6 +60,7 @@ fn person_pr() -> Value {
 fn view() -> GateView {
     GateView {
         draft: false,
+        by_app: false,
         require_human: false,
         bot_verdict: Some("APPROVE".into()),
         bot_holding: vec![],

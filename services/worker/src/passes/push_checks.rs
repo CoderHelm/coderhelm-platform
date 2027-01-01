@@ -35,6 +35,9 @@ pub(crate) struct PackageChecks {
     /// The changed files whose package's only suite is a browser one: left
     /// to CI.
     pub browser: Vec<String>,
+    /// GitHub didn't give the tree or a manifest: no step is no sign that
+    /// there is none.
+    pub unread: bool,
 }
 
 /// The sandbox steps for `changed`, from each owning package's own scripts
@@ -50,14 +53,17 @@ pub(crate) async fn package_steps(
         return PackageChecks::default();
     }
     let Ok(tree) = github.get_tree(owner, repo, git_ref).await else {
-        return PackageChecks::default();
+        return PackageChecks {
+            unread: true,
+            ..Default::default()
+        };
     };
     let root: Vec<String> = tree
         .iter()
         .filter(|e| e.entry_type == "blob" && !e.path.contains('/'))
         .map(|e| e.path.clone())
         .collect();
-    let mut manifests = Vec::new();
+    let (mut manifests, mut unread) = (Vec::new(), false);
     for dir in push_gate::manifest_dirs(changed) {
         let path = if dir.is_empty() {
             "package.json".to_string()
@@ -67,11 +73,13 @@ pub(crate) async fn package_steps(
         if !tree.iter().any(|e| e.path == path) {
             continue;
         }
-        if let Ok(text) = github.read_file(owner, repo, &path, git_ref).await {
-            manifests.push((dir, text));
+        match github.read_file(owner, repo, &path, git_ref).await {
+            Ok(text) => manifests.push((dir, text)),
+            Err(_) => unread = true,
         }
     }
     PackageChecks {
+        unread,
         steps: to_steps(&push_gate::package_steps(changed, &manifests, &root)),
         browser: push_gate::browser_files(changed, &manifests),
     }
@@ -167,6 +175,73 @@ pub(crate) fn checked_of(
     }
 }
 
+/// The record of a check run the step's end stopped, when a step that holds
+/// a push had already failed, with a line per step. `None` when none had:
+/// the stop says nothing about the code then.
+pub(crate) fn red_before_stop(
+    plan: &super::review_verify::Plan,
+    steps: &[Step],
+    changed: &[String],
+    o: &crate::clients::sandbox::CheckOutcome,
+) -> Option<(super::proof::SandboxRecord, Vec<String>)> {
+    if o.ran || o.finished.is_empty() {
+        return None;
+    }
+    let judged = super::check_plan::judge(plan, steps, changed, &o.finished);
+    let mut record = super::proof::SandboxRecord::from_steps(steps, &judged.codes);
+    record.steps = super::check_plan::step_runs(steps, &judged, &o.finished);
+    (!record.holding().is_empty()).then(|| (record, judged.lines(steps)))
+}
+
+/// What a step for the checks alone came to when its time ended first.
+/// Waiting for another gives nothing: the fix goes to the gate as one the
+/// sandbox gave no result for, and the pull request's own CI, red already,
+/// is the first run of it. A step that failed before the stop
+/// ([`red_before_stop`]) still holds it.
+pub(crate) fn after_own_step(sandbox: super::proof::SandboxRecord) -> super::proof::SandboxRecord {
+    if !sandbox.refused_for_time {
+        return sandbox;
+    }
+    if !sandbox.holding().is_empty() {
+        return super::proof::SandboxRecord {
+            refused_for_time: false,
+            ..sandbox
+        };
+    }
+    let why = if sandbox.not_started {
+        "the checks couldn't be started in the time a step has"
+    } else {
+        "the checks didn't finish in a step of their own"
+    };
+    super::proof::SandboxRecord {
+        failure: Some(why.into()),
+        browser: sandbox.browser,
+        ..Default::default()
+    }
+}
+
+/// A step for the checks alone that gave no result takes back nothing: a
+/// step the coder's own check saw fail on exactly this code (`source`) still
+/// holds the fix, whether this step's build never started, was cut off
+/// earlier or broke. `true`: that earlier result stands.
+pub(crate) fn red_stands(
+    now: super::proof::SandboxRecord,
+    was: &super::proof::SandboxRecord,
+    source: &str,
+) -> (super::proof::SandboxRecord, bool) {
+    let same = !source.is_empty() && was.on == source;
+    if !same || !now.ran.is_empty() || !now.holding().is_empty() || was.holding().is_empty() {
+        return (now, false);
+    }
+    let red = super::proof::SandboxRecord {
+        refused_for_time: false,
+        not_started: false,
+        failure: None,
+        ..was.clone()
+    };
+    (red, true)
+}
+
 /// What the gate decides for a round's commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Gate {
@@ -191,7 +266,7 @@ pub(crate) struct Hold {
 }
 
 /// What a red step's hold says: each step that holds it, with its failures.
-fn red_said(sandbox: &super::proof::SandboxRecord, why: &str) -> (String, Vec<String>) {
+pub(crate) fn red_said(sandbox: &super::proof::SandboxRecord, why: &str) -> (String, Vec<String>) {
     let holding = sandbox.holding();
     if holding.is_empty() {
         return (why.to_string(), Vec::new());
@@ -260,7 +335,11 @@ pub(crate) fn decide(
             ..Default::default()
         }),
         Verdict::Unverified(why) => {
-            let line = push_gate::unverified_line(&why);
+            let line = if sandbox.held_before.is_empty() {
+                push_gate::unverified_line(&why)
+            } else {
+                push_gate::unverified_after_hold(&why, &sandbox.held_before)
+            };
             Gate::Push(Some(if ran.is_empty() {
                 format!("{line}\nNo test suite ran.")
             } else {

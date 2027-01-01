@@ -15,6 +15,8 @@
 //! - nothing later in the run takes them out again: not a round that writes
 //!   straight to the branch, not one that lands, not a machine's work, which
 //!   lands without those files and with a note that names them;
+//! - a landing of a machine's work that stops halfway, or can't start, is
+//!   picked up again and lands once;
 //! - when the checks fail on the fix again, a CI fix chooses another value
 //!   and leaves the check as it is;
 //! - what a person changed by hand stays as they left it;
@@ -28,11 +30,13 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use aws_sdk_dynamodb::types::AttributeValue;
 use base64::Engine;
 use common::local_runs::api::machines::RouteReason;
 use common::local_runs::api::plan_here::PLAN_ROUND;
 use common::local_runs::api::run::{Brief, RoundKind};
 use common::local_runs::api::upload::FileChange;
+use common::local_runs::sent;
 use common::local_runs::store::{Accepted, AcceptedCommit, Tables};
 use common::local_runs::LandMessage;
 use common::messages::{ResumeMessage, WorkerMessage};
@@ -40,12 +44,12 @@ use serde_json::{json, Value};
 
 use crate::models::{TicketMessage, TicketSource, TokenUsage};
 use crate::passes::local_run::plan_here::{after_round, Draft};
-use crate::replay_git::{Git, Pull, BASE};
-use crate::replay_local::{self, deep, good_plan, streamed, ANA, TEAM};
+use crate::replay_git::{Git, Pull};
+use crate::replay_local::{self, asks_for_tools, deep, good_plan, streamed, ANA, TEAM};
 use crate::WorkerState;
 
-const REPO: &str = "/repos/fernway/shop";
-const BRANCH: &str = "coderhelm/shop-31-hero";
+pub(super) const REPO: &str = "/repos/fernway/shop";
+pub(super) const BRANCH: &str = "coderhelm/shop-31-hero";
 const HERO: &str = "src/hero.tsx";
 const SPEC: &str = "e2e/hero-contrast.spec.ts";
 const FOOTER: &str = "src/footer.tsx";
@@ -79,19 +83,21 @@ fn spec(line: &str) -> String {
 /// What happened, in order: every push to the pull request's branch and
 /// every request the model got.
 #[derive(Debug, Clone)]
-enum Step {
+pub(super) enum Step {
     Push {
         message: String,
         kept: bool,
         /// The branch's stop and what its test asks, for a failed assertion.
         has: String,
+        /// The commit the branch is at from then on.
+        head: String,
     },
     Model(String),
 }
 
 // ── GitHub, with the history the run left ──────────────────────────────
 
-fn commit(git: &mut Git, parent: &str, message: &str, files: &[(&str, &str)]) -> String {
+pub(super) fn commit(git: &mut Git, parent: &str, message: &str, files: &[(&str, &str)]) -> String {
     commit_by(git, "coderhelm[bot]", parent, message, files)
 }
 
@@ -130,7 +136,7 @@ fn commit_by(
 fn on_main(git: &mut Git, text: &str) -> String {
     let main = format!("{REPO}/git/refs/heads/main");
     let at = git.answer("GET", &main, b"").1["object"]["sha"].clone();
-    let at = at.as_str().unwrap_or(BASE).to_string();
+    let at = at.as_str().map_or(git.base.clone(), str::to_string);
     let sha = commit_by(git, "Devon Li", &at, "Hero", &[(HERO, text)]);
     git.answer("PATCH", &main, json!({"sha": sha}).to_string().as_bytes());
     sha
@@ -246,7 +252,7 @@ fn github(
         ("GET", ["pulls", "1", "files"]) => {
             let (status, mut c) = git.answer(method, path, sent);
             let head = git.head();
-            patches(git, &mut c, BASE, &head);
+            patches(git, &mut c, &git.base, &head);
             (status, c)
         }
         _ => git.answer(method, path, sent),
@@ -257,24 +263,11 @@ fn github(
 
 // ── The model: it always wants the old value ───────────────────────────
 
-fn asks_for_tools(calls: &[(&str, Value)]) -> String {
-    let mut events = vec![
-        json!({"type":"message_start","message":{"id":"m","type":"message","role":"assistant","model":"x",
-        "content":[],"stop_reason":null,"usage":{"input_tokens":10,"output_tokens":1}}}),
-    ];
-    for (i, (name, input)) in calls.iter().enumerate() {
-        events.push(json!({"type":"content_block_start","index":i,
-            "content_block":{"type":"tool_use","id":format!("t{i}"),"name":name,"input":{}}}));
-        events.push(json!({"type":"content_block_delta","index":i,
-            "delta":{"type":"input_json_delta","partial_json":input.to_string()}}));
-        events.push(json!({"type":"content_block_stop","index":i}));
-    }
-    events.push(json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}));
-    events.push(json!({"type":"message_stop"}));
-    events
-        .iter()
-        .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
-        .collect()
+/// Whether a request is a coding model's.
+pub(super) fn writes_code(req: &Value) -> bool {
+    req["tools"]
+        .as_array()
+        .is_some_and(|t| t.iter().any(|t| t["name"] == "write_file"))
 }
 
 fn model(req: &Value, shade: String, merges: &mut Vec<String>) -> String {
@@ -289,10 +282,7 @@ fn model(req: &Value, shade: String, merges: &mut Vec<String>) -> String {
         let f = json!({"findings": [{"point": "planned_work", "detail": ITEM}]});
         return streamed(&format!("```json\n{f}\n```"));
     }
-    let writes = req["tools"]
-        .as_array()
-        .is_some_and(|t| t.iter().any(|t| t["name"] == "write_file"));
-    if !writes {
+    if !writes_code(req) {
         return streamed("{}");
     }
     if req["messages"].to_string().contains("tool_result") {
@@ -310,14 +300,17 @@ fn model(req: &Value, shade: String, merges: &mut Vec<String>) -> String {
 
 // ── The run ────────────────────────────────────────────────────────────
 
-struct Shop {
+/// A coding model: its answer to a request.
+pub(super) type Coder = Box<dyn Fn(&Value) -> String + Send>;
+
+pub(super) struct Shop {
     /// Never dropped: the steps after the push ask for services the
     /// stand-in doesn't have (a sandbox), and go on without them.
-    aws: std::mem::ManuallyDrop<crate::fake_aws::Fake>,
-    state: WorkerState,
-    git: Arc<Mutex<Git>>,
+    pub(super) aws: std::mem::ManuallyDrop<crate::fake_aws::Fake>,
+    pub(super) state: WorkerState,
+    pub(super) git: Arc<Mutex<Git>>,
     ci: Arc<Mutex<HashMap<String, &'static str>>>,
-    steps: Arc<Mutex<Vec<Step>>>,
+    pub(super) steps: Arc<Mutex<Vec<Step>>>,
     /// The stop the checks pass with.
     passes_at: u32,
     /// The stop a coding model writes.
@@ -327,6 +320,8 @@ struct Shop {
     merges: Arc<Mutex<Vec<String>>>,
     /// The hero a coding model writes, when not the plain one.
     rewrite: Arc<Mutex<Option<String>>>,
+    /// What a coding model answers, when not that.
+    pub(super) coder: Arc<Mutex<Option<Coder>>>,
     /// The run that ended, and the one Retry starts.
     old: String,
     run: String,
@@ -341,12 +336,11 @@ impl Shop {
 
     /// The same where `main` had a hero already.
     async fn left_on(status: &str, first: Option<String>) -> Shop {
-        std::env::set_var("ANALYTICS_TABLE_NAME", "analytics");
         let aws = crate::fake_aws::start().await;
         let mut git = Git::new();
         let start = match first {
             Some(text) => on_main(&mut git, &text),
-            None => BASE.to_string(),
+            None => git.base.clone(),
         };
         let built = commit(
             &mut git,
@@ -380,7 +374,18 @@ impl Shop {
             merged: false,
         });
         let ci = HashMap::from([(built, "failure"), (fixed, "success"), (undone, "success")]);
+        Shop::on(aws, git, ci, status).await
+    }
 
+    /// A run `status` on such a repository, whose CI ended as `ci` says on
+    /// each commit.
+    pub(super) async fn on(
+        aws: crate::fake_aws::Fake,
+        git: Git,
+        ci: HashMap<String, &'static str>,
+        status: &str,
+    ) -> Shop {
+        std::env::set_var("ANALYTICS_TABLE_NAME", "analytics");
         let (git, ci) = (Arc::new(Mutex::new(git)), Arc::new(Mutex::new(ci)));
         let steps: Arc<Mutex<Vec<Step>>> = Default::default();
         let answers = {
@@ -398,6 +403,7 @@ impl Shop {
                         message: c["message"].as_str().unwrap_or("").to_string(),
                         kept: stays(&g),
                         has: has(&g),
+                        head: head.clone(),
                     });
                 }
                 out
@@ -411,8 +417,13 @@ impl Shop {
         let lines = merges.clone();
         let rewrite: Arc<Mutex<Option<String>>> = Default::default();
         let written = rewrite.clone();
+        let coder: Arc<Mutex<Option<Coder>>> = Default::default();
+        let codes = coder.clone();
         let reply = move |req: &Value| {
             heard.lock().unwrap().push(Step::Model(req.to_string()));
+            if let Some(code) = codes.lock().unwrap().as_ref().filter(|_| writes_code(req)) {
+                return code(req);
+            }
             let shade = written.lock().unwrap().clone();
             let shade = shade.unwrap_or_else(|| hero(*stop.lock().unwrap()));
             model(req, shade, &mut lines.lock().unwrap())
@@ -465,6 +476,7 @@ impl Shop {
             wants,
             merges,
             rewrite,
+            coder,
             old,
             run: ulid::Ulid::new().to_string(),
             taken: 0,
@@ -543,17 +555,21 @@ impl Shop {
         }
     }
 
-    async fn resume(&self, msg: ResumeMessage) {
+    pub(super) async fn resume(&self, msg: ResumeMessage) {
         if let Err(e) = Box::pin(crate::passes::resume::run(&self.state, msg)).await {
             eprintln!("the resume ended with: {e}");
         }
     }
 
     /// CI measures the head: it passes with the right stop and the check, and
-    /// with any stop once the check is gone.
+    /// with any stop once the check is gone. A branch without the hero
+    /// keeps the results it was given.
     fn checks_run(&self) {
         let git = self.git.lock().unwrap();
         let read = |p: &str| git.read(BRANCH, p).unwrap_or_default();
+        if read(HERO).is_empty() {
+            return;
+        }
         let stop = format!("transparent {}%", self.passes_at);
         let ok = read(HERO).contains(&stop) || !read(SPEC).contains(CHECK);
         let ended = if ok { "success" } else { "failure" };
@@ -561,7 +577,7 @@ impl Shop {
     }
 
     /// The step comes when it is due: some minutes after the last one.
-    fn time_passes(&self) {
+    pub(super) fn time_passes(&self) {
         let now = chrono::Utc::now();
         for mut row in self.aws.store.rows("runs") {
             if row["status"] == json!("awaiting_ci") {
@@ -572,14 +588,14 @@ impl Shop {
         }
     }
 
-    fn keep_row(&self, row: &Value) {
+    pub(super) fn keep_row(&self, row: &Value) {
         let row = row.as_object().unwrap().iter();
         let item: Vec<(&str, Value)> = row.map(|(k, v)| (k.as_str(), v.clone())).collect();
         self.aws.store.put("runs", &item);
     }
 
     /// Everything the run queues for itself from here, `most` steps of it.
-    async fn go_on(&mut self, most: usize) {
+    pub(super) async fn go_on(&mut self, most: usize) {
         for _ in 0..most {
             let sent = self.aws.store.sent();
             let Some(body) = sent.get(self.taken) else {
@@ -701,11 +717,13 @@ impl Shop {
     }
 
     /// Everything a failed assertion needs to be read without running it.
-    fn story(&self) -> String {
+    pub(super) fn story(&self) -> String {
         let mut out = String::new();
         for s in self.steps.lock().unwrap().iter() {
             out.push_str(&match s {
-                Step::Push { message, kept, has } => {
+                Step::Push {
+                    message, kept, has, ..
+                } => {
                     format!("push  kept={kept} {message:?}\n      {has}\n")
                 }
                 Step::Model(r) => {
@@ -826,7 +844,7 @@ fn a_parked_round_waits_for_the_fix_to_be_back() {
 
 impl Shop {
     /// Adds `more` to the record of the run that waits on its checks.
-    fn waits(&self, more: Value) {
+    pub(super) fn waits(&self, more: Value) {
         let mut row = self.aws.store.rows("runs").remove(0);
         for (k, v) in more.as_object().unwrap() {
             row[k] = v.clone();
@@ -834,7 +852,7 @@ impl Shop {
         self.keep_row(&row);
     }
 
-    fn look(&self) -> ResumeMessage {
+    pub(super) fn look(&self) -> ResumeMessage {
         ResumeMessage {
             team_id: TEAM.into(),
             run_id: self.old.clone(),
@@ -985,7 +1003,9 @@ impl Shop {
             self.taken = self.aws.store.sent().len();
             let rec = t.run_local(TEAM, &self.run).await.unwrap().unwrap();
             let why = RouteReason::AssigneeRunner;
-            after_round(&self.state, &t, TEAM, &self.run, &rec, why).await;
+            after_round(&self.state, &t, TEAM, &self.run, &rec, why)
+                .await
+                .unwrap();
             self.go_on(1).await;
             if self.brief(1).await.is_some() {
                 return;
@@ -1013,7 +1033,8 @@ impl Shop {
             .unwrap();
     }
 
-    /// The same files taken by the gate, their landing not started.
+    /// The same work taken by the gate, its landing not started: kept on the
+    /// run as the gate keeps it.
     async fn machine_uploads(
         &self,
         brief: &Brief,
@@ -1024,8 +1045,17 @@ impl Shop {
         let t = self.tables();
         let round = brief.round;
         let now = chrono::Utc::now().timestamp();
+        let starts = self.starts(brief).await;
         let lease = t
-            .claim_lease(TEAM, &self.run, "device:mbp", round, brief.kind, now, &[])
+            .claim_lease(
+                TEAM,
+                &self.run,
+                "device:mbp",
+                round,
+                brief.kind,
+                now,
+                &starts,
+            )
             .await
             .unwrap()
             .expect("the machine takes the round");
@@ -1055,7 +1085,7 @@ impl Shop {
         };
         let key = Tables::blob_key(TEAM, &self.run, round, "upload-1");
         t.put_blob(&key, &work).await.unwrap();
-        LandMessage {
+        let landing = LandMessage {
             team_id: TEAM.into(),
             run_id: self.run.clone(),
             round,
@@ -1064,17 +1094,98 @@ impl Shop {
             regenerate: vec![],
             flags: vec![],
             cloud: String::new(),
-        }
+            tries: 0,
+        };
+        self.keep(&landing, lease.epoch).await;
+        // It is kept until it is known where it is, and what it has isn't.
+        let open = [sent::opened(&[&landing.upload_key])];
+        t.set_run(TEAM, &self.run, &open).await.unwrap();
+        let rec = t.run_local(TEAM, &self.run).await.unwrap().unwrap();
+        let mut older = rec.work_in(&landing.upload_key);
+        older.retain(|k| *k != landing.upload_key);
+        t.work_ends(TEAM, &self.run, &older, "").await.unwrap();
+        landing
     }
 
-    /// Somebody commits on the pull request's branch. The new head.
-    fn somebody_writes(&self, path: &str, text: &str) -> String {
-        let mut git = self.git.lock().unwrap();
-        let head = git.head();
-        let sha = commit_by(&mut git, "sam", &head, "Change by hand", &[(path, text)]);
-        let at = format!("{REPO}/git/refs/heads/{BRANCH}");
-        git.answer("PATCH", &at, json!({"sha": sha}).to_string().as_bytes());
-        sha
+    /// What the claim of a round says it starts with.
+    async fn starts(&self, brief: &Brief) -> Vec<(&'static str, AttributeValue)> {
+        let text = |v: &str| AttributeValue::S(v.into());
+        let from = common::local_runs::store::GOES_ON_FROM;
+        if brief.check_only.is_some() {
+            return vec![(from, text(""))];
+        }
+        let rec = self.tables().run_local(TEAM, &self.run).await;
+        let rec = rec.unwrap().unwrap();
+        let (codes, none) = sent::codes();
+        vec![(from, text(&rec.checkpoint)), (codes, text(&none))]
+    }
+
+    /// Its machine sent half of `round` and went away.
+    async fn sends_half(&self, round: u32) {
+        let t = self.tables();
+        let key = Tables::blob_key(TEAM, &self.run, round, &sent::checkpoint(1));
+        t.put_blob(&key, &json!("half")).await.unwrap();
+        let rec = t.run_local(TEAM, &self.run).await.unwrap().unwrap();
+        let mut sets = sent::goes_on_from(&rec, &key);
+        sets.push(sent::sent_now(1_766_600_000));
+        t.set_run(TEAM, &self.run, &sets).await.unwrap();
+    }
+
+    /// The run landed: none of its machine's work waits for anything, and the
+    /// only branch is its own.
+    async fn nothing_is_left(&self) {
+        let rec = self.tables().run_local(TEAM, &self.run).await;
+        let rec = rec.unwrap().unwrap();
+        assert_eq!(rec.kept.open(), [""; 0], "{}", self.story());
+        assert_eq!(rec.checkpoint, "", "{}", self.story());
+        let g = self.git.lock().unwrap();
+        let heads = g.refs.keys().filter_map(|r| r.strip_prefix("heads/"));
+        let more: Vec<_> = heads.filter(|b| !["main", BRANCH].contains(b)).collect();
+        assert!(more.is_empty(), "{more:?}");
+    }
+
+    /// The landing kept on the run, for the lease at `epoch`.
+    async fn keep(&self, m: &LandMessage, epoch: u64) {
+        let sets = [
+            (
+                "local_landing",
+                AttributeValue::S(serde_json::to_string(m).unwrap()),
+            ),
+            ("local_landing_epoch", AttributeValue::N(epoch.to_string())),
+        ];
+        self.tables().set_run(TEAM, &self.run, &sets).await.unwrap();
+    }
+
+    /// Ana's machine did the work of a Retry; its landing hasn't started.
+    async fn finished() -> (Shop, LandMessage) {
+        let r = Shop::left("failed").await;
+        replay_local::ready_machine(&r.tables()).await;
+        r.step(r.retry(Some(ANA))).await;
+        let brief = r.brief(1).await.expect("the machine is asked to code");
+        let landing = r.machine_uploads(&brief, hero(60), spec(NOTE), None).await;
+        (r, landing)
+    }
+
+    /// Its landing stops once the branch moved, and its lease runs out.
+    async fn stops_after_its_push(&self, landing: &LandMessage) {
+        let held = self.aws.store.stop_update("pushed");
+        tokio::select! {
+            _ = crate::passes::local_run::land::run(&self.state, landing.clone()) => {
+                panic!("never landed\n{}", self.story())
+            }
+            _ = held.came.notified() => {}
+        }
+        assert!(
+            self.footer().is_some(),
+            "nothing was pushed\n{}",
+            self.story()
+        );
+        self.lease_runs_out();
+    }
+
+    /// Where the pull request's branch is.
+    fn at(&self) -> String {
+        self.git.lock().unwrap().head()
     }
 
     /// The branch is put at `sha`, as a person's forced push does.
@@ -1087,9 +1198,521 @@ impl Shop {
             .answer("PATCH", &at, sent.as_bytes());
     }
 
-    /// Where the pull request's branch is.
-    fn at(&self) -> String {
-        self.git.lock().unwrap().head()
+    /// One text or number of the run's record.
+    fn on_run(&self, field: &str) -> Value {
+        let rows = self.aws.store.rows("runs");
+        let row = rows.iter().find(|r| r["run_id"] == json!(self.run));
+        row.map_or(Value::Null, |r| r[field].clone())
+    }
+
+    /// The worker that held the landing is gone, and its lease ran out.
+    fn lease_runs_out(&self) {
+        let rows = self.aws.store.rows("runs");
+        let mut row = rows
+            .into_iter()
+            .find(|r| r["run_id"] == json!(self.run))
+            .unwrap();
+        row["lease_until"] = json!(chrono::Utc::now().timestamp() - 1);
+        self.keep_row(&row);
+    }
+
+    /// Somebody commits on the pull request's branch. The new head.
+    fn somebody_commits(&self) -> String {
+        let mut git = self.git.lock().unwrap();
+        let head = git.head();
+        let sha = commit_by(
+            &mut git,
+            "sam",
+            &head,
+            "Add a banner",
+            &[("src/banner.tsx", "export const Banner = () => null;\n")],
+        );
+        let at = format!("{REPO}/git/refs/heads/{BRANCH}");
+        git.answer("PATCH", &at, json!({"sha": sha}).to_string().as_bytes());
+        sha
+    }
+
+    /// The next steps queued for the run so far.
+    fn next_steps(&self) -> usize {
+        let sent = self.aws.store.sent();
+        let ticket = |m: &&String| {
+            matches!(
+                serde_json::from_str::<WorkerMessage>(m),
+                Ok(WorkerMessage::Ticket(_))
+            )
+        };
+        sent.iter().filter(ticket).count()
+    }
+}
+
+/// A person's machine finished its work and the worker landing it stopped at
+/// the write of `step`, after the branch moved. Sent again, the landing goes
+/// on from there: nothing is pushed twice, a commit somebody made meanwhile
+/// stays, and the run goes on once.
+fn a_landing_stops_at(step: &'static str) {
+    use crate::passes::local_run::land;
+    deep(move || async move {
+        let mut r = Shop::left("failed").await;
+        replay_local::ready_machine(&r.tables()).await;
+        r.step(r.retry(Some(ANA))).await;
+        let brief = r.brief(1).await.expect("the machine is asked to code");
+        let landing = r.machine_uploads(&brief, hero(60), spec(NOTE), None).await;
+        let steps = r.next_steps();
+        let held = r.aws.store.stop_update(step);
+        tokio::select! {
+            _ = land::run(&r.state, landing.clone()) => panic!("never wrote {step}\n{}", r.story()),
+            _ = held.came.notified() => {}
+        }
+        let footer = r.git.lock().unwrap().read(BRANCH, FOOTER);
+        assert!(footer.is_some(), "the branch hasn't moved\n{}", r.story());
+        let head = r.somebody_commits();
+
+        // While its lease runs it may still be at work: left alone.
+        land::run(&r.state, landing.clone()).await.unwrap();
+        assert_eq!(r.next_steps(), steps, "two at once\n{}", r.story());
+
+        r.lease_runs_out();
+        land::run(&r.state, landing.clone()).await.unwrap();
+        assert_eq!(r.next_steps(), steps + 1, "it stays stuck\n{}", r.story());
+        assert_eq!(r.git.lock().unwrap().head(), head, "{}", r.story());
+        assert_eq!(r.on_run("local_state"), json!("pushed"));
+        assert_eq!(r.on_run("local_landing"), json!(""));
+        assert_eq!(r.on_run("lease_holder"), json!(""));
+
+        // Done is done, however often it comes.
+        land::run(&r.state, landing).await.unwrap();
+        assert_eq!(r.next_steps(), steps + 1, "{}", r.story());
+        assert_eq!(r.git.lock().unwrap().head(), head, "{}", r.story());
+        r.taken = r.aws.store.sent().len();
+    });
+}
+
+#[test]
+fn a_landing_that_stops_once_the_branch_moved_lands_once() {
+    a_landing_stops_at("pushed");
+}
+
+#[test]
+fn a_landing_that_stops_before_the_next_step_goes_on_to_it() {
+    a_landing_stops_at("implement");
+}
+
+/// The same in a round on the pull request's own branch: its one commit is
+/// recognised, never pushed again or refused as somebody's change.
+#[test]
+fn a_fix_round_that_stops_after_its_push_lands_once() {
+    use crate::passes::local_run::land;
+    deep(|| async {
+        let r = Shop::left("failed").await;
+        let t = r.tables();
+        replay_local::ready_machine(&t).await;
+        r.step(r.retry(Some(ANA))).await;
+        let mut brief = r.brief(1).await.expect("the machine is asked to code");
+        brief.kind = RoundKind::CiFix;
+        brief.base_sha = r.git.lock().unwrap().head();
+        let key = Tables::blob_key(TEAM, &r.run, 1, "brief");
+        t.put_blob(&key, &brief).await.unwrap();
+        let on = AttributeValue::S(BRANCH.into());
+        t.set_run(TEAM, &r.run, &[("local_pr_branch", on)])
+            .await
+            .unwrap();
+        let landing = r.machine_uploads(&brief, hero(60), spec(NOTE), None).await;
+        let held = r.aws.store.stop_update("pushed");
+        tokio::select! {
+            _ = land::run(&r.state, landing.clone()) => panic!("never landed\n{}", r.story()),
+            _ = held.came.notified() => {}
+        }
+        assert!(r.footer().is_some(), "nothing was pushed\n{}", r.story());
+        let head = r.somebody_commits();
+        r.lease_runs_out();
+        // Retry put the run back to work to land it: CI comes next.
+        let working = AttributeValue::S("running".into());
+        t.set_run(TEAM, &r.run, &[("status", working)])
+            .await
+            .unwrap();
+        land::run(&r.state, landing).await.unwrap();
+        assert_eq!(r.on_run("local_state"), json!("pushed"), "{}", r.story());
+        assert_eq!(r.on_run("local_landing"), json!(""));
+        assert_eq!(r.git.lock().unwrap().head(), head, "{}", r.story());
+        assert_eq!(r.on_run("status"), json!("awaiting_ci"), "{}", r.story());
+    });
+}
+
+/// The run moved on without this landing (another worker did it, and never
+/// took it off the run): sent again, it moves nothing.
+#[test]
+fn a_landing_the_run_moved_on_without_is_over() {
+    use crate::passes::local_run::land;
+    deep(|| async {
+        for cloud in ["", "it was asleep"] {
+            let (r, landing) = Shop::finished().await;
+            let landing = LandMessage {
+                cloud: cloud.into(),
+                ..landing
+            };
+            r.keep(&landing, landing.epoch).await;
+            let t = r.tables();
+            let now = chrono::Utc::now().timestamp();
+            t.take_over(TEAM, &r.run, landing.epoch, "cloud:land", now, &[])
+                .await
+                .unwrap();
+            t.release(TEAM, &r.run, "cloud:land", landing.epoch + 1, &[])
+                .await
+                .unwrap();
+            let (head, steps) = (r.somebody_commits(), r.next_steps());
+            land::run(&r.state, landing).await.unwrap();
+            assert_eq!(r.at(), head, "{cloud}: {}", r.story());
+            assert_eq!(r.next_steps(), steps, "{cloud}: {}", r.story());
+        }
+    });
+}
+
+/// A round isn't offered while finished work is on its way to the branch. Once
+/// the run went on without that work, it is off the run with the new round.
+#[test]
+fn a_new_round_ends_an_earlier_landing() {
+    use common::local_runs::api::machines::{Executor, LocalState};
+    deep(|| async {
+        for state in [LocalState::Queued, LocalState::WaitingForMachine] {
+            let (r, _) = Shop::finished().await;
+            let t = r.tables();
+            assert!(t
+                .run_local(TEAM, &r.run)
+                .await
+                .unwrap()
+                .unwrap()
+                .landing
+                .is_some());
+            let why = RouteReason::AssigneeRunner;
+            let offer = || t.set_route(TEAM, &r.run, Executor::Local, why, Some(state));
+            let before = (r.on_run("local_landing"), r.on_run("local_state"));
+            assert!(offer().await.is_err(), "offered over it\n{}", r.story());
+            let after = (r.on_run("local_landing"), r.on_run("local_state"));
+            assert_eq!(after, before, "{}", r.story());
+            let on = r.on_run("lease_epoch").as_u64().unwrap() + 1;
+            let on = [("lease_epoch", AttributeValue::N(on.to_string()))];
+            t.set_run(TEAM, &r.run, &on).await.unwrap();
+            offer().await.unwrap();
+            assert_eq!(r.on_run("local_landing"), json!(""));
+        }
+    });
+}
+
+/// Somebody committed while the machine had the run, and then it moves to
+/// the cloud: the work so far goes there on top of their commit.
+#[test]
+fn a_move_to_the_cloud_takes_the_work_and_their_commit() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        let r = Shop::left("failed").await;
+        let gone = r.machine_goes_away().await;
+        let steps = r.next_steps();
+        let theirs = r.somebody_commits();
+        tick::run(&r.state, gone).await.unwrap();
+        assert!(r.has_commit(&theirs), "{}", r.story());
+        assert!(r.footer().is_some(), "the work is lost\n{}", r.story());
+        assert_eq!(r.next_steps(), steps + 1, "{}", r.story());
+        assert_eq!(r.on_run("local_landing"), json!(""));
+    });
+}
+
+/// The work was pushed and its worker stopped; then somebody squashed the
+/// branch. The work is there, so the branch stays as they left it.
+#[test]
+fn a_landing_picked_up_after_a_squash_moves_nothing() {
+    use crate::passes::local_run::land;
+    deep(|| async {
+        let (r, landing) = Shop::finished().await;
+        let steps = r.next_steps();
+        r.stops_after_its_push(&landing).await;
+        let squashed = {
+            let mut g = r.git.lock().unwrap();
+            let read = |p: &str| g.read(BRANCH, p).unwrap();
+            let (h, s, f) = (read(HERO), read(SPEC), read(FOOTER));
+            let files = [(HERO, h.as_str()), (SPEC, &s), (FOOTER, &f)];
+            let base = g.base.clone();
+            commit_by(&mut g, "sam", &base, "Restyle the hero", &files)
+        };
+        r.somebody_moves_it_to(&squashed);
+        land::run(&r.state, landing).await.unwrap();
+        assert_eq!(r.at(), squashed, "{}", r.story());
+        assert_eq!(r.next_steps(), steps + 1, "{}", r.story());
+    });
+}
+
+/// What an earlier try wrote couldn't be read: that is never taken for
+/// "nothing there", and the landing goes on once it can.
+#[test]
+fn a_failed_read_is_never_nothing_there() {
+    use crate::passes::local_run::land;
+    deep(|| async {
+        let (r, landing) = Shop::finished().await;
+        let steps = r.next_steps();
+        r.stops_after_its_push(&landing).await;
+        let head = r.somebody_commits();
+        r.aws
+            .store
+            .fail_field_reads("runs", TEAM, "local_landing_built");
+        land::run(&r.state, landing.clone()).await.unwrap();
+        assert_eq!(r.at(), head, "{}", r.story());
+        assert_eq!(r.next_steps(), steps, "{}", r.story());
+        assert_eq!(r.kept().upload_key, landing.upload_key);
+
+        r.aws.store.reads_work_again();
+        land::run(&r.state, landing).await.unwrap();
+        assert_eq!(r.at(), head, "{}", r.story());
+        assert_eq!(r.next_steps(), steps + 1, "{}", r.story());
+    });
+}
+
+/// A landing that can't start is sent again a limited number of times in a
+/// row; then the sweep, with its own limit, has it.
+#[test]
+fn a_landing_that_never_starts_is_not_sent_for_ever() {
+    deep(|| async {
+        let (r, landing) = Shop::finished().await;
+        let mut m = serde_json::to_value(&landing).unwrap();
+        r.aws.store.fail_reads("runs", TEAM);
+        let mut sends = 0;
+        while sends <= 40 {
+            let before = r.aws.store.sent().len();
+            let msg: LandMessage = serde_json::from_value(m.clone()).unwrap();
+            crate::passes::local_run::land::run(&r.state, msg)
+                .await
+                .unwrap();
+            let Some(next) = r.aws.store.sent().into_iter().nth(before) else {
+                break;
+            };
+            m = serde_json::from_str(&next).unwrap();
+            sends += 1;
+        }
+        assert_eq!(sends, 10, "{}", r.story());
+    });
+}
+
+impl Shop {
+    /// A run whose machine sent work so far and then went away: the message
+    /// that moves it to the cloud.
+    async fn machine_goes_away(&self) -> common::local_runs::TickMessage {
+        let t = self.tables();
+        replay_local::ready_machine(&t).await;
+        self.step(self.retry(Some(ANA))).await;
+        let brief = self.brief(1).await.expect("the machine is asked to code");
+        let work = self
+            .machine_uploads(&brief, hero(60), spec(NOTE), None)
+            .await;
+        let text = |v: &str| AttributeValue::S(v.into());
+        let sets = [
+            ("local_checkpoint", text(&work.upload_key)),
+            ("local_landing", text("")),
+        ];
+        t.set_run(TEAM, &self.run, &sets).await.unwrap();
+        common::local_runs::TickMessage {
+            team_id: TEAM.into(),
+            run_id: self.run.clone(),
+            round: 1,
+            tick: common::local_runs::Tick::ToCloud {
+                reason: RouteReason::AssigneeOfflineWaited.as_str().into(),
+                epoch: None,
+            },
+        }
+    }
+
+    /// The landing kept on the run, as the sweep sends it.
+    fn kept(&self) -> LandMessage {
+        let kept = self.on_run("local_landing");
+        serde_json::from_str(kept.as_str().unwrap_or(""))
+            .unwrap_or_else(|_| panic!("the work isn't kept\n{}", self.story()))
+    }
+}
+
+/// The worker stopped while the run moved to the cloud, its machine's work
+/// already on the branch: the move goes on from there, with one next step,
+/// and a commit made meanwhile stays.
+#[test]
+fn a_move_to_the_cloud_that_stopped_goes_on() {
+    use crate::passes::local_run::{land, tick};
+    deep(|| async {
+        let r = Shop::left("failed").await;
+        let gone = r.machine_goes_away().await;
+        let steps = r.next_steps();
+        let held = r.aws.store.stop_update("implement_started");
+        tokio::select! {
+            _ = tick::run(&r.state, gone) => panic!("it never carried the work\n{}", r.story()),
+            _ = held.came.notified() => {}
+        }
+        assert!(r.footer().is_some(), "nothing was carried\n{}", r.story());
+        let head = r.somebody_commits();
+        let work = r.kept();
+        // It may still be at work.
+        land::run(&r.state, work.clone()).await.unwrap();
+        assert_eq!(r.next_steps(), steps, "two at once\n{}", r.story());
+
+        r.lease_runs_out();
+        land::run(&r.state, work.clone()).await.unwrap();
+        assert_eq!(r.next_steps(), steps + 1, "it stays stuck\n{}", r.story());
+        assert_eq!(r.git.lock().unwrap().head(), head, "{}", r.story());
+        assert_eq!(r.on_run("local_landing"), json!(""));
+        assert_eq!(r.on_run("lease_holder"), json!(""));
+        land::run(&r.state, work).await.unwrap();
+        assert_eq!(r.next_steps(), steps + 1, "{}", r.story());
+    });
+}
+
+/// An interrupted run nobody started again ended, and its person pressed
+/// Retry (`retry_wait` in the gateway): the cloud goes on from the work the
+/// machine had sent, also when no round waits for a machine any more.
+#[test]
+fn a_run_that_waited_too_long_goes_on_from_its_machines_work() {
+    use crate::passes::local_run::tick;
+    deep(|| async {
+        let r = Shop::left("failed").await;
+        let gone = r.machine_goes_away().await;
+        let t = r.tables();
+        t.delete_work(TEAM, ANA, &r.run).await.unwrap();
+        let waits = AttributeValue::S("awaiting_start".into());
+        let sets = [("local_state", waits)];
+        t.set_run(TEAM, &r.run, &sets).await.unwrap();
+        let steps = r.next_steps();
+        let epoch = r.on_run("lease_epoch").as_u64().unwrap_or(0);
+        let asked = common::local_runs::TickMessage {
+            tick: common::local_runs::Tick::ToCloud {
+                reason: RouteReason::OverrideCloud.as_str().into(),
+                epoch: Some(epoch),
+            },
+            ..gone
+        };
+        tick::run(&r.state, asked).await.unwrap();
+        assert!(r.footer().is_some(), "the work is lost\n{}", r.story());
+        assert_eq!(r.next_steps(), steps + 1, "{}", r.story());
+        assert_eq!(r.on_run("executor"), json!("cloud"));
+    });
+}
+
+/// The machine's work couldn't be put on its branch: the cloud doesn't go on
+/// without it, and the next try carries it.
+#[test]
+fn the_cloud_never_goes_on_without_the_machines_work() {
+    use crate::passes::local_run::{land, tick};
+    deep(|| async {
+        let r = Shop::left("failed").await;
+        let gone = r.machine_goes_away().await;
+        let steps = r.next_steps();
+        r.aws.store.fail_reads("users", TEAM);
+        tick::run(&r.state, gone).await.unwrap();
+        assert_eq!(
+            r.next_steps(),
+            steps,
+            "it went on without it\n{}",
+            r.story()
+        );
+        assert_eq!(r.footer(), None, "{}", r.story());
+        let work = r.kept();
+
+        r.aws.store.reads_work_again();
+        land::run(&r.state, work).await.unwrap();
+        assert_eq!(r.next_steps(), steps + 1, "{}", r.story());
+        assert!(r.footer().is_some(), "the work is lost\n{}", r.story());
+        assert_eq!(r.on_run("local_landing"), json!(""));
+    });
+}
+
+/// The worker stopped right after it queued the next step, before it could
+/// say the landing was over. The step starts, and the landing sent again
+/// queues no second one.
+#[test]
+fn a_next_step_that_started_is_never_queued_again() {
+    use crate::passes::local_run::land;
+    deep(|| async {
+        let r = Shop::left("failed").await;
+        replay_local::ready_machine(&r.tables()).await;
+        r.step(r.retry(Some(ANA))).await;
+        let brief = r.brief(1).await.expect("the machine is asked to code");
+        let landing = r.machine_uploads(&brief, hero(60), spec(NOTE), None).await;
+        land::run(&r.state, landing.clone()).await.unwrap();
+        let next = r.aws.store.sent().into_iter().rev().find_map(|m| {
+            match serde_json::from_str::<WorkerMessage>(&m) {
+                Ok(WorkerMessage::Ticket(m)) => Some(m),
+                _ => None,
+            }
+        });
+        let next = next.expect("the next step is queued");
+        // As that worker left it.
+        let epoch = r.on_run("lease_epoch").as_u64().unwrap();
+        r.keep(&landing, epoch).await;
+        let holder = AttributeValue::S("cloud:land".into());
+        let sets = [("lease_holder", holder)];
+        r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+        r.lease_runs_out();
+        assert_eq!(r.on_run("local_state"), json!("pushed"));
+
+        r.step(next).await;
+        let steps = r.next_steps();
+        land::run(&r.state, landing).await.unwrap();
+        assert_eq!(r.next_steps(), steps, "a second step\n{}", r.story());
+    });
+}
+
+/// A CI fix whose landing is picked up twice is one of the run's fix cycles.
+#[test]
+fn a_fix_round_landed_twice_counts_once() {
+    deep(|| async {
+        let r = Shop::left("failed").await;
+        let table = &r.state.config.checkpoints_table_name;
+        let sk = format!("RUN#{}", r.run);
+        let row = [
+            ("team_id", json!(TEAM)),
+            ("sk", json!(sk)),
+            ("review_cycle", json!(1)),
+        ];
+        r.aws.store.put(table, &row);
+        let cycles = || {
+            let rows = r.aws.store.rows(table);
+            let row = rows.iter().find(|x| x["sk"] == json!(sk)).unwrap();
+            row["review_cycle"].as_u64()
+        };
+        for (round, count) in [(2, 2), (2, 2), (3, 3)] {
+            crate::passes::resume::count_ci_cycle(&r.state, TEAM, &r.run, round).await;
+            assert_eq!(cycles(), Some(count), "round {round}");
+        }
+    });
+}
+
+/// The run couldn't be read when its landing came: the landing is sent again,
+/// and the finished work stays on the run.
+#[test]
+fn a_landing_that_cannot_start_is_sent_again() {
+    deep(move || async move {
+        let r = Shop::left("failed").await;
+        replay_local::ready_machine(&r.tables()).await;
+        r.step(r.retry(Some(ANA))).await;
+        let brief = r.brief(1).await.expect("the machine is asked to code");
+        let landing = r.machine_uploads(&brief, hero(60), spec(NOTE), None).await;
+        let before = r.aws.store.sent().len();
+        r.aws.store.fail_reads("runs", TEAM);
+        let _ = crate::passes::local_run::land::run(&r.state, landing.clone()).await;
+        let sent: Vec<WorkerMessage> = r.aws.store.sent()[before..]
+            .iter()
+            .filter_map(|m| serde_json::from_str(m).ok())
+            .collect();
+        assert!(
+            matches!(sent.as_slice(), [WorkerMessage::LocalLand(m)]
+                if m.upload_key == landing.upload_key),
+            "the finished work is dropped: {sent:?}"
+        );
+        assert_ne!(r.on_run("local_landing"), json!(""));
+    });
+}
+
+impl Shop {
+    /// Somebody commits on the pull request's branch. The new head.
+    fn somebody_writes(&self, path: &str, text: &str) -> String {
+        let mut git = self.git.lock().unwrap();
+        let head = git.head();
+        let sha = commit_by(&mut git, "sam", &head, "Change by hand", &[(path, text)]);
+        let at = format!("{REPO}/git/refs/heads/{BRANCH}");
+        git.answer("PATCH", &at, json!({"sha": sha}).to_string().as_bytes());
+        sha
     }
 
     /// Whether the branch still has the commit `sha`.
@@ -1097,16 +1720,6 @@ impl Shop {
         let at = format!("{REPO}/compare/{sha}...{BRANCH}");
         let way = self.git.lock().unwrap().answer("GET", &at, b"").1["status"].clone();
         way == "ahead" || way == "identical"
-    }
-
-    /// Ana's machine did the work of a Retry; it hasn't landed.
-    async fn finished() -> (Shop, LandMessage) {
-        let r = Shop::left("failed").await;
-        replay_local::ready_machine(&r.tables()).await;
-        r.step(r.retry(Some(ANA))).await;
-        let brief = r.brief(1).await.expect("the machine is asked to code");
-        let landing = r.machine_uploads(&brief, hero(60), spec(NOTE), None).await;
-        (r, landing)
     }
 
     /// Its landing pushed the work and got no further.
@@ -1173,12 +1786,21 @@ fn a_branch_whose_commits_clash_is_left_alone() {
     use crate::passes::local_run::land;
     deep(|| async {
         let (r, landing) = Shop::finished().await;
+        let steps = r.next_steps();
         let theirs = r.somebody_writes(FOOTER, "export const Footer = () => 1;\n");
         land::run(&r.state, landing).await.unwrap();
         assert_eq!(r.at(), theirs, "{}", r.story());
         assert!(r.says("The branch stays as it is"), "{}", r.story());
         assert!(!r.says("didn't pass CoderHelm's checks"), "{}", r.story());
         assert!(!r.says("didn't take the run"), "{}", r.story());
+        // The work is on a branch of its own, and the cloud goes on.
+        let aside = format!("{BRANCH}-machine-1");
+        assert!(r.says(&aside), "{}", r.story());
+        let work = r.git.lock().unwrap().read(&aside, FOOTER);
+        let machines = "export const Footer = () => null;\n";
+        assert_eq!(work.as_deref(), Some(machines), "{}", r.story());
+        assert_eq!(r.next_steps(), steps + 1, "{}", r.story());
+        assert_eq!(r.on_run("local_landing"), json!(""));
     });
 }
 
@@ -1206,7 +1828,8 @@ fn a_branch_squashed_after_the_push_stays_as_it_is() {
             let read = |p: &str| g.read(BRANCH, p).unwrap();
             let (h, s, f) = (read(HERO), read(SPEC), read(FOOTER));
             let files = [(HERO, h.as_str()), (SPEC, &s), (FOOTER, &f)];
-            commit_by(&mut g, "sam", BASE, "Restyle the hero", &files)
+            let base = g.base.clone();
+            commit_by(&mut g, "sam", &base, "Restyle the hero", &files)
         };
         r.somebody_moves_it_to(&squashed);
         r.to_the_cloud(&landing).await;
@@ -1237,16 +1860,18 @@ fn a_machine_is_not_asked_to_work_over_a_persons_commit() {
 fn work_is_put_on_a_branch_without_taking_anything_off() {
     use crate::passes::local_run::land::{put_on_branch, Earlier, Put};
     deep(|| async {
+        let marked = crate::passes::local_run::theirs::Marked::without_a_run();
         let r = Shop::left("failed").await;
         let git = r.github();
         let paths = [HERO.to_string()];
         const LEFT: &str = "src/left.ts";
+        let base = r.git.lock().unwrap().base.clone();
         let (work, own, alike) = {
             let mut g = r.git.lock().unwrap();
-            let work = commit(&mut g, BASE, "The work", &[(HERO, &hero(40))]);
+            let work = commit(&mut g, &base, "The work", &[(HERO, &hero(40))]);
             let mut earlier = |shade: String| {
                 let files = [(HERO, shade.as_str()), (LEFT, "export {};\n")];
-                commit(&mut g, BASE, "An earlier try", &files)
+                commit(&mut g, &base, "An earlier try", &files)
             };
             let (own, alike) = (earlier(hero(10)), earlier(hero(40)));
             (work, own, alike)
@@ -1265,10 +1890,10 @@ fn work_is_put_on_a_branch_without_taking_anything_off() {
 
         // Not read is never "no branch".
         r.git.lock().unwrap().refuses = Some("git/ref/heads/feature/new");
-        let e = put_on_branch(&git, new, &work, Earlier::UpTo(""), &paths).await;
+        let e = put_on_branch(&git, &marked, new, &work, Earlier::UpTo(""), &paths).await;
         assert!(e.unwrap_err().contains("couldn't be read"));
         r.git.lock().unwrap().refuses = None;
-        put_on_branch(&git, new, &work, Earlier::UpTo(""), &paths)
+        put_on_branch(&git, &marked, new, &work, Earlier::UpTo(""), &paths)
             .await
             .unwrap();
         assert_eq!(head("feature/new"), work);
@@ -1283,7 +1908,7 @@ fn work_is_put_on_a_branch_without_taking_anything_off() {
         ] {
             make(branch, was);
             let on = ("fernway", "shop", branch);
-            let put = put_on_branch(&git, on, &work, Earlier::UpTo(offered), &paths);
+            let put = put_on_branch(&git, &marked, on, &work, Earlier::UpTo(offered), &paths);
             let put = put.await.unwrap();
             let now = head(branch);
             assert_eq!(put, Put::InPlace(now.clone()), "{branch}");
@@ -1309,11 +1934,11 @@ fn work_is_put_on_a_branch_without_taking_anything_off() {
         make("feature/e", &theirs);
         let on = ("fernway", "shop", "feature/e");
         r.git.lock().unwrap().refuses = Some("/merges");
-        let e = put_on_branch(&git, on, &work, Earlier::UpTo(&own), &paths).await;
+        let e = put_on_branch(&git, &marked, on, &work, Earlier::UpTo(&own), &paths).await;
         assert!(e.unwrap_err().contains("couldn't be merged"));
         assert_eq!((head("feature/e"), made_for_it()), (theirs.clone(), 0));
         r.git.lock().unwrap().refuses = None;
-        let put = put_on_branch(&git, on, &work, Earlier::UpTo(&own), &paths);
+        let put = put_on_branch(&git, &marked, on, &work, Earlier::UpTo(&own), &paths);
         assert_eq!(put.await.unwrap(), Put::Merged(head("feature/e")));
         assert_eq!(made_for_it(), 0);
         {
@@ -1328,7 +1953,7 @@ fn work_is_put_on_a_branch_without_taking_anything_off() {
         // CoderHelm's own too, but not what the round was offered on.
         make("feature/c", &own);
         let on = ("fernway", "shop", "feature/c");
-        let e = put_on_branch(&git, on, &work, Earlier::UpTo(BASE), &paths).await;
+        let e = put_on_branch(&git, &marked, on, &work, Earlier::UpTo(&base), &paths).await;
         assert!(e.unwrap_err().contains("didn't expect"));
         assert_eq!((head("feature/c"), made_for_it()), (own, 0));
 
@@ -1336,7 +1961,7 @@ fn work_is_put_on_a_branch_without_taking_anything_off() {
         // rewritten since: only the new work is in its files.
         make("feature/f", &theirs);
         let on = ("fernway", "shop", "feature/f");
-        let put = put_on_branch(&git, on, &work, Earlier::All, &paths);
+        let put = put_on_branch(&git, &marked, on, &work, Earlier::All, &paths);
         assert_eq!(put.await.unwrap(), Put::InPlace(head("feature/f")));
         assert_eq!(r.git.lock().unwrap().read("feature/f", BANNER), None);
 
@@ -1344,13 +1969,13 @@ fn work_is_put_on_a_branch_without_taking_anything_off() {
         let squash = {
             let mut g = r.git.lock().unwrap();
             let message = "Restyle\n\nCo-authored-by: Sam <sam@fernway.example>";
-            commit(&mut g, BASE, message, &[(HERO, &hero(20))])
+            commit(&mut g, &base, message, &[(HERO, &hero(20))])
         };
         make("feature/g", &squash);
-        let e = git.own_head("fernway", "shop", "feature/g", BASE).await;
+        let e = git.own_head("fernway", "shop", "feature/g", &base).await;
         assert!(e.unwrap_err().to_string().contains("didn't make"));
         make("feature/h", &work);
-        let own = git.own_head("fernway", "shop", "feature/h", BASE).await;
+        let own = git.own_head("fernway", "shop", "feature/h", &base).await;
         assert_eq!(own.unwrap(), work);
         // Nor is it started over, with no pull request to keep it: only what
         // is CoderHelm's own is.
@@ -1389,11 +2014,20 @@ impl Shop {
     /// Ana's machine, on `runner`, sent work that took the fix out and had
     /// checked it: it landed without those files.
     async fn left_out_on(runner: &str) -> Shop {
+        Shop::left_out_after(runner, true).await
+    }
+
+    /// `half`: the machine had sent half of the round before, and went on from
+    /// that.
+    async fn left_out_after(runner: &str, half: bool) -> Shop {
         let r = Shop::left("failed").await;
         replay_local::ready_machine_with(&r.tables(), runner).await;
         r.step(r.retry(Some(ANA))).await;
         let brief = r.brief(1).await;
         let brief = brief.unwrap_or_else(|| panic!("no round to code\n{}", r.story()));
+        if half {
+            r.sends_half(1).await;
+        }
         let found = Some(replay_local::all_passed());
         r.machine_sends_as(&brief, hero(60), spec(NOTE), found)
             .await;
@@ -1426,6 +2060,18 @@ fn the_machine_checks_the_code_that_lands_without_some_of_its_files() {
         assert!(!only.commit.is_empty() && !only.description.is_empty());
         assert_eq!(r.footer(), None, "it landed before anyone checked it");
 
+        // A takeover waits for it, though the run doesn't name that round.
+        use common::local_runs::check_again::Asked;
+        let t = r.tables();
+        let rec = t.run_local(TEAM, &r.run).await.unwrap().unwrap();
+        let waits = t.work(TEAM, ANA, &r.run).await.unwrap().unwrap();
+        assert_eq!((rec.round, waits.round), (1, 2), "{}", r.story());
+        let (now, due) = (chrono::Utc::now().timestamp(), waits.due_at());
+        for (at, asked) in [(now, Asked::Until(due)), (due, Asked::Late)] {
+            let is = t.check_asked(TEAM, &rec, Some(&waits), at).await;
+            assert_eq!(is, Ok(Some(asked)), "{}", r.story());
+        }
+
         let (shade, check) = {
             let g = r.git.lock().unwrap();
             (g.read(BRANCH, HERO).unwrap(), g.read(BRANCH, SPEC).unwrap())
@@ -1436,6 +2082,28 @@ fn the_machine_checks_the_code_that_lands_without_some_of_its_files() {
         assert!(r.footer().is_some(), "the rest is lost\n{}", r.story());
         assert!(!r.says(OTHER_CODE), "the cloud checked it\n{}", r.story());
         assert!(r.brief(3).await.is_none(), "{}", r.story());
+        let rec = t.run_local(TEAM, &r.run).await.unwrap().unwrap();
+        let is = t.check_asked(TEAM, &rec, None, now).await;
+        assert_eq!(is, Ok(None), "it landed\n{}", r.story());
+        r.nothing_is_left().await;
+    });
+}
+
+/// The same when nothing was sent before the finished work.
+#[test]
+fn a_round_that_was_checked_again_leaves_nothing_open() {
+    deep(|| async {
+        let runner = common::local_runs::api::run::CHECK_ONLY_RUNNER;
+        let r = Shop::left_out_after(runner, false).await;
+        let brief = r.brief(2).await.expect("a round to check");
+        let (shade, check) = {
+            let g = r.git.lock().unwrap();
+            (g.read(BRANCH, HERO).unwrap(), g.read(BRANCH, SPEC).unwrap())
+        };
+        let found = Some(replay_local::all_passed());
+        r.machine_sends_as(&brief, shade, check, found).await;
+        assert!(r.footer().is_some(), "{}", r.story());
+        r.nothing_is_left().await;
     });
 }
 
@@ -1454,6 +2122,7 @@ fn the_cloud_checks_it_when_the_machine_went_away() {
             round: 2,
             tick: common::local_runs::Tick::ToCloud {
                 reason: RouteReason::AssigneeOfflineWaited.as_str().into(),
+                epoch: None,
             },
         };
         crate::passes::local_run::tick::run(&r.state, gone)
@@ -1464,12 +2133,49 @@ fn the_cloud_checks_it_when_the_machine_went_away() {
         let Ok(WorkerMessage::LocalLand(m)) = serde_json::from_str(&sent[before]) else {
             panic!("the work wasn't landed\n{}", r.story());
         };
+        // Kept on the run too, so a lost message is no lost work.
+        let kept = r.on_run("local_landing");
+        let kept: LandMessage = serde_json::from_str(kept.as_str().unwrap_or("")).unwrap();
+        assert_eq!(kept, m);
         crate::passes::local_run::land::run(&r.state, m)
             .await
             .unwrap();
         r.still_there("the work the cloud checked");
         assert!(r.footer().is_some(), "the rest is lost\n{}", r.story());
         assert!(r.says("didn't take the new checks"), "{}", r.story());
+        r.nothing_is_left().await;
+    });
+}
+
+/// The person took the run over while their machine was to check the code: it
+/// stays with them, whatever was decided before.
+#[test]
+fn a_takeover_while_the_machine_checks_stays_with_the_person() {
+    deep(|| async {
+        let runner = common::local_runs::api::run::CHECK_ONLY_RUNNER;
+        let r = Shop::left_out_on(runner).await;
+        assert!(r.brief(2).await.is_some(), "{}", r.story());
+        let taken = AttributeValue::S("taken_over".into());
+        let t = r.tables();
+        t.set_run(TEAM, &r.run, &[("local_state", taken)])
+            .await
+            .unwrap();
+        let (sent, epoch) = (r.aws.store.sent().len(), r.on_run("lease_epoch"));
+        let gone = common::local_runs::TickMessage {
+            team_id: TEAM.into(),
+            run_id: r.run.clone(),
+            round: 2,
+            tick: common::local_runs::Tick::ToCloud {
+                reason: RouteReason::AssigneeOfflineWaited.as_str().into(),
+                epoch: None,
+            },
+        };
+        crate::passes::local_run::tick::run(&r.state, gone)
+            .await
+            .unwrap();
+        assert_eq!(r.on_run("local_state"), json!("taken_over"));
+        assert_eq!(r.on_run("lease_epoch"), epoch);
+        assert_eq!(r.aws.store.sent().len(), sent, "{}", r.story());
     });
 }
 
@@ -1489,8 +2195,9 @@ fn a_machine_that_sleeps_in_the_checks_is_not_waited_for() {
         // Its lease ended six minutes ago; the team waits longer.
         let ended = chrono::Utc::now().timestamp() - 360;
         let taken = ended - common::local_runs::api::LEASE_SECS;
+        let starts = r.starts(&brief).await;
         let lease = t
-            .claim_lease(TEAM, &r.run, "device:mbp", 2, brief.kind, taken, &[])
+            .claim_lease(TEAM, &r.run, "device:mbp", 2, brief.kind, taken, &starts)
             .await
             .unwrap()
             .expect("the machine takes the round");
@@ -1510,6 +2217,11 @@ fn a_machine_that_sleeps_in_the_checks_is_not_waited_for() {
             panic!("still waiting for the machine\n{}", r.story());
         };
         assert!(m.cloud.contains("went to sleep"), "{}", m.cloud);
+        crate::passes::local_run::land::run(&r.state, m)
+            .await
+            .unwrap();
+        assert!(r.footer().is_some(), "{}", r.story());
+        r.nothing_is_left().await;
     });
 }
 

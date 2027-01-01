@@ -1,6 +1,8 @@
 //! Desktop notifications: a ticket key and fixed words, never a title, a
 //! question or code (the lock screen may show them). A click opens the
-//! notice's signed-in page; a notification never acts.
+//! notice's signed-in page. The only buttons are on a notification about a
+//! copy the person took over (`crate::window`): they leave a note for the
+//! background service, which checks the run again before it does anything.
 //!
 //! What shows them, first found first:
 //! - macOS: `CoderHelm Notifier.app` (next to the binary, or in the
@@ -367,7 +369,36 @@ pub fn helper_result(text: &str) -> Result<(), String> {
 
 /// [`show`], answering which tool showed it (`helper`, `osascript`, ...).
 pub fn deliver(title: &str, body: &str, link: &str) -> Result<&'static str, String> {
-    if std::env::var("CODERHELM_NOTIFY").as_deref() == Ok("off") {
+    deliver_with(title, body, link, None)
+}
+
+/// The helper's arguments for the buttons of a run's copy: `open` ("Open
+/// Claude") or `again` ("Open again"), each with "Give it back".
+fn buttons(tool: &Tool, run: Option<(&str, &str)>) -> Vec<String> {
+    match (tool, run) {
+        (Tool::Helper(_), Some((kind, run))) => {
+            vec!["--buttons".into(), kind.into(), "--run".into(), run.into()]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// No notification is shown: turned off, or a test with no stand-in for the
+/// notifier.
+pub fn off() -> bool {
+    let set = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+    std::env::var("CODERHELM_NOTIFY").as_deref() == Ok("off")
+        || (!set("CODERHELM_NOTIFIER") && (cfg!(test) || set("CODERHELM_NO_UNIT")))
+}
+
+/// [`deliver`], with buttons for a copy the person took over.
+pub fn deliver_with(
+    title: &str,
+    body: &str,
+    link: &str,
+    run: Option<(&str, &str)>,
+) -> Result<&'static str, String> {
+    if off() {
         return Err("notifications are turned off on this machine".into());
     }
     let t = tool();
@@ -379,6 +410,7 @@ pub fn deliver(title: &str, body: &str, link: &str) -> Result<&'static str, Stri
         let _ = crate::home::private_dir(result.parent().expect("has a folder"));
     }
     let mut c = command(&t, title, body, link, &group, &result);
+    c.args(buttons(&t, run));
     c.stdin(Stdio::null()).stderr(Stdio::null());
     let r = match &t {
         Tool::NotifySend { actions: true } if !link.is_empty() => wait_for_click(c, link),
@@ -538,20 +570,21 @@ pub fn first_run_line(t: &Tool, mac: bool) -> &'static str {
 
 /// Opens a page in the person's browser (signed-in pages only: the
 /// server's links).
-pub fn open(link: &str) {
+pub fn open(link: &str) -> bool {
     if !(link.starts_with("https://") || link.starts_with("http://")) {
-        return;
+        return false;
     }
     let bin = if cfg!(target_os = "macos") {
         "/usr/bin/open"
     } else {
         "xdg-open"
     };
-    let _ = Command::new(bin)
+    Command::new(bin)
         .arg(link)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 /// Puts `text` on the clipboard; false when nothing here can. Over SSH the

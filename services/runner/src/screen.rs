@@ -141,15 +141,52 @@ impl Screen {
             pipe: p[0],
             waker: Waker(Arc::new(AtomicI32::new(p[1]))),
         };
-        s.enter().then_some(s)
+        // What was typed before a question was there isn't its answer.
+        s.take(libc::TCSAFLUSH).then_some(s)
     }
 
     pub fn waker(&self) -> Waker {
         self.waker.clone()
     }
 
-    /// Takes the terminal (again).
+    /// Takes the terminal again after [`Screen::leave`]. Of what was typed
+    /// before the screen was there, only what leaves or moves counts
+    /// ([`still_meant`]).
     pub fn enter(&mut self) -> bool {
+        if !self.take(libc::TCSADRAIN) {
+            return false;
+        }
+        self.typed_before(Duration::from_millis(30));
+        true
+    }
+
+    /// Reads what was typed before the screen was there, and keeps what
+    /// still counts of it. A paste comes in pieces: once there is something,
+    /// it is all there when nothing came for `quiet`. A key held down never
+    /// stops, so this ends by itself after a second or so.
+    fn typed_before(&mut self, quiet: Duration) {
+        let until = Instant::now() + quiet * 40;
+        let mut wait = Duration::ZERO;
+        while Instant::now() < until {
+            match self.ready(wait, false) {
+                Some((true, _)) if self.fill() => wait = quiet,
+                // A resize came in between: look again.
+                None if !STOP.load(Ordering::SeqCst) => {}
+                _ => break,
+            }
+        }
+        self.keys = still_meant(self.keys.make_contiguous());
+    }
+
+    /// The same after a program with keys of its own: what was typed was for
+    /// that one.
+    pub fn enter_anew(&mut self) -> bool {
+        self.keys.clear();
+        self.take(libc::TCSAFLUSH)
+    }
+
+    /// `when`: whether what is typed already is kept or dropped.
+    fn take(&mut self, when: libc::c_int) -> bool {
         // SAFETY: tcgetattr fills a zeroed termios from our terminal;
         // tcsetattr sets a changed copy, `restore` the saved one.
         let mut t: libc::termios = unsafe { std::mem::zeroed() };
@@ -158,7 +195,10 @@ impl Screen {
         }
         *UP.lock().unwrap_or_else(|e| e.into_inner()) = Some((self.fd, t));
         let raw = raw_of(t);
-        unsafe { libc::tcsetattr(self.fd, libc::TCSAFLUSH, &raw) };
+        // A resize in this moment interrupts it: then once more.
+        while unsafe { libc::tcsetattr(self.fd, when, &raw) } != 0
+            && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+        {}
         self.shown.clear();
         self.size = (0, 0);
         self.titled.clear();
@@ -257,11 +297,21 @@ impl Screen {
 
     /// The next byte, waiting a moment for one that belongs to a key.
     fn next(&mut self) -> Option<u8> {
-        if self.keys.is_empty() {
-            match self.ready(Duration::from_millis(60), false) {
+        self.next_within(Duration::from_millis(60))
+    }
+
+    /// The next byte if one comes within `d`, also when the window changes
+    /// its size meanwhile.
+    fn next_within(&mut self, d: Duration) -> Option<u8> {
+        let until = Instant::now() + d;
+        while self.keys.is_empty() {
+            let left = until.saturating_duration_since(Instant::now());
+            match self.ready(left, false) {
                 Some((true, _)) => {
                     self.fill();
+                    break;
                 }
+                None if !STOP.load(Ordering::SeqCst) => {}
                 _ => return None,
             }
         }
@@ -313,6 +363,13 @@ impl Screen {
             return Event::Tick;
         }
         if first == 0x1b {
+            let Some(b) = self.next_within(AFTER_ESC) else {
+                return Event::Key(Key::Esc);
+            };
+            self.keys.push_front(b);
+            if leaves(b) {
+                return Event::Key(Key::Esc);
+            }
             const PASTE: &[u8] = b"[200~";
             let mut got = Vec::new();
             while got.len() < PASTE.len() {
@@ -340,16 +397,19 @@ impl Screen {
     fn pasted(&mut self) -> String {
         const END: &[u8] = b"\x1b[201~";
         let mut out = Vec::new();
-        while let Some(b) = self.next() {
-            out.push(b);
-            if out.ends_with(END) {
-                out.truncate(out.len() - END.len());
-                break;
+        // The last bytes read, also of what is too much to keep.
+        let mut last = VecDeque::new();
+        while let Some(b) = self.next_within(PASTE_PAUSE) {
+            last.push_back(b);
+            if last.len() > END.len() {
+                out.extend(last.pop_front().filter(|_| out.len() < 64 * 1024));
             }
-            if out.len() > 64 * 1024 {
+            if last.iter().eq(END) {
+                last.clear();
                 break;
             }
         }
+        out.extend(last);
         String::from_utf8_lossy(&out).into_owned()
     }
 }
@@ -364,6 +424,61 @@ impl Drop for Screen {
             libc::close(w);
         }
     }
+}
+
+/// How long after Esc the rest of an arrow may take to come, over a slow
+/// line.
+const AFTER_ESC: Duration = Duration::from_millis(120);
+
+/// How long the rest of a paste may take over a slow line. What came after
+/// it would be keys, and some of them stop a run.
+const PASTE_PAUSE: Duration = Duration::from_secs(5);
+
+/// Whether `b` right after Esc is a key of its own, typed fast, and not one
+/// pressed with Alt: a second Esc, q or Ctrl-C.
+fn leaves(b: u8) -> bool {
+    matches!(b, 0x1b | b'q' | 3)
+}
+
+/// What counts of `typed`, which came before the screen it goes to: q,
+/// Ctrl-C, Esc and the arrows. Any other key could start or answer something
+/// the person didn't see yet.
+fn still_meant(typed: &[u8]) -> VecDeque<u8> {
+    let mut out = VecDeque::new();
+    let mut i = 0;
+    while let Some(&b) = typed.get(i) {
+        i += 1;
+        if b != 0x1b {
+            if matches!(b, b'q' | 3) {
+                out.push_back(b);
+            }
+            continue;
+        }
+        match typed.get(i) {
+            // Esc by itself, or the start of an arrow that is still coming.
+            None => out.push_back(b),
+            Some(&n) if leaves(n) => out.push_back(b),
+            Some(b'[' | b'O') => {
+                let from = i + 1;
+                let len = typed[from..].iter().position(|c| (0x40..=0x7e).contains(c));
+                let end = len.map_or(typed.len(), |n| from + n + 1);
+                let code = &typed[from..end];
+                if matches!(code, [b'A'..=b'D']) {
+                    out.extend(&typed[i - 1..end]);
+                }
+                i = end;
+                // A paste goes with all that is in it.
+                if code == b"200~" {
+                    let rest = &typed[i..];
+                    let done = rest.windows(6).position(|w| w == b"\x1b[201~");
+                    i = done.map_or(typed.len(), |n| i + n + 6);
+                }
+            }
+            // A key pressed with Alt.
+            Some(_) => i += 1,
+        }
+    }
+    out
 }
 
 /// What to write to go from one screen to the next: each line that
@@ -394,6 +509,140 @@ mod tests {
         // last row.
         changes(&l(&["a", "b", "c"]), &l(&["a"]), 2, &mut s);
         assert_eq!(s, "\x1b[2;1H\x1b[K");
+    }
+
+    #[test]
+    fn only_leaving_and_moving_count_from_before_the_screen() {
+        let left = |t: &[u8]| Vec::from(still_meant(t));
+        assert_eq!(left(b"xyq"), b"q");
+        assert_eq!(left(b"gt+s\r\n \t\x7f"), b"");
+        assert_eq!(left(b"x\x03"), b"\x03");
+        assert_eq!(left(b"y\x1b"), b"\x1b");
+        assert_eq!(left(b"\x1b[Ax\x1bOB\x1b\x1b[D"), b"\x1b[A\x1bOB\x1b\x1b[D");
+        // Another key's code, one with Alt, and one that isn't whole.
+        assert_eq!(left(b"\x1b[5~\x1b[1;5A\x1b[Hq"), b"q");
+        assert_eq!(left(b"\x1bxy\x1b[1"), b"");
+        // Esc and then another key to leave, typed fast, is none with Alt.
+        assert_eq!(left(b"\x1bqy"), b"\x1bq");
+        assert_eq!(left(b"\x1b\x1b"), b"\x1b\x1b");
+        assert_eq!(left(b"\x1b[200~q\x1b[Aq\x1b[201~q"), b"q");
+        assert_eq!(left(b"\x1b[200~quit"), b"");
+    }
+
+    /// A screen that reads from a pipe, and the end to write to.
+    fn piped() -> (Screen, i32) {
+        let mut p = [-1i32; 2];
+        // SAFETY: fills two descriptors.
+        assert_eq!(unsafe { libc::pipe(p.as_mut_ptr()) }, 0);
+        let s = Screen {
+            fd: p[0],
+            paint: Paint::PLAIN,
+            shown: Vec::new(),
+            size: (0, 0),
+            titled: String::new(),
+            keys: VecDeque::new(),
+            pipe: p[0],
+            waker: Waker(Arc::new(AtomicI32::new(-1))),
+        };
+        (s, p[1])
+    }
+
+    fn send(fd: i32, b: &[u8]) {
+        // SAFETY: writes our bytes to our own pipe.
+        let n = unsafe { libc::write(fd, b.as_ptr() as *const libc::c_void, b.len()) };
+        assert_eq!(n, b.len() as isize);
+    }
+
+    /// The keys in what is typed at once.
+    fn keys(typed: &[u8]) -> Vec<Key> {
+        let (mut s, w) = piped();
+        send(w, typed);
+        let mut out = Vec::new();
+        while let Some(first) = s.next() {
+            match s.key(first) {
+                Event::Key(k) => out.push(k),
+                _ => panic!("no key in {typed:?}"),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn keys_to_leave_typed_fast_each_count() {
+        assert_eq!(keys(b"\x1bq"), [Key::Esc, Key::Char('q')]);
+        assert_eq!(keys(b"\x1b\x1b"), [Key::Esc, Key::Esc]);
+        assert_eq!(keys(b"\x1b\x03"), [Key::Esc, Key::Quit]);
+        assert_eq!(keys(b"\x1b\x1b[D"), [Key::Esc, Key::Left]);
+        // The rest stays as it was.
+        assert_eq!(keys(b"\x1b[A\x1bx"), [Key::Up, Key::Other]);
+    }
+
+    #[test]
+    fn an_arrow_that_comes_in_two_parts_is_an_arrow() {
+        handle(libc::SIGWINCH, on_resize);
+        // SAFETY: names this thread, which outlives the one that signals it.
+        let me = unsafe { libc::pthread_self() } as usize;
+        for resized in [false, true] {
+            // A busy machine can send the rest too late: that try says
+            // nothing.
+            let key = (0..50).find_map(|_| {
+                let (mut s, w) = piped();
+                let from = Instant::now();
+                let rest = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(45));
+                    if resized {
+                        // SAFETY: a signal whose handler does nothing.
+                        unsafe { libc::pthread_kill(me as libc::pthread_t, libc::SIGWINCH) };
+                    }
+                    std::thread::sleep(Duration::from_millis(45));
+                    send(w, b"[A");
+                    from.elapsed()
+                });
+                let key = s.key(0x1b);
+                let took = rest.join().unwrap();
+                (took < AFTER_ESC).then_some(key)
+            });
+            assert!(
+                matches!(key, Some(Event::Key(Key::Up))),
+                "resized: {resized}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_still_comes_before_the_screen_is_read_to_its_end() {
+        handle(libc::SIGWINCH, on_resize);
+        // SAFETY: names this thread, which outlives the one that signals it.
+        let me = unsafe { libc::pthread_self() } as usize;
+        for (parts, left) in [
+            // A paste in pieces is one paste, and nothing in it leaves.
+            (
+                vec![&b"\x1b[200~go"[..], b" and q", b"uit", b" now\x1b[201~"],
+                &b""[..],
+            ),
+            (vec![b"x", b"yq"], b"q"),
+        ] {
+            let (mut s, w) = piped();
+            send(w, parts[0]);
+            let rest: Vec<Vec<u8>> = parts[1..].iter().map(|p| p.to_vec()).collect();
+            let more = std::thread::spawn(move || {
+                for part in rest {
+                    std::thread::sleep(Duration::from_millis(20));
+                    // The window changes its size while the next is awaited.
+                    // SAFETY: a signal whose handler does nothing.
+                    unsafe { libc::pthread_kill(me as libc::pthread_t, libc::SIGWINCH) };
+                    std::thread::sleep(Duration::from_millis(20));
+                    send(w, &part);
+                }
+                // SAFETY: closes our own end: nothing more comes.
+                unsafe { libc::close(w) };
+            });
+            s.typed_before(Duration::from_secs(5));
+            more.join().unwrap();
+            let kept = Vec::from(std::mem::take(&mut s.keys));
+            assert_eq!(s.next(), None, "all of it was read");
+            assert_eq!(kept, left);
+        }
     }
 
     #[test]

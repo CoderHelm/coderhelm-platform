@@ -719,6 +719,14 @@ pub struct State {
     /// because a person or another app took them off, or CoderHelm couldn't
     /// tell who did (`crate::deploy_label::removed_by`).
     pub kept_off: Vec<crate::deploy_label::KeptOff>,
+    /// Checks the repository's own workflow skipped on this head although
+    /// their label is on (`crate::deploy_label::skipped`): they don't run,
+    /// so they are said, never waited for. A person who puts the label on
+    /// again starts them, so the head is read again when something changes.
+    pub skipped: Vec<String>,
+    /// When the wait ends at the latest (RFC 3339), while it is pending:
+    /// its budget, or a grace. Looked at again then, not later.
+    pub due_at: String,
     /// The reading that wrote it ([`READER`]): a "not needed" from an older
     /// one is read again.
     pub reader: u32,

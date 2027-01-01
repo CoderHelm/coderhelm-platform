@@ -2131,7 +2131,9 @@ async fn the_stand_in_fails_a_test_that_uses_what_it_doesnt_support() {
         .expression_attribute_values(":n", aws_sdk_dynamodb::types::AttributeValue::N("1".into()))
         .send()
         .await;
-    let _ = w.state.dynamo.scan().table_name("settings").send().await;
+    // A scan in pages: it only knows a whole table at once.
+    let scan = w.state.dynamo.scan().table_name("settings").limit(1);
+    let _ = scan.send().await;
 }
 
 #[tokio::test]

@@ -591,6 +591,14 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/runs/:run_id/outputs/file",
             get(routes::run_outputs::get_output),
         )
+        .route(
+            "/runs/:run_id/ui-proof/media",
+            get(routes::run_ui_proof::media),
+        )
+        .route(
+            "/runs/:run_id/ui-proof/video",
+            post(routes::run_ui_proof::ask_video),
+        )
         .route("/runs/:run_id/retry", post(routes::api::retry_run))
         .route("/runs/:run_id/answer", post(routes::run_answer::answer_run))
         .route(
@@ -613,6 +621,12 @@ fn build_app(state: Arc<AppState>) -> Router {
             get(routes::preview_access::get)
                 .put(routes::preview_access::put)
                 .delete(routes::preview_access::delete),
+        )
+        .route(
+            "/repos/:owner/:name/expo-proof",
+            get(routes::expo_proof::get)
+                .put(routes::expo_proof::put)
+                .delete(routes::expo_proof::delete),
         )
         .route(
             "/repos/:owner/:name/staging-cms",
@@ -1083,6 +1097,10 @@ fn build_app(state: Arc<AppState>) -> Router {
         .route(
             "/github/release-stale-link",
             post(routes::github::release_stale_link),
+        )
+        .route(
+            "/github/team-choice",
+            get(routes::second_team::show).post(routes::second_team::create),
         )
         .route(
             "/notifications",
@@ -2512,6 +2530,10 @@ fn build_app(state: Arc<AppState>) -> Router {
             post(routes::local_runs::handed::give_back),
         )
         .route(
+            "/runs/:run_id/local/open",
+            post(routes::local_runs::open_here::open),
+        )
+        .route(
             "/pulls/review-brief",
             get(routes::local_runs::session::review_brief),
         )
@@ -2748,12 +2770,17 @@ fn build_app(state: Arc<AppState>) -> Router {
             post(routes::local_runs::runner::finish),
         )
         .route(
+            "/runs/:run_id/sent",
+            post(routes::local_runs::goes_on::sent),
+        )
+        .route(
             "/runs/:run_id/plan",
             post(routes::local_runs::plan_on::plan),
         )
         .route(
             "/runs/:run_id/takeover",
-            post(routes::local_runs::handed::runner_takeover),
+            post(routes::local_runs::handed::runner_takeover)
+                .get(routes::local_runs::handed::runner_whose),
         )
         .route(
             "/runs/:run_id/move",
@@ -2764,6 +2791,7 @@ fn build_app(state: Arc<AppState>) -> Router {
             post(routes::local_runs::handed::handed),
         )
         .route("/team-runs", get(routes::local_runs::steer::team_runs))
+        .route("/runs/:run_id/now", get(routes::local_runs::steer::now))
         .route("/runs/:run_id/say", post(routes::local_runs::steer::say))
         .route(
             "/runs/:run_id/cancel",
@@ -2773,7 +2801,13 @@ fn build_app(state: Arc<AppState>) -> Router {
             "/runs/:run_id/retry",
             post(routes::local_runs::steer::retry),
         )
+        .route(
+            "/runs/:run_id/answer",
+            post(routes::local_runs::steer::answer),
+        )
         .route("/start", post(routes::local_runs::steer::start))
+        .route("/tickets", get(routes::local_runs::tickets::list))
+        .route("/tickets/start", post(routes::local_runs::tickets::start))
         .route(
             "/runs/:run_id/conversation",
             get(routes::local_runs::steer::conversation),

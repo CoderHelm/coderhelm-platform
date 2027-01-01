@@ -510,6 +510,57 @@
         }
       }
     },
+    "/api/runner/runs/{run_id}/sent": {
+      "post": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "The work the machine's claimed round goes on from.",
+        "operationId": "sent",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SentPost"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SentWork"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/runner/runs/{run_id}/plan": {
       "post": {
         "tags": [
@@ -572,6 +623,55 @@
       }
     },
     "/api/runner/runs/{run_id}/takeover": {
+      "get": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "`GET /api/runner/runs/{run_id}/takeover`.",
+        "operationId": "runner_whose",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TakeoverStatus"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
       "post": {
         "tags": [
           "Runner"
@@ -588,6 +688,16 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TakeoverPost"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "description": "",
@@ -817,6 +927,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "now",
+            "in": "query",
+            "description": "`1`: with what each run does now. A program asks this, so it never counts as the person being there.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -826,6 +945,47 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/RunRows"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runner/runs/{run_id}/now": {
+      "get": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "`GET /api/runner/runs/{run_id}/now`: one run in full, for a program that\nfollows it. It only reads, and never counts as the person being there.",
+        "operationId": "now",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
                 }
               }
             }
@@ -909,7 +1069,7 @@
         "tags": [
           "Runner"
         ],
-        "summary": "`POST /api/runner/runs/{run_id}/cancel`: cancels the run, as the button\non its page does and checked the same way. A machine working on it hears\nat its next poll (`runner::renew_held`).",
+        "summary": "`POST /api/runner/runs/{run_id}/cancel`: cancels the run, as the button\non its page does and checked the same way. A machine working on it hears\nat its next poll (`runner::renew_held`). A run that is with the person\nwho asks is let go: it ends, its ticket is free for anyone, and their\ncopy and their branch stay as they are.",
         "operationId": "cancel",
         "parameters": [
           {
@@ -943,6 +1103,16 @@
             }
           },
           "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
             "description": "",
             "content": {
               "application/json": {
@@ -989,6 +1159,87 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/RetryAnswer"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runner/runs/{run_id}/answer": {
+      "post": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "`POST /api/runner/runs/{run_id}/answer`: answers a run's questions, as\nthe run page does and checked the same way.",
+        "operationId": "answer",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AnswerPost"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnswerDone"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
                 }
               }
             }
@@ -1075,6 +1326,109 @@
             }
           },
           "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runner/tickets": {
+      "get": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "`GET /api/runner/tickets`: the person's tickets and the ones nobody has.",
+        "operationId": "list",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Only tickets whose key or title has this, finished ones too",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TicketList"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runner/tickets/start": {
+      "post": {
+        "tags": [
+          "Runner"
+        ],
+        "summary": "`POST /api/runner/tickets/start`: one run of the ticket, with the person\nwho asks from its first moment.",
+        "operationId": "start",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartWithMe"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StartedWithMe"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Somebody has the ticket, or its repository has to be picked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
             "description": "",
             "content": {
               "application/json": {
@@ -1374,6 +1728,17 @@
         ],
         "summary": "The asks waiting on the person, for `coderhelm asks`.",
         "operationId": "machine_asks",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "query",
+            "description": "An ask of the person's: it is in the list when it is over too, with its answer.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "",
@@ -2464,7 +2829,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/RunLocal"
+                  "$ref": "#/components/schemas/RunLocalAnswer"
                 }
               }
             }
@@ -2577,6 +2942,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "begin_again",
+            "in": "query",
+            "description": "Without the work that was sent before. Asked for in these words only:\notherwise a round never begins from nothing while CoderHelm has work\nof it.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -3545,6 +3919,77 @@
           }
         }
       }
+    },
+    "/api/runs/{run_id}/local/open": {
+      "post": {
+        "tags": [
+          "Local runs"
+        ],
+        "summary": "`POST /api/runs/{run_id}/local/open`.",
+        "operationId": "open",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The machine was asked; the run is the person's",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Opening"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -3625,6 +4070,40 @@
           }
         }
       },
+      "AnswerDone": {
+        "type": "object",
+        "description": "The answer to [`AnswerPost`].",
+        "required": [
+          "status",
+          "run_id"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "description": "`continuing`."
+          },
+          "run_id": {
+            "type": "string",
+            "description": "The run that goes on with the answers."
+          }
+        }
+      },
+      "AnswerPost": {
+        "type": "object",
+        "description": "`POST /api/runner/runs/{run_id}/answer`: answers to a run's questions.",
+        "required": [
+          "answers"
+        ],
+        "properties": {
+          "answers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GivenAnswer"
+            },
+            "description": "One for each question answered; one left out or blank stays open."
+          }
+        }
+      },
       "Answered": {
         "type": "object",
         "description": "A question asked earlier in the run, and its answer.",
@@ -3640,6 +4119,15 @@
             "type": "string"
           }
         }
+      },
+      "ApprovedFrom": {
+        "type": "string",
+        "description": "Where a yes came from.",
+        "enum": [
+          "page",
+          "terminal",
+          "claude_code"
+        ]
       },
       "Ask": {
         "type": "object",
@@ -4108,6 +4596,15 @@
           }
         }
       },
+      "CantOpen": {
+        "type": "string",
+        "description": "Why the page can't open Claude on the machine now.",
+        "enum": [
+          "offline",
+          "old_runner",
+          "no_copy"
+        ]
+      },
       "Capability": {
         "type": "string",
         "description": "A switch that lets runs do more. On unless an admin turns it off.",
@@ -4260,6 +4757,10 @@
           "keep_awake": {
             "type": "boolean"
           },
+          "open_window": {
+            "type": "boolean",
+            "description": "The run page's button opens a window with Claude on this machine."
+          },
           "low_priority": {
             "type": "boolean"
           },
@@ -4324,6 +4825,12 @@
             "minimum": 0
           },
           "keep_awake": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "open_window": {
             "type": [
               "boolean",
               "null"
@@ -4503,6 +5010,108 @@
           "owners_ticket": {
             "type": "boolean",
             "description": "The machine's owner is the ticket's assignee and nobody else routed\nit here. Absent (an older server): no."
+          },
+          "sent": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SentBefore",
+                "description": "The round goes on from work a machine sent of it before\n([`crate::goes_on`]), which the machine gets first."
+              }
+            ]
+          }
+        }
+      },
+      "ClaudeHere": {
+        "type": "object",
+        "description": "The run page's \"in Claude Code\" part, for the run's own person only.",
+        "required": [
+          "can_open",
+          "give_back"
+        ],
+        "properties": {
+          "machine": {
+            "type": "string",
+            "description": "The person's machine that has the run, or will keep its copy."
+          },
+          "can_open": {
+            "type": "boolean",
+            "description": "The button works now; otherwise `cant_open` says why."
+          },
+          "cant_open": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CantOpen"
+              }
+            ]
+          },
+          "step": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CopyStep",
+                "description": "How the copy is doing, once the run is with the person."
+              }
+            ]
+          },
+          "why": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NoWindow",
+                "description": "With `not_opened`."
+              }
+            ]
+          },
+          "failed": {
+            "type": "string",
+            "description": "With `not_opened`: the machine has no copy, and why it couldn't get\none, in words for the person."
+          },
+          "no_copy": {
+            "type": "boolean",
+            "description": "The machine looked and has nothing of the run: it can go back right\naway, from its branch as it is."
+          },
+          "back_asked": {
+            "type": "boolean"
+          },
+          "back_failed": {
+            "type": "string",
+            "description": "Why the last \"Give it back\" from the page didn't go through, in words\nfor the person. The run and its work are still theirs."
+          },
+          "back_again": {
+            "type": "boolean",
+            "description": "Trying that again can help."
+          },
+          "give_back": {
+            "$ref": "#/components/schemas/GiveBackWay"
+          },
+          "planning": {
+            "type": "boolean",
+            "description": "It has no plan yet. The page asks before it takes such a run over, and\nsays there when changes can't go back (`no_push`)."
+          },
+          "no_push": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NoPush",
+                "description": "Why it can't go back by its branch, when the server can say."
+              }
+            ]
+          },
+          "waiting": {
+            "type": "boolean",
+            "description": "Somebody wrote to the run since; it takes that up once it goes on."
           }
         }
       },
@@ -4755,6 +5364,32 @@
           }
         }
       },
+      "ContextUse": {
+        "type": "object",
+        "description": "Tokens the agent that works now holds in its context.",
+        "required": [
+          "used"
+        ],
+        "properties": {
+          "used": {
+            "type": "integer",
+            "format": "int64",
+            "description": "In use now.",
+            "example": 84200,
+            "minimum": 0
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The most it can hold. Left out when it isn't known.",
+            "example": 1000000,
+            "minimum": 0
+          }
+        }
+      },
       "Conversation": {
         "type": "object",
         "description": "`GET /api/runner/runs/{run_id}/conversation?after=`.",
@@ -4802,6 +5437,13 @@
               "$ref": "#/components/schemas/Note"
             }
           },
+          "told": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Told"
+            },
+            "description": "What it asked, what it was answered and why it stopped."
+          },
           "cursor": {
             "type": "string",
             "description": "The next `after`."
@@ -4814,6 +5456,67 @@
         "enum": [
           "your_clone",
           "own_copy"
+        ]
+      },
+      "CopyHere": {
+        "type": "object",
+        "description": "One copy the machine keeps for the person.",
+        "required": [
+          "run_id"
+        ],
+        "properties": {
+          "run_id": {
+            "type": "string"
+          },
+          "step": {
+            "$ref": "#/components/schemas/CopyStep"
+          },
+          "why": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NoWindow",
+                "description": "With `not_opened`."
+              }
+            ]
+          },
+          "failed": {
+            "type": "string",
+            "description": "With `not_opened`, for a run with no copy on the machine: why it\ncouldn't get one, in words for the person."
+          },
+          "no_copy": {
+            "type": "string",
+            "description": "The last press ([`OpenAsk::ask`]), while nothing of the run is on this\nmachine's disk and nothing of it is on its way there."
+          },
+          "back_asked": {
+            "type": "boolean",
+            "description": "\"Give it back\" was pressed on the page while Claude was open: the\nanswer is waited for in that window."
+          },
+          "back_failed": {
+            "type": "string",
+            "description": "Why the last \"Give it back\" from the page didn't go through, in words\nfor the person. The run and its work are still theirs."
+          },
+          "back_again": {
+            "type": "boolean",
+            "description": "Trying that again can help."
+          }
+        }
+      },
+      "CopyStep": {
+        "type": "string",
+        "description": "How a copy the person has is doing on its machine.",
+        "enum": [
+          "stopping",
+          "opening",
+          "open",
+          "asking",
+          "sending",
+          "not_opened",
+          "back_pressed",
+          "no_answer",
+          "kept"
         ]
       },
       "DataPolicy": {
@@ -5851,6 +6554,31 @@
           }
         }
       },
+      "GiveBackWay": {
+        "type": "string",
+        "description": "How \"Give it back\" goes for this run.",
+        "enum": [
+          "branch",
+          "older",
+          "not"
+        ]
+      },
+      "GivenAnswer": {
+        "type": "object",
+        "description": "The answer to one [`RunQuestion`].",
+        "required": [
+          "question_id",
+          "answer"
+        ],
+        "properties": {
+          "question_id": {
+            "type": "string"
+          },
+          "answer": {
+            "type": "string"
+          }
+        }
+      },
       "Grant": {
         "type": "object",
         "description": "What the runner follows for one repository: the team's block and the\nperson's choice, the person's numbers clamped to the team's. Sent on\nevery poll (`PersonState::services`); absent when either side is off.",
@@ -5937,6 +6665,10 @@
           "message": {
             "type": "string",
             "description": "One sentence for the person."
+          },
+          "question": {
+            "type": "string",
+            "description": "It was refused to ask the person something, said in `notes`. Giving\nit back again with this in [`HandedPost::answers`] is their yes."
           }
         }
       },
@@ -5945,7 +6677,8 @@
         "description": "What a handed post carries.",
         "enum": [
           "copy",
-          "give_back"
+          "give_back",
+          "stays"
         ]
       },
       "HandedPost": {
@@ -5981,6 +6714,35 @@
               "$ref": "#/components/schemas/UploadCommit"
             },
             "description": "Empty for a give-back with nothing changed: the run goes on from\nits branch as it is."
+          },
+          "pushed": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Pushed",
+                "description": "A give-back whose work is already on the run's branch; `commits` is\nempty then. Only after a takeover answered with `push_to`."
+              }
+            ]
+          },
+          "note": {
+            "type": "string",
+            "description": "What the person says goes on with the run, in their words."
+          },
+          "answers": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The question this give-back answers ([`HandedAnswer::question`]):\nthe person was asked, and it goes on all the same. Empty when nothing\nwas asked. Absent from an older runner, whose next give-back after a\nquestion is the answer."
+          },
+          "from_branch": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether this copy was made from the run's branch. `false`: it is the\none a round worked in. Absent when that isn't known, and from an\nolder runner."
           }
         }
       },
@@ -6755,6 +7517,10 @@
           "awaiting_start": {
             "type": "boolean",
             "description": "Held for the person's yes (Start on the dashboard)."
+          },
+          "work_sent": {
+            "type": "boolean",
+            "description": "It waits to be started again, and only the cloud can go on from the\nwork its machine sent before: a start on the machine is refused with\nwhy, unless it says `begin_again`."
           }
         }
       },
@@ -7410,6 +8176,55 @@
         ],
         "description": "A run's tokens on the person's Claude plan: every round, and their sum."
       },
+      "McpApproval": {
+        "type": "object",
+        "description": "A yes this machine took.",
+        "required": [
+          "server",
+          "repo",
+          "at"
+        ],
+        "properties": {
+          "server": {
+            "type": "string"
+          },
+          "repo": {
+            "type": "string"
+          },
+          "at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Epoch milliseconds."
+          },
+          "from": {
+            "$ref": "#/components/schemas/ApprovedFrom"
+          }
+        }
+      },
+      "McpChange": {
+        "type": "object",
+        "description": "One difference from the last approved one.",
+        "required": [
+          "part",
+          "how"
+        ],
+        "properties": {
+          "part": {
+            "$ref": "#/components/schemas/McpPart"
+          },
+          "how": {
+            "$ref": "#/components/schemas/McpHow"
+          },
+          "name": {
+            "type": "string",
+            "description": "The variable, header or file."
+          },
+          "unseen": {
+            "type": "boolean",
+            "description": "It differs only in what is hidden or cut."
+          }
+        }
+      },
       "McpChoice": {
         "type": "object",
         "description": "The person's choice for one server on one machine. No choice: the\ndefault. One without `repo` turns on only the person's own server or\nconnector of that name, and turns off every server of that name.",
@@ -7433,6 +8248,28 @@
             "description": "What the person was looking at when they turned it on\n([`OwnServer::look`]). Empty when they did on the machine itself."
           }
         }
+      },
+      "McpHow": {
+        "type": "string",
+        "description": "How that part differs.",
+        "enum": [
+          "added",
+          "removed",
+          "changed"
+        ]
+      },
+      "McpPart": {
+        "type": "string",
+        "description": "Which part of a server differs.",
+        "enum": [
+          "command",
+          "arguments",
+          "address",
+          "env",
+          "header",
+          "file",
+          "other"
+        ]
       },
       "McpPick": {
         "type": "object",
@@ -7471,6 +8308,54 @@
           "account"
         ]
       },
+      "McpShown": {
+        "type": "object",
+        "description": "A server that waits for its person's yes ([`crate::own_mcp::OwnServer::shown`]).",
+        "required": [
+          "look",
+          "now"
+        ],
+        "properties": {
+          "look": {
+            "type": "string",
+            "description": "The word a yes to this carries back\n([`crate::own_mcp::McpChoice::look`]). Only the machine knows what\nit stands for, and it works once."
+          },
+          "now": {
+            "$ref": "#/components/schemas/McpView"
+          },
+          "was": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/McpView",
+                "description": "The last one approved, when the machine kept it."
+              }
+            ]
+          },
+          "changes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpChange"
+            }
+          },
+          "more": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many more changes there are than `changes` has.",
+            "minimum": 0
+          },
+          "was_unknown": {
+            "type": "boolean",
+            "description": "One was approved, by a runner that didn't keep what it was."
+          },
+          "other_clone": {
+            "type": "boolean",
+            "description": "Another clone here has it another way; the yes is for this one."
+          }
+        }
+      },
       "McpState": {
         "type": "string",
         "description": "What keeps a server from working in runs just now.",
@@ -7508,6 +8393,60 @@
           "http",
           "sse"
         ]
+      },
+      "McpView": {
+        "type": "object",
+        "description": "One server as it would start.",
+        "properties": {
+          "command": {
+            "type": "string"
+          },
+          "args": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "address": {
+            "type": "string",
+            "description": "A remote server's address."
+          },
+          "env": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Names only."
+          },
+          "headers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Names only."
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The repository's files it names."
+          },
+          "hidden": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many places are [`HIDDEN`].",
+            "minimum": 0
+          },
+          "cut": {
+            "type": "boolean",
+            "description": "Some of it was too long to show."
+          },
+          "downloads": {
+            "type": "boolean",
+            "description": "It starts a program that downloads what it runs (`npx`, `uvx`)."
+          }
+        }
       },
       "Me": {
         "type": "object",
@@ -7764,6 +8703,35 @@
           }
         }
       },
+      "NoPush": {
+        "type": "object",
+        "description": "Why a taken-over run has no branch to give it back by.",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "`planning`, `several_repositories`, `no_ticket`, `no_branch`,\n`other_machine`, `updating` or `unknown`. With the last two, asking\nagain later can answer a branch. A newer server may send others."
+          },
+          "message": {
+            "type": "string",
+            "description": "The same in a sentence, for the person."
+          }
+        }
+      },
+      "NoWindow": {
+        "type": "string",
+        "description": "Why no window came.",
+        "enum": [
+          "locked",
+          "turned_off",
+          "no_windows",
+          "late",
+          "failed"
+        ]
+      },
       "Note": {
         "type": "object",
         "description": "One progress line.",
@@ -7930,6 +8898,30 @@
           }
         }
       },
+      "OpenAsk": {
+        "type": "object",
+        "description": "One press of the button, for the machine that has the copy.",
+        "required": [
+          "run_id"
+        ],
+        "properties": {
+          "run_id": {
+            "type": "string"
+          },
+          "late": {
+            "type": "boolean",
+            "description": "The press is older than [`OPEN_WITHIN_SECS`]: say it, open nothing."
+          },
+          "ask": {
+            "type": "string",
+            "description": "Names this press. A machine that finds no copy says it back\n([`CopyHere::no_copy`])."
+          },
+          "look": {
+            "type": "boolean",
+            "description": "\"Give it back\" was pressed for a run the machine named no copy of:\nonly look for it and say what was found; open nothing."
+          }
+        }
+      },
       "OpenSettingsRequest": {
         "type": "object",
         "description": "`POST /api/local-runs/notifications/open-settings`: asks a Mac to open\nSystem Settings at CoderHelm's notifications. Followed like a desktop\ntest (`GET /api/local-runs/notifications/test/{id}`).",
@@ -7937,6 +8929,23 @@
           "device_id": {
             "type": "string",
             "description": "The Mac ([`MacOff::device_id`]); empty: the person's one Mac with\nnotifications off."
+          }
+        }
+      },
+      "Opening": {
+        "type": "object",
+        "description": "The answer to a press.",
+        "required": [
+          "run_id",
+          "machine"
+        ],
+        "properties": {
+          "run_id": {
+            "type": "string"
+          },
+          "machine": {
+            "type": "string",
+            "description": "The machine Claude opens on."
           }
         }
       },
@@ -7971,6 +8980,13 @@
             "items": {
               "$ref": "#/components/schemas/OwnServer"
             }
+          },
+          "approved": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpApproval"
+            },
+            "description": "The last servers approved on this machine, newest first."
           }
         }
       },
@@ -8055,6 +9071,17 @@
           "look": {
             "type": "string",
             "description": "A repository's server as this listing has it, in a word only the\nmachine can read. A choice made from the listing carries it back\n([`McpChoice::look`])."
+          },
+          "shown": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/McpShown",
+                "description": "A repository's server that waits for the person's yes: what it would\nstart, for them to see first ([`crate::poll::PersonState::shows_mcp`])."
+              }
+            ]
           }
         }
       },
@@ -8321,6 +9348,10 @@
             "type": "boolean",
             "description": "\"Keep this Mac awake while a run is going\" (plugged in only)."
           },
+          "open_window": {
+            "type": "boolean",
+            "description": "\"Open Claude on this Mac from a run's page\": \"Work on it in\nClaude Code\" on the run page opens a terminal window with Claude.\nOff: a notification instead."
+          },
           "low_priority": {
             "type": "boolean",
             "description": "\"Run Claude at lower priority\": runs start a little behind the\nperson's own apps. Off unless they turn it on: runs go at normal\npriority."
@@ -8468,6 +9499,10 @@
             "type": "boolean",
             "description": "Only the machine's owner answers what a run asks. Absent (an older\nserver): not promised, and live systems stay off by default\n([`crate::own_mcp::with_older_server`])."
           },
+          "shows_mcp": {
+            "type": "boolean",
+            "description": "The page shows what a repository's server would start before the\nperson says yes. Absent (an older server): the runner lists one as\nbefore ([`crate::own_mcp::OwnServer::look`])."
+          },
           "mcp_were_on": {
             "type": "array",
             "items": {
@@ -8502,6 +9537,10 @@
           "keep_awake": {
             "type": "boolean",
             "description": "Keep the machine awake while a run goes (on power)."
+          },
+          "open_window": {
+            "type": "boolean",
+            "description": "\"Open Claude on this Mac from a run's page\". Absent (an\nolder server): off, and such a server never asks for one."
           },
           "low_priority": {
             "type": "boolean",
@@ -9047,6 +10086,13 @@
             },
             "description": "Runs whose copy this machine keeps for the person after a takeover\n(`crate::handed`), so the server can say which were given back."
           },
+          "copies": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CopyHere"
+            },
+            "description": "How each of those copies is doing here, for the run page\n(`crate::open_here`). At most ten."
+          },
           "projects": {
             "oneOf": [
               {
@@ -9138,6 +10184,13 @@
               "type": "string"
             },
             "description": "Runs the person gave back on the dashboard whose copy this machine\nkeeps (`crate::handed`): send each copy as a give-back."
+          },
+          "open": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OpenAsk"
+            },
+            "description": "Runs the person pressed \"Work on it in Claude Code\" or \"Open Claude\"\nfor, whose copy this machine keeps. Sent only to a runner that named\n[`crate::open_here::CAN_OPEN_CLAUDE`]."
           },
           "verdict": {
             "oneOf": [
@@ -9525,6 +10578,51 @@
           }
         }
       },
+      "PullChecks": {
+        "type": "object",
+        "description": "How many of a pull request's checks are in each state.",
+        "required": [
+          "passed",
+          "failed",
+          "running",
+          "queued",
+          "waiting",
+          "skipped"
+        ],
+        "properties": {
+          "passed": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "failed": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "running": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "queued": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "waiting": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Held for an approval in GitHub.",
+            "minimum": 0
+          },
+          "skipped": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
       "PullChoice": {
         "type": "string",
         "description": "Where images may come from for a person's runs.",
@@ -9584,6 +10682,29 @@
           "label": {
             "type": "string",
             "description": "What the settings page names it (\"iPhone, Safari\")."
+          }
+        }
+      },
+      "Pushed": {
+        "type": "object",
+        "description": "What the person pushed to the run's branch before giving it back.",
+        "required": [
+          "repo",
+          "branch",
+          "head"
+        ],
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "`owner/name`."
+          },
+          "branch": {
+            "type": "string",
+            "description": "The branch [`TakeoverAnswer::push_to`] named."
+          },
+          "head": {
+            "type": "string",
+            "description": "The full id of the last commit pushed, read back from GitHub."
           }
         }
       },
@@ -10393,6 +11514,10 @@
           },
           "started_at": {
             "type": "string"
+          },
+          "checks": {
+            "type": "boolean",
+            "description": "It only checks what the round before it wrote."
           }
         }
       },
@@ -10541,6 +11666,18 @@
             "type": "string",
             "description": "When the cloud takes over, while waiting for the machine."
           },
+          "work_sent": {
+            "type": "boolean",
+            "description": "It waits to be started again, and only the cloud can go on from the\nwork its machine sent before: a start on the machine is refused with\nwhy, unless it says `begin_again`."
+          },
+          "stays_because": {
+            "type": "string",
+            "description": "Why it waits for its person instead of moving to the cloud, when the\nmachine couldn't go on from the work it sent before."
+          },
+          "stays_until": {
+            "type": "string",
+            "description": "When the cloud can take it again, where a token limit is why."
+          },
           "resets_at": {
             "type": "string",
             "description": "When the person's Claude plan resets, while on a limit."
@@ -10657,6 +11794,17 @@
                 "description": "Team work an admin routed (\"Where work runs\"): its kind, and the\nline \"Team work: Security fix for ..., routed by Alex Kim\"."
               }
             ]
+          },
+          "claude": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ClaudeHere",
+                "description": "\"Work on it in Claude Code\", for the run's own person only."
+              }
+            ]
           }
         }
       },
@@ -10689,6 +11837,104 @@
           },
           "placement": {
             "$ref": "#/components/schemas/Placement"
+          }
+        }
+      },
+      "RunNow": {
+        "type": "object",
+        "description": "What a run does now. A field that isn't known is left out.",
+        "required": [
+          "working",
+          "needs_you",
+          "can"
+        ],
+        "properties": {
+          "working": {
+            "type": "boolean",
+            "description": "Whether something works on it at this moment. False while it waits\nfor a person, its checks, a machine or its turn.",
+            "example": true
+          },
+          "needs_you": {
+            "type": "boolean",
+            "description": "Whether it waits for the person who asks.",
+            "example": false
+          },
+          "now": {
+            "type": "string",
+            "description": "What it does, waits for or came to, in one sentence.",
+            "example": "Editing src/address/postcode.ts"
+          },
+          "now_since": {
+            "type": "string",
+            "description": "Since when `now` is so (RFC 3339).",
+            "example": "2026-12-18T15:04:09Z"
+          },
+          "last_sign_of_life": {
+            "type": "string",
+            "description": "When it was last heard of (RFC 3339).",
+            "example": "2026-12-18T15:04:21Z"
+          },
+          "started_at": {
+            "type": "string",
+            "description": "When the run started (RFC 3339).",
+            "example": "2026-12-18T14:41:02Z"
+          },
+          "phase_since": {
+            "type": "string",
+            "description": "When the step it is in started (RFC 3339).",
+            "example": "2026-12-18T14:52:40Z"
+          },
+          "model": {
+            "type": "string",
+            "description": "The model that works on it now, by its name.",
+            "example": "Opus 5.6"
+          },
+          "effort": {
+            "type": "string",
+            "description": "How hard that model thinks: `low`, `medium`, `high`...",
+            "example": "high"
+          },
+          "context": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ContextUse",
+                "description": "The context of the agent that works on it now."
+              }
+            ]
+          },
+          "tasks_done": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "How many tasks of its plan are done.",
+            "example": 3,
+            "minimum": 0
+          },
+          "tasks_total": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "How many tasks its plan has.",
+            "example": 7,
+            "minimum": 0
+          },
+          "can": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "What the person who asks may do with it now: `say`, `answer`,\n`retry`, `cancel`. What isn't here would be refused. A machine's own\nruns also have `interrupt`, `continue` and `allow` in its commands.",
+            "example": [
+              "say",
+              "cancel"
+            ]
           }
         }
       },
@@ -10777,6 +12023,90 @@
           "can_allow": {
             "type": "boolean",
             "description": "The caller's own machine, held back only because they haven't\nallowed this kind there: they can allow it from the menu (the same\nsettings Your machine saves) and then pick it."
+          }
+        }
+      },
+      "RunPull": {
+        "type": "object",
+        "description": "A pull request of a run.",
+        "required": [
+          "url",
+          "number",
+          "repo",
+          "state"
+        ],
+        "properties": {
+          "url": {
+            "type": "string"
+          },
+          "number": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "repo": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "description": "`open`, `draft`, `merged` or `closed`."
+          },
+          "checks": {
+            "type": "string",
+            "description": "`passed`, `failed` or `running`. Left out when it isn't known."
+          },
+          "check_counts": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PullChecks"
+              }
+            ]
+          },
+          "review": {
+            "type": "string",
+            "description": "`approved`, `changes_requested` or `waiting` (for a person). Left out\nwhen there is no review and none is asked for."
+          }
+        }
+      },
+      "RunQuestion": {
+        "type": "object",
+        "description": "A question a run waits on (`coderhelm show`).",
+        "required": [
+          "id",
+          "question"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Stable within the run: `q1`, `q2`, ..."
+          },
+          "question": {
+            "type": "string"
+          },
+          "why": {
+            "type": "string",
+            "description": "Why it matters: what it blocks. Empty when the run didn't say."
+          },
+          "suggestions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Answers the run found in the code or the data."
+          },
+          "changes": {
+            "type": "string",
+            "description": "How the work differs with the answer."
+          },
+          "checked": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "What the run looked at before it asked."
           }
         }
       },
@@ -10918,6 +12248,49 @@
           "queued": {
             "type": "boolean",
             "description": "Nothing works on it yet: it waits for its turn."
+          },
+          "no_push": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NoPush",
+                "description": "It is being planned, and changes made after a takeover can't be given\nback: why, to say before the takeover."
+              }
+            ]
+          },
+          "takes_back": {
+            "type": "boolean",
+            "description": "It is being planned, and changes made after a takeover can be given\nback. Said, never left to guess: a row without it (from a server that\ncan't take them) means that they may not."
+          },
+          "questions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RunQuestion"
+            },
+            "description": "What it waits for a person to answer, empty when nothing can be\nanswered now."
+          },
+          "waits_since": {
+            "type": "string",
+            "description": "Since when its round waits for one of the person's machines (RFC\n3339). Empty when none waits; an older server never says it."
+          },
+          "place": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Its place among the rounds the machine that asks takes next: 1 is the\nnext one. 0 when it has none there, or an older server doesn't say.",
+            "minimum": 0
+          },
+          "live": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunNow",
+                "description": "What it does now, when `?now=1` asked for it."
+              }
+            ]
           }
         }
       },
@@ -10936,6 +12309,88 @@
           }
         }
       },
+      "RunSpec": {
+        "type": "object",
+        "description": "The plan a run works from.",
+        "required": [
+          "title",
+          "link"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "link": {
+            "type": "string",
+            "description": "Where a person reads it."
+          },
+          "text": {
+            "type": "string",
+            "description": "The plan as it was written, in Markdown."
+          }
+        }
+      },
+      "RunStep": {
+        "type": "object",
+        "description": "A step of a run.",
+        "required": [
+          "title",
+          "state"
+        ],
+        "properties": {
+          "title": {
+            "type": "string",
+            "description": "What the step is, in a sentence."
+          },
+          "state": {
+            "type": "string",
+            "description": "`done`, `now` or `next`."
+          },
+          "at": {
+            "type": "string",
+            "description": "When it started (RFC 3339). Left out for one that comes next, and\nwhen it isn't known."
+          },
+          "command": {
+            "type": "string",
+            "description": "The command it ran. Only for a run on the machine that asks."
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The files it read or changed. Only for a run on the machine that asks."
+          }
+        }
+      },
+      "RunTask": {
+        "type": "object",
+        "description": "A task of a run's plan, in the plan's order.",
+        "required": [
+          "id",
+          "title"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "description": "`done`, `now`, `next` or `stuck`. Left out when it isn't known."
+          },
+          "started_at": {
+            "type": "string",
+            "description": "RFC 3339."
+          },
+          "done_at": {
+            "type": "string",
+            "description": "RFC 3339."
+          }
+        }
+      },
       "RunUsage": {
         "type": "object",
         "description": "`GET /api/runs/{run_id}/local`'s `usage`: the run's tokens in the two\nplaces, never added together.",
@@ -10951,6 +12406,55 @@
           "cloud": {
             "$ref": "#/components/schemas/CloudTokens",
             "description": "In CoderHelm's cloud, on the team's model key."
+          }
+        }
+      },
+      "RunView": {
+        "type": "object",
+        "description": "`GET /api/runner/runs/{run_id}/now`: one run in full.",
+        "required": [
+          "live"
+        ],
+        "properties": {
+          "live": {
+            "$ref": "#/components/schemas/RunNow"
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RunStep"
+            },
+            "description": "What it did, does and does next, oldest first."
+          },
+          "tasks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RunTask"
+            }
+          },
+          "spec": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunSpec"
+              }
+            ]
+          },
+          "pull_requests": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RunPull"
+            },
+            "description": "Its own repository's pull request first."
+          },
+          "expected_end": {
+            "type": "string",
+            "description": "When it is expected to end (RFC 3339), and what that is based on.\nBoth are left out when nothing says it."
+          },
+          "expected_from": {
+            "type": "string"
           }
         }
       },
@@ -11032,6 +12536,10 @@
             "type": "boolean",
             "description": "Only the machine's owner answers what a run asks. Absent (an older\nserver): not promised, and live systems stay off by default\n([`crate::own_mcp::with_older_server`])."
           },
+          "shows_mcp": {
+            "type": "boolean",
+            "description": "The page shows what a repository's server would start before the\nperson says yes. Absent (an older server): the runner lists one as\nbefore ([`crate::own_mcp::OwnServer::look`])."
+          },
           "mcp_were_on": {
             "type": "array",
             "items": {
@@ -11079,6 +12587,18 @@
           },
           "followup_run": {
             "type": "string"
+          },
+          "read": {
+            "type": "boolean",
+            "description": "The run's agent is known to have read it. An older server doesn't\nsay."
+          },
+          "read_at": {
+            "type": "string",
+            "description": "When (RFC 3339), if that is known."
+          },
+          "mine": {
+            "type": "boolean",
+            "description": "The person who asks wrote it."
           }
         }
       },
@@ -11116,6 +12636,18 @@
                 "description": "The message as the run keeps it, while the run works: the machine\nit works on may read it before the server hands it over."
               }
             ]
+          },
+          "id": {
+            "type": "string",
+            "description": "The message's id. Empty from an older server."
+          },
+          "read": {
+            "type": "boolean",
+            "description": "The run's agent is known to have read it."
+          },
+          "read_at": {
+            "type": "string",
+            "description": "When (RFC 3339), if that is known."
           }
         }
       },
@@ -11128,6 +12660,10 @@
         "properties": {
           "text": {
             "type": "string"
+          },
+          "key": {
+            "type": "string",
+            "description": "The sender's own name for the message, at most 64 characters: sent\nagain with the same one, it is kept once."
           }
         }
       },
@@ -11143,6 +12679,63 @@
           },
           "to": {
             "type": "string"
+          }
+        }
+      },
+      "SentBefore": {
+        "type": "object",
+        "description": "Which work it is, in words for a person.",
+        "properties": {
+          "at": {
+            "type": "string",
+            "description": "When it was sent (RFC 3339); empty when an older server took it."
+          },
+          "machine": {
+            "type": "string",
+            "description": "The name of the machine that sent it."
+          }
+        }
+      },
+      "SentPost": {
+        "type": "object",
+        "description": "`POST /api/runner/runs/{run_id}/sent`: the round as it was claimed.",
+        "required": [
+          "round",
+          "epoch"
+        ],
+        "properties": {
+          "round": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "epoch": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "kept_at": {
+            "type": "string",
+            "description": "When the machine last kept changes of the run that were never sent\n(RFC 3339), if it still has any. The round doesn't go on from those."
+          }
+        }
+      },
+      "SentWork": {
+        "type": "object",
+        "description": "The work itself: `commits` on top of `base_sha`, as they were accepted.",
+        "required": [
+          "base_sha",
+          "commits"
+        ],
+        "properties": {
+          "base_sha": {
+            "type": "string"
+          },
+          "commits": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UploadCommit"
+            }
           }
         }
       },
@@ -11828,6 +13421,80 @@
           }
         }
       },
+      "StartWithMe": {
+        "type": "object",
+        "description": "`POST /api/runner/tickets/start`.",
+        "required": [
+          "ticket"
+        ],
+        "properties": {
+          "ticket": {
+            "type": "string",
+            "description": "A ticket key, or a GitHub issue (`owner/name#42` or its address)."
+          },
+          "repo": {
+            "type": "string",
+            "description": "`owner/name`, as the person picked it. Empty: the ticket's own."
+          }
+        }
+      },
+      "StartedWithMe": {
+        "type": "object",
+        "description": "The answer to [`StartWithMe`].",
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "default": ""
+          },
+          "ticket": {
+            "type": "string",
+            "default": ""
+          },
+          "already": {
+            "type": "boolean",
+            "description": "The person had it already: nothing was started. The machine opens\nthe copy it has, or makes one from `brief`.",
+            "default": false
+          },
+          "branch": {
+            "type": "string",
+            "description": "The run's own branch, named when it was started.",
+            "default": ""
+          },
+          "push_to": {
+            "type": "string",
+            "description": "Where the person's work goes before it is given back\n(`TakeoverAnswer::push_to`). Empty: it can't be given back that way.",
+            "default": ""
+          },
+          "brief": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Brief",
+                "description": "What the work starts from."
+              }
+            ],
+            "default": null
+          },
+          "clone": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CloneGrant",
+                "description": "A read-only credential for the run's one repository."
+              }
+            ],
+            "default": null
+          },
+          "message": {
+            "type": "string",
+            "default": ""
+          }
+        }
+      },
       "Stats": {
         "type": "object",
         "required": [
@@ -12462,6 +14129,13 @@
             },
             "description": "Ids now in the session's input."
           },
+          "read": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Ids Claude read: it had them in its session, and then answered or\nused a tool."
+          },
           "replied": {
             "type": "array",
             "items": {
@@ -12504,6 +14178,27 @@
           "base_sha": {
             "type": "string"
           },
+          "round": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The run's round, for [`HandedPost::round`] of a copy made now.",
+            "minimum": 0
+          },
+          "push_to": {
+            "type": "string",
+            "description": "The branch the person's work goes on before a give-back\n([`HandedPost::pushed`]). Empty: this run can't be given back that\nway ([`Self::no_push`] says why), and with changes it stays with the\nperson."
+          },
+          "no_push": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NoPush",
+                "description": "Why `push_to` is empty; absent when it names a branch, and from an\nolder server."
+              }
+            ]
+          },
           "was_writing": {
             "type": "boolean",
             "description": "A round was writing: its machine stops at its next heartbeat."
@@ -12512,8 +14207,66 @@
             "type": "string",
             "description": "The machine that was writing keeps the run's copy for the person."
           },
+          "taken_at": {
+            "type": "string",
+            "description": "Which takeover this is ([`TakeoverStatus::taken_at`])."
+          },
           "message": {
             "type": "string"
+          }
+        }
+      },
+      "TakeoverPost": {
+        "type": "object",
+        "description": "`POST /api/runner/runs/{run_id}/takeover`. Sent without a body it reads\nas this with nothing set.",
+        "properties": {
+          "keeps_copy": {
+            "type": "boolean",
+            "description": "This machine makes a copy for the person when no other keeps one.\nThe run page's give-back then asks this machine for it."
+          },
+          "from_branch": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether that copy is made from the run's branch, because no round\nleft one on this machine. Absent when that can't be told, and from an\nolder runner."
+          }
+        }
+      },
+      "TakeoverStatus": {
+        "type": "object",
+        "description": "`GET /api/runner/runs/{run_id}/takeover`: whose a run is now. Asking\nchanges nothing. A server that has no such route answers 404 or 405.",
+        "required": [
+          "whose",
+          "message"
+        ],
+        "properties": {
+          "whose": {
+            "type": "string",
+            "description": "`yours`: the machine's person has it. `given_back`: they had it, and\nit went on. `someone_else`: another person has it. `ended`: nothing\ngoes on with it. `not_taken`: nobody has it. Read any other word as\nnot yours."
+          },
+          "push_to": {
+            "type": "string",
+            "description": "As [`TakeoverAnswer::push_to`]; only while it is `yours`."
+          },
+          "no_push": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NoPush",
+                "description": "As [`TakeoverAnswer::no_push`]; only while it is `yours`."
+              }
+            ]
+          },
+          "taken_at": {
+            "type": "string",
+            "description": "Which takeover of the person's this is, while it is `yours` or\n`ended`: the same value for as long as it is the same one. Compare\nit only for being equal."
+          },
+          "message": {
+            "type": "string",
+            "description": "One sentence for the person."
           }
         }
       },
@@ -12712,6 +14465,146 @@
           }
         }
       },
+      "TicketList": {
+        "type": "object",
+        "description": "The answer of `GET /api/runner/tickets`.",
+        "properties": {
+          "tickets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TicketRow"
+            },
+            "default": []
+          },
+          "total": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many there are, listed or not.",
+            "default": 0,
+            "minimum": 0
+          },
+          "as_of": {
+            "type": "string",
+            "description": "When the tracker was read (RFC 3339); empty when it wasn't.",
+            "default": ""
+          },
+          "note": {
+            "type": "string",
+            "description": "What is missing from the list and what to do about it, in one\nsentence. Empty when nothing is.",
+            "default": ""
+          },
+          "failed": {
+            "type": "boolean",
+            "description": "The tracker couldn't be read now, so a list kept from before is\nnewer knowledge than this one.",
+            "default": false
+          },
+          "repos": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The repositories the person may start work in, for a ticket whose\nrepository nobody knows.",
+            "default": []
+          }
+        }
+      },
+      "TicketRow": {
+        "type": "object",
+        "description": "One ticket of the list.",
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "`WEB-42`, or `owner/name#42` for a GitHub issue.",
+            "default": ""
+          },
+          "title": {
+            "type": "string",
+            "default": ""
+          },
+          "url": {
+            "type": "string",
+            "description": "The ticket's own page, `https` only; empty when not known.",
+            "default": ""
+          },
+          "repo": {
+            "type": "string",
+            "description": "`owner/name`: where its work goes; empty when nobody knows yet.",
+            "default": ""
+          },
+          "repos": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "It has work in more than one repository (`repo` is empty then).",
+            "default": []
+          },
+          "state": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TicketState"
+              }
+            ],
+            "default": "ready"
+          },
+          "doing": {
+            "type": "string",
+            "description": "What CoderHelm does with it, in a word or two.",
+            "default": ""
+          },
+          "instead": {
+            "type": "string",
+            "description": "CoderHelm's run of it can't be taken over by the person: what they\ncan do instead, in a sentence. Empty when it can.",
+            "default": ""
+          },
+          "who": {
+            "type": "string",
+            "description": "Who has it.",
+            "default": ""
+          },
+          "waits_for": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The unfinished tickets it waits for. The person can start it anyway.",
+            "default": []
+          },
+          "run_id": {
+            "type": "string",
+            "default": ""
+          },
+          "pr_number": {
+            "type": "integer",
+            "format": "int64",
+            "default": 0,
+            "minimum": 0
+          },
+          "pr_url": {
+            "type": "string",
+            "default": ""
+          },
+          "mine": {
+            "type": "boolean",
+            "description": "Assigned to the person; false: nobody has it.",
+            "default": false
+          }
+        }
+      },
+      "TicketState": {
+        "type": "string",
+        "description": "Where a ticket stands.",
+        "enum": [
+          "ready",
+          "with_you",
+          "with_someone",
+          "coder_helm",
+          "needs_answer",
+          "pull_request",
+          "done",
+          "other"
+        ]
+      },
       "Tokens": {
         "type": "object",
         "description": "Tokens by what they were.",
@@ -12744,6 +14637,36 @@
             "format": "int64",
             "description": "All of them.",
             "minimum": 0
+          }
+        }
+      },
+      "Told": {
+        "type": "object",
+        "description": "A question the run asked, an answer it got in CoderHelm, or why it\nstopped.",
+        "required": [
+          "id",
+          "kind",
+          "text"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Stable within the run."
+          },
+          "at": {
+            "type": "string",
+            "description": "RFC 3339, empty when it isn't known."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`question`, `answer` or `error`."
+          },
+          "by_name": {
+            "type": "string",
+            "description": "Who answered."
+          },
+          "text": {
+            "type": "string"
           }
         }
       },

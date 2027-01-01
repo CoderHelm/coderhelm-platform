@@ -145,6 +145,13 @@ impl Conn {
         self.channels.get(channel).map_or("", |c| c.repo.as_str())
     }
 
+    /// When it was connected, in seconds.
+    pub fn made_at(&self) -> Option<i64> {
+        chrono::DateTime::parse_from_rfc3339(&self.connected_at)
+            .ok()
+            .map(|t| t.timestamp())
+    }
+
     fn index_key(&self, platform: Platform) -> Option<String> {
         (!self.app_id.is_empty() && !self.workspace.is_empty())
             .then(|| index_key(platform, &self.app_id, &self.workspace))
@@ -235,7 +242,8 @@ pub struct Thread {
     /// start and a repeated delivery isn't.
     #[serde(default)]
     pub tries: u32,
-    /// The press that last changed the repository, and the run it leaves.
+    /// The press or message that last chose the repository, and the run it
+    /// leaves.
     #[serde(default)]
     pub switched_by: String,
     #[serde(default)]
@@ -627,6 +635,68 @@ pub async fn release_event(
         .await
     {
         tracing::warn!(error = %aws_sdk_dynamodb::error::DisplayErrorContext(&e), "Chat event not given back");
+    }
+}
+
+/// The run the message `key` was first sent to, if it was.
+pub async fn sent_to(
+    dynamo: &aws_sdk_dynamodb::Client,
+    table: &str,
+    team: &str,
+    p: Platform,
+    workspace: &str,
+    key: &str,
+) -> Result<Option<String>, String> {
+    let r = dynamo
+        .get_item()
+        .table_name(table)
+        .key("pk", AttributeValue::S(team.to_string()))
+        .key("sk", AttributeValue::S(sent_sk(p, workspace, key)))
+        .consistent_read(true)
+        .send()
+        .await
+        .map_err(|e| aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string())?;
+    let run = r.item().and_then(|i| i.get("run")?.as_s().ok()).cloned();
+    Ok(run)
+}
+
+fn sent_sk(p: Platform, workspace: &str, key: &str) -> String {
+    seen_sk(p, workspace, &format!("sent:{key}"))
+}
+
+/// Keeps that the message `key` goes to `run`, before it is sent: every
+/// later try goes to the same run, wherever the thread is by then. The run
+/// it goes to, which is another one when an earlier try named one.
+pub async fn send_to(
+    dynamo: &aws_sdk_dynamodb::Client,
+    table: &str,
+    team: &str,
+    p: Platform,
+    workspace: &str,
+    key: &str,
+    run: &str,
+) -> Result<String, String> {
+    let ttl = chrono::Utc::now().timestamp() + SEEN_SECS;
+    let r = dynamo
+        .put_item()
+        .table_name(table)
+        .item("pk", AttributeValue::S(team.to_string()))
+        .item("sk", AttributeValue::S(sent_sk(p, workspace, key)))
+        .item("run", AttributeValue::S(run.to_string()))
+        .item("ttl", AttributeValue::N(ttl.to_string()))
+        .condition_expression("attribute_not_exists(sk)")
+        .send()
+        .await;
+    match r {
+        Ok(_) => Ok(run.to_string()),
+        Err(e)
+            if e.as_service_error()
+                .is_some_and(|x| x.is_conditional_check_failed_exception()) =>
+        {
+            let first = sent_to(dynamo, table, team, p, workspace, key).await?;
+            Ok(first.unwrap_or_else(|| run.to_string()))
+        }
+        Err(e) => Err(aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string()),
     }
 }
 

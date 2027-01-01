@@ -18,12 +18,12 @@ use common::local_runs::route::ONLINE_SECS;
 use common::local_runs::store::{action, Device, RunRecord, Work};
 use runner_api::machines::{
     Executor, FollowAction, FollowRequest, FollowUps, FollowView, PendingFollowUp, PersonSettings,
-    RouteReason, RunLocal,
+    RouteReason,
 };
 use runner_api::policy::{Fallback, FollowThrough, LocalRunsPolicy};
 use runner_api::ErrorCode;
 
-use super::{fail, now, ok, rfc, tables, unavailable, Shared};
+use super::{fail, now, rfc, tables, unavailable, Shared};
 use crate::models::Claims;
 use crate::AppState;
 
@@ -266,7 +266,7 @@ pub async fn for_run(
 /// and their own machine.
 #[utoipa::path(post, path = "/api/runs/{run_id}/local/follow-up", tag = "Local runs",
     params(("run_id" = String, Path)), request_body = FollowRequest,
-    responses((status = 200, body = RunLocal), (status = 403, body = runner_api::ErrorBody), (status = 409, body = runner_api::ErrorBody)))]
+    responses((status = 200, body = super::dash::RunLocalAnswer), (status = 403, body = runner_api::ErrorBody), (status = 409, body = runner_api::ErrorBody)))]
 pub async fn run_follow_up(
     State(state): State<Shared>,
     Extension(claims): Extension<Claims>,
@@ -324,12 +324,13 @@ pub async fn run_follow_up(
                     "No follow-up is waiting for your machine.",
                 );
             };
-            if let Err(e) = super::send_to_cloud(
+            if let Err(e) = super::send_to_cloud_at(
                 &state,
                 &team,
                 &run_id,
                 w.round,
                 RouteReason::OverrideCloud.as_str(),
+                Some(rec.lease.epoch),
             )
             .await
             {
@@ -349,9 +350,8 @@ pub async fn run_follow_up(
                 Err(e) => return unavailable("Team policy not read", e),
             };
             // Bounded by the team's longest hold, as every wait is.
-            let until = now() + i64::from(pol.max_hold_hours) * 3600;
-            w.fallback_at = until;
-            w.hold_until = 0;
+            w.wait_longer(pol.max_hold_hours, now());
+            let until = w.fallback_at;
             if let Err(e) = t.put_work(&w).await {
                 return unavailable("Waiting round not saved", e);
             }
@@ -371,12 +371,13 @@ pub async fn run_follow_up(
                 return unavailable("Run not updated", e);
             }
             if let Some(w) = waiting {
-                if let Err(e) = super::send_to_cloud(
+                if let Err(e) = super::send_to_cloud_at(
                     &state,
                     &team,
                     &run_id,
                     w.round,
                     RouteReason::OverrideCloud.as_str(),
+                    Some(rec.lease.epoch),
                 )
                 .await
                 {
@@ -390,6 +391,30 @@ pub async fn run_follow_up(
             }
         }
         FollowAction::NextOnMyMachine => {
+            // What they switched off stays off: no machine would take it.
+            let settings = match t.settings_of(&team, &person).await {
+                Ok(s) => s,
+                Err(e) => return unavailable("Settings not read", e),
+            };
+            use common::local_runs::route;
+            let closed = match rec.team_kind {
+                Some(_) => route::team_work_closed_by(&settings),
+                None => route::closed_by(&settings, &rec.repo),
+            };
+            if let Some(why) = closed {
+                return fail(
+                    StatusCode::CONFLICT,
+                    ErrorCode::Invalid,
+                    match why {
+                        runner_api::machines::WhereWhy::RepoNotPicked => {
+                            "You didn't pick this repository to run on your machine. Pick it in your settings first."
+                        }
+                        _ => {
+                            "Runs on your machine are switched off or paused. Turn them on in your settings first."
+                        }
+                    },
+                );
+            }
             if let Err(e) = set_choice(RunChoice::LocalOnce).await {
                 return unavailable("Run not updated", e);
             }
@@ -403,10 +428,9 @@ pub async fn run_follow_up(
         &format!("follow-up {:?}", body.action),
     )
     .await;
-    match super::dash::run_view(&state, &claims, &team, &run_id).await {
-        Ok(v) => ok(v),
-        Err(r) => r,
-    }
+    // A run that only ever coded in the cloud takes the choice as well: the
+    // answer is the one its page reads.
+    super::dash::run_answer_response(&state, &claims, &run_id).await
 }
 
 #[cfg(test)]

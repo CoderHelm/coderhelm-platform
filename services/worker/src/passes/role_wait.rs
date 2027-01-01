@@ -234,7 +234,11 @@ async fn go_on(state: &WorkerState, team_id: &str, run_id: &str, item: &Item, w:
         .key("team_id", attr_s(team_id))
         .key("run_id", attr_s(run_id))
         .update_expression("SET #s = :r, status_run_id = :sri, retried_as = :n, updated_at = :t")
-        .condition_expression("#s = :w")
+        .condition_expression(format!(
+            "#s = :w AND {}",
+            common::local_runs::store::NOT_TAKEN
+        ))
+        .expression_attribute_values(":taken", attr_s(common::local_runs::store::TAKEN))
         .expression_attribute_names("#s", "status")
         .run_status(
             ":r",

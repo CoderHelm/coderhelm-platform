@@ -1,8 +1,9 @@
 //! Armed auto-merge gate. Merges a PR only once BOTH keys are present —
 //! CoderHelm's own latest verdict for this head is APPROVE (verified here, not
 //! assumed, and withdrawn when that review is dismissed) and a person approved
-//! (when the repo requires it: on CoderHelm's own PRs, exactly when the
-//! branch's rules need one, `needs_person`) — AND every CI
+//! (on CoderHelm's own PRs always, whatever the settings and the branch's
+//! rules say; on people's when the repo asks for it, `needs_person`) — AND
+//! every CI
 //! check is green. If the repo configures an (operator-set, never hardcoded)
 //! deploy label, it is added once per commit after both keys are in and the
 //! gate waits for that deploy's CI. It NEVER merges on failing, still-running
@@ -101,6 +102,11 @@ pub(crate) struct CheckSummary {
     /// How many checks passed on the ref, CoderHelm's own left out: green
     /// with none of them means no CI has said anything.
     pub passed: usize,
+    /// The ref has a "CoderHelm UI proof" check, whatever it says.
+    pub ui_proof: bool,
+    /// Why the gate waits for that check where there is none, and how to go
+    /// on ([`with_ui_proof`]).
+    pub owes_proof: Option<String>,
 }
 
 impl CheckSummary {
@@ -148,7 +154,10 @@ pub(crate) fn classify_check_runs(runs: &[serde_json::Value]) -> CheckSummary {
             latest.insert(name, r);
         }
     }
-    let mut out = CheckSummary::default();
+    let mut out = CheckSummary {
+        ui_proof: latest.contains_key(common::ui_proof::CHECK_NAME),
+        ..Default::default()
+    };
     for (name, r) in &latest {
         if let Some(ts) = r["started_at"].as_str() {
             if out.latest_start.as_deref().is_none_or(|cur| cur < ts) {
@@ -215,14 +224,17 @@ fn with_quarantine(ci: Ci, gate: &crate::passes::quarantine::Gate) -> Ci {
 
 /// Every check-run and commit status on `sha`. No checks at all is green
 /// (nothing to gate on). An API error is an error — never a green light.
+/// CoderHelm's own UI proof counts also while it waits: its check is only
+/// there then when the repository requires it.
 async fn ci_summary(
     github: &GitHubClient,
     owner: &str,
     repo: &str,
     sha: &str,
 ) -> Result<CheckSummary, BoxError> {
-    let runs = github.list_check_runs_for_ref(owner, repo, sha).await?;
-    let runs = runs["check_runs"].as_array().cloned().unwrap_or_default();
+    let runs = github.list_every_check_run(owner, repo, sha).await?;
+    let runs = runs["check_runs"].as_array().cloned();
+    let runs = runs.ok_or("GitHub's list of checks couldn't be read")?;
     let mut summary = classify_check_runs(&runs);
     // Without the statuses permission the check runs alone decide.
     if let Some(status) = github.commit_statuses(owner, repo, sha).await? {
@@ -231,6 +243,77 @@ async fn ci_summary(
     summary.pending.sort();
     summary.failing.sort();
     Ok(summary)
+}
+
+/// [`ci_summary`], and the UI proof the head still owes.
+async fn ci_with_ui_proof(
+    state: &WorkerState,
+    github: &GitHubClient,
+    team_id: &str,
+    (owner, repo, pr): (&str, &str, u64),
+    sha: &str,
+) -> Result<CheckSummary, BoxError> {
+    let summary = ci_summary(github, owner, repo, sha).await?;
+    with_ui_proof(state, github, team_id, (owner, repo, pr), summary).await
+}
+
+/// A green summary of a head without the "CoderHelm UI proof" check, where
+/// the repository requires that proof: not green, and it says why. Only on
+/// a pull request a run of CoderHelm's follows: no proof is made for any
+/// other, so there is nothing to wait for. The setting is read only then,
+/// once, and the run only where it requires the proof; a failed read is an
+/// error, never a green light.
+async fn with_ui_proof(
+    state: &WorkerState,
+    github: &GitHubClient,
+    team_id: &str,
+    (owner, repo, pr): (&str, &str, u64),
+    summary: CheckSummary,
+) -> Result<CheckSummary, BoxError> {
+    if summary.ui_proof || summary.ci() != Ci::Green {
+        return Ok(summary);
+    }
+    let set = super::ui_proof::setting(state, team_id, &format!("{owner}/{repo}")).await?;
+    if !set.required
+        || super::review_pr::run_by_pr(state, team_id, owner, repo, pr)
+            .await?
+            .is_none()
+    {
+        return Ok(summary);
+    }
+    let can_write = super::ui_proof::may_write_checks(github);
+    Ok(owing_ui_proof(summary, set.required, can_write))
+}
+
+/// Pure: [`with_ui_proof`] once the setting is known. `can_write`: GitHub
+/// lets CoderHelm write checks, as far as is known.
+fn owing_ui_proof(summary: CheckSummary, required: bool, can_write: bool) -> CheckSummary {
+    if !required || summary.ui_proof || summary.ci() != Ci::Green {
+        return summary;
+    }
+    let name = common::ui_proof::CHECK_NAME;
+    let (why, way) = if can_write {
+        (
+            "required, not there yet",
+            "Not merging yet: this repository requires the UI proof, and this commit has no \
+             check for it. CoderHelm writes one, and this goes on by itself once it passes.",
+        )
+    } else {
+        (
+            "required, and CoderHelm may not write checks",
+            "Not merging: this repository requires the UI proof, and the CoderHelm app may not \
+             write checks on GitHub. Give it write access to Checks in the app's settings on \
+             GitHub.",
+        )
+    };
+    CheckSummary {
+        pending: vec![format!("{name} ({why})")],
+        owes_proof: Some(format!(
+            "{way} {}",
+            common::ui_proof::present::TURN_OFF_HERE
+        )),
+        ..summary
+    }
 }
 
 /// Pure: may a green result be trusted yet, given when the deploy labels
@@ -281,6 +364,9 @@ impl Mark {
 #[derive(Debug, Clone)]
 pub(crate) struct GateView {
     pub draft: bool,
+    /// CoderHelm's own pull request, another app's, or a person's with
+    /// commits of CoderHelm's in it.
+    pub by_app: bool,
     pub require_human: bool,
     /// CoderHelm's own latest verdict recorded for this head.
     pub bot_verdict: Option<String>,
@@ -374,34 +460,30 @@ pub(crate) fn review_rules(
 
 /// Pure: whether the merge waits for a person's approval.
 ///
+/// - CoderHelm's own pull request, any other app's, and a person's that
+///   CoderHelm pushed its own code to (`by_app`): always.
+///   No setting and no branch without rules lets code that no person wrote
+///   merge without a person having approved it.
 /// - A person's pull request: when the repo's setting asks for one
-///   (`require_human_approval`), or the branch's rules require reviews.
-/// - CoderHelm's own pull request: exactly when the repo's own rules need
-///   one: GitHub reports required reviews (`reviewDecision` is set), or it
-///   couldn't be read (never guessed as "not required"), or a person asked
-///   for changes. Otherwise it merges on its own approval and green checks,
-///   as the branch's rules allow; GitHub's merge refuses anything they don't.
+///   (`require_human_approval`, on unless a person turned it off), when the
+///   branch's rules require reviews, or when they couldn't be read (never
+///   guessed as "not required").
 pub(crate) fn needs_person(
     setting: bool,
-    own: bool,
+    by_app: bool,
     review_decision: Option<&str>,
     decision_read: bool,
-    changes_requested: bool,
 ) -> bool {
-    let repo_requires = review_decision.is_some() || !decision_read || changes_requested;
-    if own {
-        repo_requires
-    } else {
-        setting || review_decision.is_some()
-    }
+    by_app || setting || review_decision.is_some() || !decision_read
 }
 
 /// Pure: the person key. Nobody's standing request for changes, and either
 /// a person approved this very commit, or a person's approval of an earlier
 /// commit still counts: GitHub's own required-review rule keeps it
 /// (`reviewDecision` is `APPROVED`), or every commit since only brought the
-/// base in. GitHub saying reviews are still required, or changes requested,
-/// is never outvoted.
+/// base in. On an app's pull request only the second counts: commits it
+/// pushed after the approval are code no person has seen. GitHub saying
+/// reviews are still required, or changes requested, is never outvoted.
 pub(crate) fn person_key(v: &GateView) -> bool {
     let a = &v.approvals;
     if !a.blocking_by.is_empty() {
@@ -409,7 +491,7 @@ pub(crate) fn person_key(v: &GateView) -> bool {
     }
     match v.review_decision.as_deref() {
         Some("REVIEW_REQUIRED") | Some("CHANGES_REQUESTED") => false,
-        Some("APPROVED") => !a.approved_by.is_empty(),
+        Some("APPROVED") if !v.by_app => !a.approved_by.is_empty(),
         _ => {
             !a.approved_at_head.is_empty()
                 || (!a.approved_by.is_empty() && v.earlier_approval_holds)
@@ -556,6 +638,11 @@ pub(crate) fn decide_gate(v: &GateView) -> GateDecision {
         (Some(_), _) => lines.extend(holding_lines(&v.bot_holding)),
         (None, _) => lines.push((Mark::Waiting, "Waiting for CoderHelm's review".to_string())),
     }
+    if v.require_human && !human_present && v.approvals.blocking_by.is_empty() {
+        let no = v.approvals.cant_write.iter();
+        let no = no.map(|l| super::review_actions::no_say(l));
+        lines.extend(no.map(|l| (Mark::Waiting, l)));
+    }
     if v.require_human {
         lines.push(if human_present {
             let by = if v.approvals.approved_at_head.is_empty() {
@@ -671,7 +758,7 @@ pub(crate) fn decide_gate(v: &GateView) -> GateDecision {
             GateDecision {
                 state: STATE_WAITING_CI,
                 lines,
-                note: None,
+                note: summary.owes_proof.clone(),
                 action: Action::PollCi,
             }
         }
@@ -838,10 +925,13 @@ fn code_list(names: &[String]) -> String {
     out
 }
 
-/// Pure: the status comment body: one bold line with the overall state, the
-/// checklist, any note, then the commit and branch in small print. No
+/// Pure: the status comment body: one bold line with the overall state,
+/// any note, the checklist, then the commit and branch in small print. No
 /// timestamps, so an unchanged state renders byte-identically and the comment
 /// is not rewritten.
+///
+/// A comment holds a few lines and is cut after them (`common::comment_style`):
+/// the note and what is still open come first.
 pub(crate) fn render_status(
     head: &str,
     base: &str,
@@ -857,11 +947,12 @@ pub(crate) fn render_status(
         ""
     };
     let mut body = format!("{STATUS_MARKER}\n**Auto-merge**{state}\n\n");
-    for (mark, line) in lines {
-        body.push_str(&format!("- {} {line}\n", mark.icon()));
-    }
     if let Some(note) = note {
-        body.push_str(&format!("\n{note}\n"));
+        body.push_str(&format!("{note}\n\n"));
+    }
+    let (done, open): (Vec<_>, Vec<_>) = lines.iter().partition(|(m, _)| *m == Mark::Done);
+    for (mark, line) in open.into_iter().chain(done) {
+        body.push_str(&format!("- {} {line}\n", mark.icon()));
     }
     body.push_str(&format!(
         "{FOOTER_START}Commit {} into {base}. Merges on its own once every item is done.",
@@ -899,6 +990,10 @@ pub(crate) fn render_stopped(
         common::merge_gate::ICON_BLOCKED,
     ];
     let mut body = format!("{STATUS_MARKER}\n**Auto-merge** · stopped\n\n");
+    body.push_str(&format!(
+        "Auto-merge stopped by {who} · re-arm: comment `{}` or [open in CoderHelm]({rearm_url})\n\n",
+        common::merge_gate::RESUME_COMMAND
+    ));
     if same_commit {
         for line in last_body.lines() {
             let t = line.trim();
@@ -912,19 +1007,15 @@ pub(crate) fn render_stopped(
         body.push('\n');
     }
     body.push_str(&format!(
-        "Auto-merge stopped by {who} · re-arm: comment `{}` or [open in CoderHelm]({rearm_url})\n",
-        common::merge_gate::RESUME_COMMAND
-    ));
-    body.push_str(&format!(
         "{FOOTER_START}Commit {} into {base}. Won't merge until someone re-arms it.",
         short(head)
     ));
     body
 }
 
-/// Pure: the last status body with `note` added above the small print (used
+/// Pure: the last status body with `note` added under its first line (used
 /// when the gate pauses, so the checklist of what it was waiting on stays
-/// visible).
+/// visible, and never pushes the note out of a comment that is cut).
 fn with_note(
     last_body: &str,
     head: &str,
@@ -938,7 +1029,8 @@ fn with_note(
     match footer_at {
         Some(i) if last_body.starts_with(STATUS_MARKER) => {
             let (main, footer) = last_body.split_at(i);
-            format!("{}\n\n{note}\n{footer}", main.trim_end())
+            let (title, list) = main.trim_end().split_once("\n\n").unwrap_or((main, ""));
+            format!("{}\n\n{note}\n\n{list}\n{footer}", title.trim_end())
         }
         _ => render_status(head, base, &[], Some(note), stop_url),
     }
@@ -984,6 +1076,12 @@ struct GateRecord {
     last_touched: i64,
     /// The head CoderHelm last added to the base branch's merge queue.
     queue_head: String,
+    /// The head CoderHelm was about to add there: known also when the answer
+    /// couldn't be written down.
+    queue_asked: String,
+    /// Whether this look at the gate found nothing against the merge, so what
+    /// is in the merge queue stays there. Not stored.
+    stays_queued: bool,
     /// When CoderHelm last merged the base into the branch (epoch seconds).
     base_merge_at: Option<i64>,
     /// The last judgment of a moved base (`base_change::judge_base`): the
@@ -1036,6 +1134,8 @@ async fn load_record(state: &WorkerState, msg: &AwaitMergeMessage) -> Result<Gat
         head_sha: text(item, "head_sha"),
         last_touched: common::merge_gate::last_touched(item),
         queue_head: text(item, "queue_head"),
+        queue_asked: text(item, "queue_asked"),
+        stays_queued: false,
         base_merge_at: num(item, "base_merge_at"),
         base_judged: text(item, "base_judged"),
         base_judged_reach: text(item, "base_judged_reach"),
@@ -1385,7 +1485,20 @@ pub async fn run(state: &WorkerState, mut msg: AwaitMergeMessage) -> Result<(), 
         record.armed_at = now;
     }
 
-    match evaluate(state, &github, &msg, &mut record, now).await {
+    let mut found = evaluate(state, &github, &msg, &mut record, now).await;
+    // GitHub merges what is queued whatever the gate says now. Something that
+    // couldn't be read once is looked at a second time first.
+    if !record.stays_queued && (found.is_ok() || msg.error_retries > 0) {
+        match leaves_queue(state, &github, &msg, &mut record).await {
+            Ok(true) => say_left_queue(state, &github, &msg, &mut record).await,
+            Ok(false) => {}
+            Err(e) => {
+                warn!(pr = msg.pr_number, error = %e, "await-merge: could not take it out of the merge queue — will retry");
+                found = found.and(Err(e));
+            }
+        }
+    }
+    match found {
         Ok(Next::Stop) => {}
         Ok(Next::Recheck) => {
             msg.error_retries = 0;
@@ -1455,7 +1568,8 @@ pub(crate) fn wake_on_current_head(pr: &serde_json::Value, head: &str) -> bool {
 }
 
 /// Say on the PR that a person stopped the gate, and keep its state
-/// `stopped` (only while the stop stands and the PR isn't merged).
+/// `stopped` (only while the stop stands and the PR isn't merged). What is in
+/// the merge queue leaves it; when that fails, it is tried again.
 async fn show_stopped(
     state: &WorkerState,
     github: &GitHubClient,
@@ -1490,9 +1604,14 @@ async fn show_stopped(
         }
         warn!(pr = msg.pr_number, error = %e, "await-merge: could not record the stop");
     }
+    let left = leaves_queue(state, github, msg, record).await;
     let who = common::merge_gate::public_name(&stop.by, stop.is_login);
+    let last = match left {
+        Ok(true) => left_queue(&record.status_body, &msg.base_branch),
+        _ => record.status_body.clone(),
+    };
     let body = render_stopped(
-        &record.status_body,
+        &last,
         &msg.head_sha,
         &msg.base_branch,
         &who,
@@ -1502,14 +1621,21 @@ async fn show_stopped(
     let mut unbound = msg.clone();
     unbound.chain_id.clear();
     publish_status(state, github, &unbound, record, &body).await;
+    if let Err(e) = left {
+        warn!(pr = msg.pr_number, error = %e, "await-merge: stopped, but still in the merge queue — retrying");
+        retry_after_error(state, msg, None, &e.to_string()).await;
+    }
 }
 
 /// Right before merging: is this tick's chain still the current one, and
 /// not stopped? A stop moves the record to a new chain, so this catches one
 /// that landed while the gate was reading CI.
 async fn still_armed(state: &WorkerState, msg: &AwaitMergeMessage) -> Result<bool, BoxError> {
-    let r = load_record(state, msg).await?;
-    Ok(tick(&msg.chain_id, &r.chain_id, r.stopped.is_some()) == Tick::Continue)
+    Ok(is_armed(msg, &load_record(state, msg).await?))
+}
+
+fn is_armed(msg: &AwaitMergeMessage, now: &GateRecord) -> bool {
+    tick(&msg.chain_id, &now.chain_id, now.stopped.is_some()) == Tick::Continue
 }
 
 /// Requeue after an error on the shared requeue schedule. Errors never end
@@ -1622,10 +1748,11 @@ async fn evaluate(
 
     if pr["state"].as_str() != Some("open") {
         info!(pr = msg.pr_number, "PR not open — stop await-merge");
+        record.stays_queued = true;
         // Another tick of this gate merged it (two wakes at once), or the
         // merge queue CoderHelm added this head to: the record says merged,
         // never "by hand".
-        let queued = !record.queue_head.is_empty() && record.queue_head == msg.head_sha;
+        let queued = queued_here(record, &msg.head_sha);
         let by_coderhelm = pr["merged"].as_bool() == Some(true)
             && (queued
                 || pr["merged_by"]["login"]
@@ -1677,6 +1804,8 @@ async fn evaluate(
             current = cur_head,
             "head moved — stop await-merge (the review of the new commit re-arms)"
         );
+        // GitHub took the earlier commit out itself.
+        record.stays_queued = true;
         set_state(state, msg, STATE_HEAD_MOVED, cur_head).await;
         if watched && !record.status_body.is_empty() {
             let note = format!(
@@ -1707,6 +1836,7 @@ async fn evaluate(
         owner,
         repo,
         cfg: &cfg,
+        keep: String::new(),
     };
     match super::dead_base::gate(&stack, &pr).await? {
         super::dead_base::Gate::Live => {}
@@ -1762,6 +1892,11 @@ async fn evaluate(
         }
     }
     let approvals = fetch_approvals(github, owner, repo, msg.pr_number, &msg.head_sha).await?;
+    // CoderHelm's own commits on a person's pull request are code no person
+    // wrote, just like its own pull request (`review_actions::lacks_person`).
+    let by_app = msg.self_authored
+        || super::review_actions::by_app(&pr["user"])
+        || super::review_actions::has_own_commit(github, owner, repo, msg.pr_number).await?;
     // GitHub's own required-review rule decides whether an approval of an
     // earlier commit still counts; unreadable, the gate's own rule does.
     let (review_decision, decision_read) = match github
@@ -1775,8 +1910,17 @@ async fn evaluate(
         }
     };
     let earlier_approval_holds = approvals.approved_at_head.is_empty()
-        && review_decision.is_none()
-        && earlier_approval_holds(github, msg, &approvals).await;
+        && (by_app || review_decision.is_none())
+        && !super::review_actions::whose_approval_holds(
+            github,
+            owner,
+            repo,
+            &msg.base_branch,
+            &msg.head_sha,
+            &approvals,
+        )
+        .await
+        .is_empty();
     let requested: Vec<String> = pr["requested_reviewers"]
         .as_array()
         .map(|a| {
@@ -1787,12 +1931,12 @@ async fn evaluate(
         .unwrap_or_default();
     let mut view = GateView {
         draft: pr["draft"].as_bool().unwrap_or(false),
+        by_app,
         require_human: needs_person(
             cfg.require_human_approval,
-            msg.self_authored,
+            by_app,
             review_decision.as_deref(),
             decision_read,
-            !approvals.blocking_by.is_empty(),
         ),
         bot_verdict,
         bot_holding,
@@ -1890,6 +2034,8 @@ async fn evaluate(
             }
             _ => summary,
         };
+        let on = (owner, repo, msg.pr_number);
+        let summary = with_ui_proof(state, github, &msg.team_id, on, summary).await?;
         view.ci = Some(summary);
         decision = decide_gate(&view);
     }
@@ -1903,43 +2049,55 @@ async fn evaluate(
         decision = decide_gate(&view);
     }
 
+    // A follow-up working on (or waiting for) the person's machine: the
+    // status says so, and nothing merges before its round lands. Asked first:
+    // whose work it is takes reading every run of the team.
+    let follow_up = || {
+        let (team, number) = (&msg.team_id, msg.pr_number);
+        super::local_run::fix_route::merge_status_line(state, team, owner, repo, number)
+    };
+    let mut on_a_machine = follow_up().await?;
     // Work written on a person's machine is the person's: it merges only
     // with someone else's approval, their write access and no gate flag
     // (`local_run::merge_rule`).
-    if decision.action == Action::Merge {
-        if let Some(line) = super::local_run::merge_rule::check(
-            state,
-            github,
-            &msg.team_id,
-            owner,
-            repo,
-            msg.pr_number,
-            &view.approvals.approved_by,
-            quarantined.is_some() || view.ci.as_ref().is_some_and(|c| c.passed > 0),
-        )
-        .await
-        {
+    let mut writers = Vec::new();
+    let ci_passed = quarantined.is_some() || view.ci.as_ref().is_some_and(|c| c.passed > 0);
+    if decision.action == Action::Merge && on_a_machine.is_none() {
+        let (said, why) = a_machines_work(state, github, msg, ci_passed).await?;
+        writers = said.writers;
+        if let Some(line) = said.waits {
             decision.action = Action::WaitForPeople;
             decision.state = STATE_WAITING_APPROVAL;
-            decision.lines.push((Mark::Waiting, line));
+            let lines = why.into_iter().chain([line]);
+            decision.lines.extend(lines.map(|l| (Mark::Waiting, l)));
         }
+        // One may have begun while the runs were read.
+        on_a_machine = follow_up().await?;
     }
-    // A follow-up working on (or waiting for) the person's machine: the
-    // status says so, and nothing merges before its round lands.
-    if let Some(line) = super::local_run::fix_route::merge_status_line(
-        state,
-        &msg.team_id,
-        owner,
-        repo,
-        msg.pr_number,
-    )
-    .await
-    {
+    let mut people = false;
+    if let Some(line) = on_a_machine {
         if decision.action == Action::Merge {
             decision.action = Action::WaitForPeople;
         }
+        people = true;
         decision.lines.push((Mark::Waiting, line));
     }
+    people |= decision.action == Action::WaitForPeople;
+    // Its checks run again or failed after it was queued. That alone is the
+    // queue's to judge; a missing approval is not.
+    if !people && decision.action != Action::Merge && queued_here(record, &msg.head_sha) {
+        // `true`: it stays queued also while none of its checks has passed.
+        let (said, why) = a_machines_work(state, github, msg, true).await?;
+        if let Some(line) = said.waits {
+            people = true;
+            let lines = why.into_iter().chain([line]);
+            decision.lines.extend(lines.map(|l| (Mark::Waiting, l)));
+        }
+    }
+    // GitHub would merge what is queued all the same.
+    let left = people && leaves_queue(state, github, msg, record).await?;
+    // `merge` has more to ask first.
+    record.stays_queued = !people && decision.action != Action::Merge;
     // What the gate waits on, for the run page: the first item not done.
     let detail = decision
         .lines
@@ -1948,6 +2106,10 @@ async fn evaluate(
         .or(decision.lines.last())
         .map(|(_, l)| l.clone())
         .unwrap_or_default();
+    if left {
+        let line = left_queue_line(&msg.base_branch);
+        decision.lines.insert(0, (Mark::Waiting, line));
+    }
     let status = render_status(
         &msg.head_sha,
         &msg.base_branch,
@@ -1968,7 +2130,9 @@ async fn evaluate(
             // team channel (`incidents::nt_alerts_channel_alerts_only`).
             let person_gap = view.require_human
                 && !person_key(&view)
-                && (!view.approvals.approved_by.is_empty() || !view.approvals.dismissed.is_empty());
+                && (!view.approvals.approved_by.is_empty()
+                    || !view.approvals.cant_write.is_empty()
+                    || !view.approvals.dismissed.is_empty());
             if watched || person_gap || view.blocked.is_some() {
                 publish_status(state, github, msg, record, &status).await;
             }
@@ -1999,11 +2163,15 @@ async fn evaluate(
             Ok(Next::Stop)
         }
         Action::Merge => {
-            if !still_armed(state, msg).await? {
+            let is = load_record(state, msg).await?;
+            if !is_armed(msg, &is) {
                 info!(
                     pr = msg.pr_number,
                     "await-merge: stopped or re-armed while reading CI — not merging"
                 );
+                // Stopped, it leaves the queue here. A newer arming decides
+                // on the queue itself.
+                record.stays_queued = is.stopped.is_none();
                 return Ok(Next::Stop);
             }
             merge(
@@ -2014,12 +2182,131 @@ async fn evaluate(
                 &cfg,
                 decision.lines,
                 quarantined,
+                &writers,
             )
             .await
         }
     }
 }
 
+/// What the rule for work that a person's machine wrote some of says
+/// (`local_run::merge_rule`), with the approvals as they are now. When it
+/// waits, also why approvals that are there don't count.
+async fn a_machines_work(
+    state: &WorkerState,
+    github: &GitHubClient,
+    msg: &AwaitMergeMessage,
+    ci_passed: bool,
+) -> Result<(super::local_run::merge_rule::Said, Vec<String>), BoxError> {
+    use super::local_run::merge_rule::check;
+    use super::review_actions::{whose_approval_holds, why_not_counted};
+    let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
+    let (base, head) = (&msg.base_branch, &msg.head_sha);
+    let approvals = fetch_approvals(github, owner, repo, msg.pr_number, head).await?;
+    let by = whose_approval_holds(github, owner, repo, base, head, &approvals).await;
+    let on = (owner, repo, msg.pr_number);
+    let team = msg.team_id.as_str();
+    let said = check(state, github, team, on, &by, ci_passed).await?;
+    let mut why = Vec::new();
+    if said.waits.is_some() {
+        let at = (base.as_str(), head.as_str());
+        why = why_not_counted(github, (owner, repo), at, &approvals, &said.writers).await;
+    }
+    Ok((said, why))
+}
+
+/// Whether CoderHelm put this head in the merge queue, or may have.
+fn queued_here(record: &GateRecord, head: &str) -> bool {
+    !head.is_empty() && (record.queue_head == head || record.queue_asked == head)
+}
+
+fn left_queue_line(base: &str) -> String {
+    format!("Taken out of `{base}`'s merge queue until nothing here is open")
+}
+
+/// Pure: the last status body, no longer in the merge queue.
+fn left_queue(last_body: &str, base: &str) -> String {
+    let icon = common::merge_gate::ICON_WAITING;
+    let there = format!("In `{base}`'s merge queue");
+    let out = format!(
+        "- {icon} Taken out of `{base}`'s merge queue: CoderHelm doesn't merge this pull request now"
+    );
+    let lines = last_body.lines().map(|l| match l.contains(&there) {
+        true => out.as_str(),
+        false => l,
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// The status comment says it is in the merge queue: not any more.
+async fn say_left_queue(
+    state: &WorkerState,
+    github: &GitHubClient,
+    msg: &AwaitMergeMessage,
+    record: &mut GateRecord,
+) {
+    let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
+    let asked =
+        super::review_fix::pr_constraints(state, &msg.team_id, owner, repo, msg.pr_number).await;
+    if record.status_body.is_empty() || !asked.is_ok_and(|a| a.may_comment()) {
+        return;
+    }
+    let body = left_queue(&record.status_body, &msg.base_branch);
+    publish_status(state, github, msg, record, &body).await;
+}
+
+/// Takes the pull request out of the merge queue CoderHelm put it in: the gate
+/// doesn't merge it as it is. Whether it was in there. It is added again once
+/// nothing is open.
+async fn leaves_queue(
+    state: &WorkerState,
+    github: &GitHubClient,
+    msg: &AwaitMergeMessage,
+    record: &mut GateRecord,
+) -> Result<bool, BoxError> {
+    if !queued_here(record, &msg.head_sha) {
+        return Ok(false);
+    }
+    let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
+    let pr = github.merge_queue_state(owner, repo, msg.pr_number).await?;
+    let read = common::merge_standing::queue_read(&pr);
+    if read.merged {
+        return Ok(false);
+    }
+    if read.entry.is_some() {
+        let id = pr["id"].as_str().filter(|s| !s.is_empty());
+        let id = id.ok_or("the pull request has no node id")?;
+        github.dequeue_pull_request(id).await?;
+        info!(
+            pr = msg.pr_number,
+            "await-merge: taken out of the merge queue, the gate doesn't merge it now"
+        );
+    }
+    forget_queue(state, msg, record).await?;
+    Ok(read.entry.is_some())
+}
+
+/// CoderHelm has this head in no merge queue.
+async fn forget_queue(
+    state: &WorkerState,
+    msg: &AwaitMergeMessage,
+    record: &mut GateRecord,
+) -> Result<(), BoxError> {
+    state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.settings_table_name)
+        .key("pk", attr_s(&msg.team_id))
+        .key("sk", attr_s(&record_key(msg)))
+        .update_expression("REMOVE queue_head, queue_asked")
+        .send()
+        .await?;
+    record.queue_head.clear();
+    record.queue_asked.clear();
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn merge(
     state: &WorkerState,
     github: &GitHubClient,
@@ -2028,13 +2315,14 @@ async fn merge(
     cfg: &OnApproveConfig,
     mut lines: Vec<(Mark, String)>,
     quarantined: Option<Vec<String>>,
+    writers: &[String],
 ) -> Result<Next, BoxError> {
     let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
     // The person who asked for the work said not to merge it (read from the
     // ticket and the review thread, see `review_fix::constraints`): the gate
     // never merges it, whatever the team's on-approve setting.
     let asked =
-        super::review_fix::pr_constraints(state, &msg.team_id, owner, repo, msg.pr_number).await;
+        super::review_fix::pr_constraints(state, &msg.team_id, owner, repo, msg.pr_number).await?;
     if !asked.may_merge() {
         let reason = format!(
             "The requester asked not to merge this pull request (\"{}\")",
@@ -2069,7 +2357,7 @@ async fn merge(
             "",
             true,
         )
-        .await
+        .await?
         .filter(|r| !r.blocking.is_empty())
         {
             let reason = format!(
@@ -2093,7 +2381,7 @@ async fn merge(
     // Navigator: a deploy rule on this pull request's ticket holds the merge
     // (and the queue entry) until the ticket it goes after is deployed. The
     // gate reads again on the slow timer and on every deploy event's check.
-    if let Some(held) = super::order_gate::merge_hold(state, msg, github).await {
+    if let Some(held) = super::order_gate::merge_hold(state, msg, github).await? {
         info!(pr = msg.pr_number, held = %held, "await-merge: held to deploy order");
         lines.push((Mark::Waiting, held.clone()));
         set_state(
@@ -2113,13 +2401,14 @@ async fn merge(
         publish_status(state, github, msg, record, &body).await;
         return Ok(Next::Recheck);
     }
+    record.stays_queued = true;
     // A base branch with a merge queue: the queue tests the pull request
     // merged with the base and every entry ahead of it, and merges it once
     // those checks pass. CoderHelm adds it to the queue and reads the
     // queue's answer as the proof; it never merges the base into the branch
     // for it, and never calls the merge endpoint.
     if queue_on(github, msg).await? {
-        return through_queue(state, github, msg, record, lines).await;
+        return through_queue(state, github, msg, record, lines, writers).await;
     }
     // One merge attempt per head at a time: two wakes that arrive at once
     // both reach here, and only one asks GitHub to merge. The other reads
@@ -2157,6 +2446,7 @@ async fn merge(
                 &msg.head_sha,
                 &cfg.merge_method,
                 judged.as_deref(),
+                writers,
             )
             .await;
         if let (Ok(MergeOutcome::BaseMoved(base)), None) = (&outcome, &judged) {
@@ -2187,6 +2477,9 @@ async fn merge(
         .await;
     }
     match outcome? {
+        MergeOutcome::NeedsPerson => {
+            waits_for_person(state, github, msg, record, lines, writers).await
+        }
         MergeOutcome::Merged => {
             after_merge(state, github, msg, record, cfg, lines, quarantined).await
         }
@@ -2354,6 +2647,42 @@ async fn queue_on(github: &GitHubClient, msg: &AwaitMergeMessage) -> Result<bool
     }
 }
 
+/// The merge call found no person's approval (it was withdrawn, or the head
+/// is not the one approved): the gate waits for one, like any other wait on
+/// a person. The review event wakes it.
+async fn waits_for_person(
+    state: &WorkerState,
+    github: &GitHubClient,
+    msg: &AwaitMergeMessage,
+    record: &mut GateRecord,
+    mut lines: Vec<(Mark, String)>,
+    writers: &[String],
+) -> Result<Next, BoxError> {
+    warn!(
+        pr = msg.pr_number,
+        "await-merge: no person approved this change, not merging"
+    );
+    record.stays_queued = false;
+    let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
+    let at = (msg.base_branch.as_str(), msg.head_sha.as_str());
+    let mut why = vec![super::review_actions::NO_PERSON.to_string()];
+    if let Ok(a) = fetch_approvals(github, owner, repo, msg.pr_number, at.1).await {
+        let on = (owner, repo);
+        why.extend(super::review_actions::why_not_counted(github, on, at, &a, writers).await);
+    }
+    set_state(state, msg, STATE_WAITING_APPROVAL, &why.join(". ")).await;
+    lines.extend(why.into_iter().map(|l| (Mark::Waiting, l)));
+    let body = render_status(
+        &msg.head_sha,
+        &msg.base_branch,
+        &lines,
+        None,
+        Some(&control_url(state, msg, Control::Stop)),
+    );
+    publish_status(state, github, msg, record, &body).await;
+    Ok(Next::Recheck)
+}
+
 /// The approved, green head on a base branch with a merge queue: added to
 /// the queue once per head, then the queue's answer is the gate's. Merged is
 /// merged; taken out of the queue is the reason the merge is blocked, said
@@ -2365,6 +2694,7 @@ async fn through_queue(
     msg: &AwaitMergeMessage,
     record: &mut GateRecord,
     mut lines: Vec<(Mark, String)>,
+    writers: &[String],
 ) -> Result<Next, BoxError> {
     use common::merge_standing::{queue_read, queue_step, QueueStep};
     let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
@@ -2372,18 +2702,32 @@ async fn through_queue(
     let read = queue_read(&github.merge_queue_state(owner, repo, msg.pr_number).await?);
     let mut step = queue_step(&read, &msg.head_sha, &record.queue_head);
     if step == QueueStep::Enqueue {
-        match github
-            .enqueue_pull_request(owner, repo, msg.pr_number, &msg.head_sha)
-            .await?
-        {
+        record_queue(state, msg, "queue_asked").await?;
+        record.queue_asked = msg.head_sha.clone();
+        let added = github
+            .enqueue_pull_request(owner, repo, msg.pr_number, &msg.head_sha, writers)
+            .await?;
+        // Whoever queues it now is a person.
+        if !matches!(added, MergeOutcome::Queued) {
+            forget_queue(state, msg, record).await?;
+        }
+        match added {
             MergeOutcome::Queued => {
-                record_queue_sent(state, msg).await?;
+                record_queue(state, msg, "queue_head").await?;
                 record.queue_head = msg.head_sha.clone();
                 info!(pr = msg.pr_number, "await-merge: added to the merge queue");
+                // Stopped while it was being added.
+                if !still_armed(state, msg).await? {
+                    record.stays_queued = false;
+                    return Ok(Next::Stop);
+                }
                 step = QueueStep::InQueue {
                     state: "QUEUED".into(),
                     position: None,
                 };
+            }
+            MergeOutcome::NeedsPerson => {
+                return waits_for_person(state, github, msg, record, lines, writers).await
             }
             MergeOutcome::HeadMoved(reason) => {
                 info!(pr = msg.pr_number, reason = %reason, "await-merge: head moved at enqueue time — stopping");
@@ -2414,6 +2758,12 @@ async fn through_queue(
                 return Err(format!("unexpected answer from the merge queue: {other:?}").into())
             }
         }
+    }
+    // It is in there, and that CoderHelm put it there wasn't written down.
+    let in_queue = matches!(step, QueueStep::InQueue { .. });
+    if in_queue && record.queue_asked == msg.head_sha && record.queue_head != msg.head_sha {
+        record_queue(state, msg, "queue_head").await?;
+        record.queue_head = msg.head_sha.clone();
     }
     let line = queue_line(base, &step);
     let (gate_state, next) = match &step {
@@ -2629,6 +2979,9 @@ pub(crate) enum BaseMerge {
         author: String,
         rules: common::own_push::PushRules,
     },
+    /// Others work from the branch, so CoderHelm doesn't update it: the
+    /// whole sentence of why, and who does.
+    Shared(String),
 }
 
 /// How the base may come into a pull request's branch.
@@ -2709,6 +3062,10 @@ pub(crate) fn base_merge_line(base: &str, outcome: &BaseMerge) -> (Mark, String)
             Mark::Blocked,
             common::own_push::author_merges_line(base, author, files, rules),
         ),
+        BaseMerge::Shared(why) => (
+            Mark::Blocked,
+            format!("{why}; the review of that commit starts auto-merge again"),
+        ),
         BaseMerge::CannotPush => (
             Mark::Blocked,
             format!(
@@ -2746,7 +3103,18 @@ async fn keep_current(
         );
         return Ok(Next::Stop);
     }
-    if need == BaseNeed::Conflict
+    let shared = match super::shared_branch::of_pull(state, github, &msg.team_id, pr).await {
+        Ok(()) => None,
+        Err(e) => match e.downcast::<super::shared_branch::SharedBranch>() {
+            Ok(s) => Some(BaseMerge::Shared(s.for_a_person(base))),
+            Err(e) => {
+                release_base_update(state, msg).await;
+                return Err(e);
+            }
+        },
+    };
+    if shared.is_none()
+        && need == BaseNeed::Conflict
         && msg.self_authored
         && claim_conflict_round(state, msg).await
         && super::resume::start_conflict_round(
@@ -2776,8 +3144,14 @@ async fn keep_current(
         publish_status(state, github, msg, record, &body).await;
         return Ok(Next::Stop);
     }
-    let how = read_base_how(github, msg, pr).await;
-    let outcome = match bring_base_in(state, github, msg, pr, &how).await {
+    let brought = match shared {
+        Some(s) => Ok(s),
+        None => {
+            let how = read_base_how(github, msg, pr).await;
+            bring_base_in(state, github, msg, pr, &how).await
+        }
+    };
+    let outcome = match brought {
         Ok(o) => o,
         Err(e) => {
             release_base_update(state, msg).await;
@@ -2831,7 +3205,10 @@ async fn keep_current(
             )
             .await;
         }
-        BaseMerge::Unresolved { .. } | BaseMerge::CannotPush | BaseMerge::AuthorMerges { .. } => {
+        BaseMerge::Unresolved { .. }
+        | BaseMerge::CannotPush
+        | BaseMerge::Shared(_)
+        | BaseMerge::AuthorMerges { .. } => {
             set_state(state, msg, common::merge_gate::STATE_CONFLICT, &line.1).await;
             publish_status(state, github, msg, record, &body).await;
             tell_team(state, msg, pr, TeamNotice::Conflict, &line.1).await;
@@ -3044,16 +3421,22 @@ async fn record_base_merge(state: &WorkerState, msg: &AwaitMergeMessage, sha: &s
     }
 }
 
-/// Records the head CoderHelm added to the merge queue: a later read that
-/// finds it out of the queue, unmerged, is a dequeue.
-async fn record_queue_sent(state: &WorkerState, msg: &AwaitMergeMessage) -> Result<(), BoxError> {
+/// Records the head CoderHelm adds to the merge queue (`queue_asked`) or added
+/// to it (`queue_head`): a later read that finds that one out of the queue,
+/// unmerged, is a dequeue.
+async fn record_queue(
+    state: &WorkerState,
+    msg: &AwaitMergeMessage,
+    field: &str,
+) -> Result<(), BoxError> {
     state
         .dynamo
         .update_item()
         .table_name(&state.config.settings_table_name)
         .key("pk", attr_s(&msg.team_id))
         .key("sk", attr_s(&record_key(msg)))
-        .update_expression("SET queue_head = :h")
+        .update_expression("SET #f = :h")
+        .expression_attribute_names("#f", field)
         .expression_attribute_values(":h", attr_s(&msg.head_sha))
         .send()
         .await?;
@@ -3115,32 +3498,6 @@ async fn claim_conflict_round(state: &WorkerState, msg: &AwaitMergeMessage) -> b
         .send()
         .await
         .is_ok()
-}
-
-/// Whether a person's approval of an earlier commit still covers the PR:
-/// every commit since only brought the base in, so the PR's own change is
-/// the one they approved (the reviewer's comparison). Read only when GitHub
-/// has no required-review rule to say.
-async fn earlier_approval_holds(
-    github: &GitHubClient,
-    msg: &AwaitMergeMessage,
-    approvals: &Approvals,
-) -> bool {
-    let (owner, repo) = (msg.repo_owner.as_str(), msg.repo_name.as_str());
-    let Ok(now) = github
-        .get_diff(owner, repo, &msg.base_branch, &msg.head_sha)
-        .await
-    else {
-        return false;
-    };
-    for (_, commit) in approvals.approved_on.iter().take(3) {
-        if let Ok(then) = github.get_diff(owner, repo, &msg.base_branch, commit).await {
-            if super::review_scope::same_own_change(&then, &now) {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 /// Why GitHub holds a merge with green checks: the branch's rules, whether
@@ -3213,6 +3570,7 @@ async fn declined_blocked_line(
     let bot = bot_verdict_at_head(state, msg).await.ok().flatten();
     let v = GateView {
         draft: false,
+        by_app: false,
         require_human: false,
         bot_verdict: bot.map(|b| b.verdict),
         bot_holding: vec![],
@@ -3724,7 +4082,7 @@ async fn sync_one(
     let head = pr["head"]["sha"].as_str().unwrap_or("").to_string();
     // The checks of the head the gate is bound to: what its CI line speaks of.
     let ci = if !head.is_empty() && head == text(item, "head_sha") {
-        match ci_summary(github, owner, repo, &head).await {
+        match ci_with_ui_proof(state, github, team, (owner, repo, pr_number), &head).await {
             Ok(summary) => Some(summary),
             Err(e) => {
                 warn!(pr = pr_number, error = %e, "Merge gate sweep: could not read CI");
@@ -3913,13 +4271,15 @@ async fn sweep_one(
     // The gate's head moved: the sync read no checks for this head.
     let green = match green {
         Some(g) => g,
-        None => match ci_summary(github, owner, repo, &head).await {
-            Ok(summary) => summary.ci() == Ci::Green,
-            Err(e) => {
-                warn!(pr = pr_number, error = %e, "Merge gate sweep: could not read CI");
-                return false;
+        None => {
+            match ci_with_ui_proof(state, github, team, (owner, repo, pr_number), &head).await {
+                Ok(summary) => summary.ci() == Ci::Green,
+                Err(e) => {
+                    warn!(pr = pr_number, error = %e, "Merge gate sweep: could not read CI");
+                    return false;
+                }
             }
-        },
+        }
     };
     if !common::merge_gate::sweep_wakes(open, verdict.as_deref(), green) {
         return false;
@@ -3952,6 +4312,30 @@ async fn sweep_one(
         wake: common::merge_gate::WAKE_SWEEP.to_string(),
     };
     send(state, &msg, 0, 0).await
+}
+
+/// After a stop: the look that takes the pull request out of the merge queue,
+/// when the gate put it there (`common::merge_gate::look_after_stop`).
+pub(crate) async fn look_after_stop(
+    state: &WorkerState,
+    team_id: &str,
+    (owner, repo, pr): (&str, &str, u64),
+) {
+    let (db, table) = (&state.dynamo, &state.config.settings_table_name);
+    match common::merge_gate::look_after_stop(db, table, team_id, owner, repo, pr).await {
+        Ok(None) => {}
+        Ok(Some(look)) => {
+            if !send(state, &look, 0, 0).await {
+                warn!(
+                    team_id,
+                    pr, "await-merge: stopped, and the look at the merge queue wasn't sent"
+                );
+            }
+        }
+        Err(e) => {
+            warn!(team_id, pr, error = %e, "await-merge: stopped, and its record couldn't be read for the merge queue")
+        }
+    }
 }
 
 /// Enqueue an AwaitMerge tick with `attempts` and an SQS delay.
@@ -4078,6 +4462,56 @@ mod ci_tests {
     }
 
     #[test]
+    fn a_required_ui_proof_that_waits_or_fails_holds_the_merge() {
+        let proof = |status: &str, conclusion: serde_json::Value| {
+            classify_check_runs(&[
+                serde_json::json!({"name": "build", "status": "completed",
+                    "conclusion": "success", "started_at": "2027-01-01T10:00:00Z"}),
+                serde_json::json!({"name": common::ui_proof::CHECK_NAME, "status": status,
+                    "conclusion": conclusion, "started_at": "2027-01-01T10:00:00Z"}),
+            ])
+            .ci()
+        };
+        let name = vec![common::ui_proof::CHECK_NAME.to_string()];
+        let waits = proof("in_progress", serde_json::Value::Null);
+        assert_eq!(waits, Ci::Pending(name.clone()));
+        assert_eq!(proof("completed", "failure".into()), Ci::Failing(name));
+        assert_eq!(proof("completed", "success".into()), Ci::Green);
+        assert_eq!(proof("completed", "neutral".into()), Ci::Green);
+        // None yet where it is required: never green, with the reason and
+        // the way on, whether CoderHelm may write checks or not.
+        let build = |conclusion: &str| {
+            classify_check_runs(&[serde_json::json!({"name": "build", "status": "completed",
+                "conclusion": conclusion, "started_at": "2027-01-01T10:00:00Z"})])
+        };
+        assert!(!build("success").ui_proof);
+        for (can_write, why) in [(true, "not there yet"), (false, "may not write checks")] {
+            let owes = owing_ui_proof(build("success"), true, can_write);
+            let Ci::Pending(names) = owes.ci() else {
+                panic!("{:?}", owes.ci());
+            };
+            assert!(names[0].starts_with(common::ui_proof::CHECK_NAME));
+            assert!(names[0].contains(why), "{names:?}");
+            assert!(owes.owes_proof.unwrap().contains("**Required to merge**"));
+            // Not required, or held for another reason: as it was.
+            let free = owing_ui_proof(build("success"), false, can_write);
+            assert_eq!(free, build("success"));
+            let red = owing_ui_proof(build("failure"), true, can_write);
+            assert_eq!(red, build("failure"));
+        }
+        // The gate reads the checks with the proof that still waits.
+        let code = include_str!("await_merge.rs");
+        // Nothing is owed on a pull request no run follows, and a run that
+        // can't be read is an error.
+        let owes = &code[code.find("async fn with_ui_proof(").unwrap()..];
+        let owes = &owes[..owes.find("\n}\n").unwrap()];
+        assert!(owes.contains("run_by_pr(state, team_id, owner, repo, pr)"));
+        assert!(!owes.contains("lookup_run_by_pr"));
+        let read = &code[code.find("async fn ci_summary(").unwrap()..];
+        assert!(read[..400].contains("list_every_check_run("));
+    }
+
+    #[test]
     fn real_failure_is_reported() {
         let runs = vec![cr("Lint", "completed", "failure", "2026-08-11T10:00:00Z")];
         assert_eq!(classify_check_runs(&runs).failing, vec!["Lint".to_string()]);
@@ -4142,6 +4576,7 @@ mod ci_tests {
     fn view() -> GateView {
         GateView {
             draft: false,
+            by_app: false,
             require_human: true,
             bot_verdict: Some("APPROVE".into()),
             bot_holding: vec![],
@@ -4259,9 +4694,8 @@ mod ci_tests {
             .lines
             .iter()
             .any(|(m, l)| *m == Mark::Waiting && l.contains("on an earlier commit")));
-        // A repo that turned off requiring a person merges on CoderHelm's
-        // approval and green CI alone; so does CoderHelm's own PR where the
-        // branch requires no review (`needs_person`).
+        // A repo that turned off requiring a person merges people's pull
+        // requests on CoderHelm's approval and green CI alone.
         let mut no_human = view();
         no_human.require_human = false;
         no_human.approvals = Approvals::default();
@@ -4272,27 +4706,28 @@ mod ci_tests {
     }
 
     #[test]
-    fn own_pull_requests_wait_for_a_person_only_when_the_repo_needs_one() {
-        // Own PR, branch requires no review, nobody asked for changes: no wait.
-        assert!(!needs_person(true, true, None, true, false));
-        // The branch requires reviews (any decision GitHub reports): wait.
-        for d in ["REVIEW_REQUIRED", "APPROVED", "CHANGES_REQUESTED"] {
-            assert!(needs_person(false, true, Some(d), true, false), "{d}");
+    fn an_apps_pull_request_always_waits_for_a_person() {
+        // No setting, no branch without rules and no read lets it through.
+        for setting in [false, true] {
+            for d in [
+                None,
+                Some("REVIEW_REQUIRED"),
+                Some("APPROVED"),
+                Some("CHANGES_REQUESTED"),
+            ] {
+                for read in [false, true] {
+                    assert!(
+                        needs_person(setting, true, d, read),
+                        "{setting} {d:?} {read}"
+                    );
+                }
+            }
         }
-        // Unreadable is never taken as "not required".
-        assert!(needs_person(false, true, None, false, false));
-        // A person's standing request for changes always holds.
-        assert!(needs_person(false, true, None, true, true));
-        // A person's PR keeps the repo's setting.
-        assert!(needs_person(true, false, None, true, false));
-        assert!(!needs_person(false, false, None, true, false));
-        assert!(needs_person(
-            false,
-            false,
-            Some("REVIEW_REQUIRED"),
-            true,
-            false
-        ));
+        // A person's PR keeps the repo's setting, and the branch's rules.
+        assert!(needs_person(true, false, None, true));
+        assert!(!needs_person(false, false, None, true));
+        assert!(needs_person(false, false, Some("REVIEW_REQUIRED"), true));
+        assert!(needs_person(false, false, None, false));
     }
 
     #[test]
@@ -4473,6 +4908,12 @@ mod ci_tests {
         let d = decide_gate(&v);
         assert_eq!(d.action, Action::PollCi);
         assert_eq!(d.state, STATE_WAITING_CI);
+        assert_eq!(d.note, None);
+        // A required UI proof that isn't there: the same wait, said why.
+        v.ci = Some(owing_ui_proof(CheckSummary::default(), true, true));
+        let d = decide_gate(&v);
+        assert_eq!((d.action, d.state), (Action::PollCi, STATE_WAITING_CI));
+        assert!(d.note.unwrap().contains("requires the UI proof"));
         v.ci = Some(CheckSummary {
             failing: vec!["E2E".into()],
             ..Default::default()
@@ -4524,11 +4965,32 @@ mod ci_tests {
         assert_eq!(
             read,
             vec![
-                ("done", "CoderHelm approved".to_string()),
                 ("blocked", "CI failing: build".to_string()),
                 ("waiting", "Waiting for a person's approval".to_string()),
+                ("done", "CoderHelm approved".to_string()),
             ]
         );
+    }
+
+    /// However much is done, the comment as it is posted says what is open,
+    /// who stopped the gate and why it paused.
+    #[test]
+    fn a_cut_comment_says_what_matters() {
+        let done = ["CoderHelm approved", "Approved by @a-reviewer", "CI green"];
+        let mut lines: Vec<_> = done.map(|l| (Mark::Done, l.to_string())).into();
+        lines.push((Mark::Waiting, "In `main`'s merge queue".to_string()));
+        let posted = |body: &str| common::comment_style::render(body, true);
+        let last = render_status("abc1234", "main", &lines, None, None);
+        assert!(posted(&last).contains("merge queue"), "{last}");
+        let noted = render_status("abc1234", "main", &lines, Some("Not merging."), None);
+        assert!(posted(&noted).contains("Not merging."), "{noted}");
+        let paused = with_note(&last, "abc1234", "main", "Paused.", None);
+        assert!(posted(&paused).contains("Paused."), "{paused}");
+        assert!(posted(&paused).contains("merge queue"), "{paused}");
+        let stopped = render_stopped(&last, "abc1234", "main", "@a-reviewer", "https://x/r");
+        let said = posted(&stopped);
+        assert!(said.contains("stopped by @a-reviewer"), "{said}");
+        assert!(said.contains("merge queue"), "{said}");
     }
 
     #[test]

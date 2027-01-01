@@ -1,5 +1,5 @@
 use axum::extract::Query;
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::{extract::State, http::StatusCode, Extension, Json};
 use common::run_ending::EndWrite;
 use serde_json::{json, Value};
@@ -435,6 +435,26 @@ pub async fn list_teams(
         (vec![], vec![])
     };
 
+    // A team they made with another GitHub login is found by their email.
+    let mut team_ids = team_ids;
+    let email = super::auth::normalize_email(&claims.email);
+    if email.contains('@') {
+        let theirs = format!("EMAIL#{email}");
+        for i in super::auth::query_all(&state, "gsi2", "gsi2pk", &theirs).await {
+            let field = |k: &str| i.get(k).and_then(|v| v.as_s().ok()).map_or("", |v| v);
+            let team = field("pk").to_string();
+            let active = matches!(field("status"), "" | "active");
+            if active && field("sk") == claims.sub && !team_ids.contains(&team) {
+                team_ids.push(team);
+            }
+        }
+    }
+    // The team this session is on is always listed: the index above can lag a
+    // team made a moment ago.
+    if !team_ids.contains(&claims.team_id) {
+        team_ids.push(claims.team_id.clone());
+    }
+
     // Load org name + status for each team
     let mut teams: Vec<Value> = Vec::new();
     for tid in &team_ids {
@@ -495,6 +515,8 @@ pub async fn switch_team(
         .table_name(&state.config.users_table_name)
         .key("pk", attr_s(target_team))
         .key("sk", attr_s(&claims.sub))
+        // A team made a moment ago is there to switch to.
+        .consistent_read(true)
         .send()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
@@ -1614,6 +1636,9 @@ pub struct Run {
     /// each. Answer them with `POST /api/runs/{run_id}/answer`. Empty when
     /// it asked nothing it can take answers for here.
     pub questions: Vec<RunQuestion>,
+    /// Why its questions can't be answered now: somebody took the run over.
+    #[schema(example = json!(null))]
+    pub questions_closed: Option<String>,
     /// The comment with the questions on the ticket or issue, when known.
     #[schema(example = "https://github.com/acme/web/issues/42#issuecomment-2210")]
     pub questions_url: Option<String>,
@@ -1674,7 +1699,7 @@ pub struct Run {
     #[schema(example = json!(null))]
     pub preview: Option<RunPreview>,
     /// The UI proof of the pull request's head: each criterion's scenario
-    /// on the head and the base, its frames, video, GIF and trace, and
+    /// on the head and the base, its frames, video and trace, and
     /// what wasn't verified and why. Null before one ran.
     #[schema(example = json!(null))]
     pub ui_proof: Option<super::run_ui_proof::RunUiProof>,
@@ -1698,6 +1723,10 @@ pub struct Run {
     /// Where the run's plan is written (CoderHelm's cloud or the
     /// assignee's own machine), and why.
     pub plan_where: super::local_runs::plan_on::PlanWhere,
+    /// What the run does now: whether it works, since when, with which model,
+    /// and what you may do with it. What isn't known is left out. Null where
+    /// a run is read without asking for it.
+    pub now: Option<runner_api::run_now::RunNow>,
 }
 
 /// The public values a run's code generator was missing, as the API shows them.
@@ -2334,6 +2363,7 @@ pub async fn get_run(
         run.pr_review = review;
         run.pr_review_comments = asks;
     }
+    run.now = Some(super::local_runs::steer::now_of(&state, &claims, item).await);
     Ok(Json(run))
 }
 
@@ -2523,6 +2553,9 @@ pub(crate) fn run_of(
                     .collect()
             })
             .unwrap_or_default(),
+        questions_closed: asked
+            .as_ref()
+            .and_then(|_| super::run_answer::person_has(item)),
         questions_url: asked.and_then(|a| a.comment_url),
         answers: run_answers(item)
             .into_iter()
@@ -2550,6 +2583,7 @@ pub(crate) fn run_of(
         pr_review_comments: None,
         models,
         plan_where,
+        now: None,
     }
 }
 
@@ -2840,9 +2874,11 @@ pub(crate) async fn read_run_openspec(
 
     // Worker writes openspec under a repo-scoped prefix; fall back to the
     // legacy ticket-only prefix for runs that predate the scoping.
-    let repo_scoped = item
-        .get("repo")
-        .and_then(|v| v.as_s().ok())
+    // A plan across repositories is one, under the repository it was made in.
+    let home = super::run_now::across(&item).map(|p| p.plan_repo);
+    let repo_scoped = home
+        .as_ref()
+        .or_else(|| item.get("repo").and_then(|v| v.as_s().ok()))
         .and_then(|r| r.split_once('/'))
         .map(|(owner, name)| {
             format!(
@@ -2858,31 +2894,31 @@ pub(crate) async fn read_run_openspec(
     );
     let prefixes: Vec<String> = repo_scoped.into_iter().chain([legacy]).collect();
 
-    let mut files = serde_json::Map::new();
-    for name in &["proposal.md", "design.md", "tasks.md", "spec.md"] {
-        let mut found = false;
-        for prefix in &prefixes {
-            if found {
-                break;
-            }
-            let key = format!("{prefix}/{name}");
-            if let Ok(output) = state
-                .s3
-                .get_object()
-                .bucket(&state.config.bucket_name)
-                .key(&key)
-                .send()
-                .await
-            {
-                if let Ok(bytes) = output.body.collect().await {
-                    if let Ok(text) = String::from_utf8(bytes.to_vec()) {
-                        files.insert(name.replace(".md", ""), Value::String(text));
-                        found = true;
-                    }
+    let read = |name: &'static str| {
+        let prefixes = &prefixes;
+        async move {
+            for prefix in prefixes {
+                let object = state
+                    .s3
+                    .get_object()
+                    .bucket(&state.config.bucket_name)
+                    .key(format!("{prefix}/{name}"))
+                    .send()
+                    .await;
+                let Ok(object) = object else { continue };
+                let Ok(bytes) = object.body.collect().await else {
+                    continue;
+                };
+                if let Ok(text) = String::from_utf8(bytes.to_vec()) {
+                    return Some((name.replace(".md", ""), Value::String(text)));
                 }
             }
+            None
         }
-    }
+    };
+    let all = ["proposal.md", "design.md", "tasks.md", "spec.md"].map(read);
+    let found = futures::future::join_all(all).await;
+    let files: serde_json::Map<String, Value> = found.into_iter().flatten().collect();
 
     Ok((files, item))
 }
@@ -2906,6 +2942,66 @@ pub(crate) const RETRIED_FROM: [&str; 7] = [
     "cancelled",
     "closed",
 ];
+
+/// Why Retry or Start over started nothing, with a sentence for the person
+/// who pressed it.
+#[derive(Debug)]
+pub struct NotStarted {
+    pub status: StatusCode,
+    pub why: Option<String>,
+    /// The run of the ticket to go to instead.
+    pub run_id: Option<String>,
+}
+
+impl NotStarted {
+    fn because(why: impl Into<String>) -> NotStarted {
+        NotStarted {
+            status: StatusCode::CONFLICT,
+            why: Some(why.into()),
+            run_id: None,
+        }
+    }
+
+    fn see(self, run_id: String) -> NotStarted {
+        NotStarted {
+            run_id: Some(run_id),
+            ..self
+        }
+    }
+}
+
+impl From<StatusCode> for NotStarted {
+    fn from(status: StatusCode) -> NotStarted {
+        match status {
+            // A write that only holds while the run is as it was read.
+            StatusCode::CONFLICT => NotStarted::because(
+                "This run just changed. Refresh the page to see where it is now.",
+            ),
+            _ => NotStarted {
+                status,
+                why: None,
+                run_id: None,
+            },
+        }
+    }
+}
+
+impl IntoResponse for NotStarted {
+    fn into_response(self) -> Response {
+        let Some(why) = self.why else {
+            return self.status.into_response();
+        };
+        let code = match self.status {
+            StatusCode::BAD_GATEWAY => "github_unread",
+            _ => "conflict",
+        };
+        let mut body = json!({ "error": why, "code": code });
+        if let Some(run_id) = self.run_id {
+            body["run_id"] = json!(run_id);
+        }
+        (self.status, Json(body)).into_response()
+    }
+}
 
 /// POST /api/runs/:run_id/retry — re-enqueue a failed run to the ticket queue.
 #[utoipa::path(
@@ -2935,6 +3031,7 @@ pub(crate) const RETRIED_FROM: [&str; 7] = [
         (status = 200, description = "The ticket is queued again (`retrying`), or the unfinished round is resumed on the same run (`resuming`).", body = RunActionResult,
             example = json!({ "status": "retrying" })),
         (status = 400, description = "The run is not in a state that can be retried.", body = crate::openapi::ErrorBody),
+        (status = 409, description = "Somebody has this run or another run of its ticket. `error` says who, and `run_id` is that other run.", body = crate::openapi::ErrorBody),
         (status = 404, description = "No run with this id in the team.", body = crate::openapi::ErrorBody),
     ),
     security(("api_key" = ["runs"])),
@@ -2944,14 +3041,14 @@ pub async fn retry_run(
     Extension(claims): Extension<Claims>,
     axum::extract::Path(run_id): axum::extract::Path<String>,
     axum::extract::Query(retry_q): axum::extract::Query<RetryWhere>,
-) -> Result<Json<RunActionResult>, StatusCode> {
+) -> Result<Json<RunActionResult>, NotStarted> {
     claims.require_role(1)?; // member+
                              // Block if token limit exceeded
     if super::github_webhook::check_run_budget(&state, &claims.team_id)
         .await
         .is_some()
     {
-        return Err(StatusCode::TOO_MANY_REQUESTS);
+        return Err(StatusCode::TOO_MANY_REQUESTS.into());
     }
 
     // Fetch the failed run
@@ -2970,11 +3067,51 @@ pub async fn retry_run(
 
     let item = result.item().ok_or(StatusCode::NOT_FOUND)?;
 
+    // Its person has it: a new run beside them would leave their work out.
+    if let Some(why) = super::run_answer::person_has(item) {
+        return Err(NotStarted::because(why));
+    }
+
     let status = item
         .get("status")
         .and_then(|v| v.as_s().ok())
         .map(|s| s.as_str())
         .unwrap_or("");
+    // The person's machine finished the round and its work never reached the
+    // branch: Retry lands that work on the same run, and nothing is done over.
+    if let Some(landing) = landing_to_retry(item, status) {
+        retry_landing(&state, &claims, &run_id, item, landing).await?;
+        common::decision_log::on_run_acted(
+            &state.dynamo,
+            &state.config.settings_table_name,
+            &claims.team_id,
+            &run_id,
+            common::decision_log::Outcome::Retried,
+        )
+        .await;
+        return Ok(Json(RunActionResult {
+            status: "resuming".into(),
+        }));
+    }
+    // It ended because nobody did what it waited for: the same run goes on,
+    // with the work its machine sent.
+    if waited_too_long(item, status)? {
+        if let Some((theirs, why)) = beside(&state, &claims, &run_id, item).await? {
+            return Err(NotStarted::because(why).see(theirs));
+        }
+        retry_wait(&state, &claims, &run_id, item).await?;
+        common::decision_log::on_run_acted(
+            &state.dynamo,
+            &state.config.settings_table_name,
+            &claims.team_id,
+            &run_id,
+            common::decision_log::Outcome::Retried,
+        )
+        .await;
+        return Ok(Json(RunActionResult {
+            status: "resuming".into(),
+        }));
+    }
     // The run's pull request is open and its last fix round didn't finish:
     // resume that round on the same run instead of starting the ticket over.
     if let Some(inc) = common::run_round::Incomplete::from_item(item) {
@@ -3019,7 +3156,13 @@ pub async fn retry_run(
         }));
     }
     if !RETRIED_FROM.contains(&status) {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into());
+    }
+
+    // Nor beside another run of the ticket that a person has, or that works
+    // or waits.
+    if let Some((theirs, why)) = beside(&state, &claims, &run_id, item).await? {
+        return Err(NotStarted::because(why).see(theirs));
     }
 
     // A security fix run whose pull request is gone (a person closed it,
@@ -3035,13 +3178,12 @@ pub async fn retry_run(
     if let Some(event) =
         super::security::retry_event(&state, &claims.team_id, ticket_id, &claims.email).await
     {
-        super::security::queue_retry(&state, event)
-            .await
-            .map_err(|_| {
-                error!(run_id, "Failed to enqueue the security retry");
-                StatusCode::INTERNAL_SERVER_ERROR
-            })?;
-        mark_retried(&state, &claims.team_id, &run_id).await;
+        mark_retried(&state, &claims.team_id, &run_id, status).await?;
+        if super::security::queue_retry(&state, event).await.is_err() {
+            error!(run_id, "Failed to enqueue the security retry");
+            unmark_retried(&state, &claims.team_id, &run_id, status).await;
+            return Err(StatusCode::INTERNAL_SERVER_ERROR.into());
+        }
         info!(
             run_id,
             ticket_id, "Security fix run retried as a new request for its findings"
@@ -3087,8 +3229,7 @@ pub async fn retry_run(
     ) {
         ticket.resume_from = Some(run_id.clone());
     }
-    // Dashboard retry: force-delete existing lock so re-enqueue always succeeds
-    delete_ticket_lock(&state, &claims.team_id, &ticket.ticket_id).await;
+    let ticket_id = ticket.ticket_id.clone();
     let message = WorkerMessage::Ticket(ticket);
 
     let body = serde_json::to_string(&message).map_err(|e| {
@@ -3096,19 +3237,23 @@ pub async fn retry_run(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
-    state
+    // Marked before anything is sent: two presses queue one run, and a run
+    // somebody took over meanwhile stays theirs.
+    mark_retried(&state, &claims.team_id, &run_id, status).await?;
+    // Dashboard retry: force-delete existing lock so re-enqueue always succeeds
+    delete_ticket_lock(&state, &claims.team_id, &ticket_id).await;
+    let sent = state
         .sqs
         .send_message()
         .queue_url(&state.config.ticket_queue_url)
         .message_body(&body)
         .send()
-        .await
-        .map_err(|e| {
-            error!("Failed to enqueue retry: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-
-    mark_retried(&state, &claims.team_id, &run_id).await;
+        .await;
+    if let Err(e) = sent {
+        error!("Failed to enqueue retry: {e}");
+        unmark_retried(&state, &claims.team_id, &run_id, status).await;
+        return Err(StatusCode::INTERNAL_SERVER_ERROR.into());
+    }
 
     info!(run_id, "Run retried — dispatched to SQS");
     // A retry as it was says the stop wasn't needed (the outcome log).
@@ -3126,6 +3271,241 @@ pub async fn retry_run(
     }))
 }
 
+/// The ticket's other run that Retry of `item` names instead of starting
+/// anything ([`super::trigger_gate::other_run_of`]).
+pub(crate) async fn beside(
+    state: &AppState,
+    claims: &Claims,
+    run_id: &str,
+    item: &run_search::Item,
+) -> Result<Option<(String, String)>, StatusCode> {
+    super::trigger_gate::other_run_of(state, &claims.team_id, item)
+        .await
+        .map_err(|e| {
+            error!(run_id, error = %e, "Retry: the ticket's runs weren't read");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
+}
+
+/// Whether Retry goes on with this run because it ended while it waited for
+/// somebody. Not once it moved on (another run took its place, the cloud has
+/// it, or the round on its pull request was done since), and a round on a pull
+/// request that is closed has nowhere to go.
+fn waited_too_long(item: &run_search::Item, status: &str) -> Result<bool, NotStarted> {
+    use common::local_runs::api::machines::Executor;
+    use common::run_status::{COMPLETED, FAILED};
+    let rec = common::local_runs::store::RunRecord::from_item(item);
+    let unfinished = match status {
+        FAILED => true,
+        COMPLETED => common::run_round::Incomplete::from_item(item).is_some(),
+        _ => false,
+    };
+    if rec.wait_ended.is_empty() || rec.executor != Executor::Local || !unfinished {
+        return Ok(false);
+    }
+    let over = item.get("pr_outcome").and_then(|v| v.as_s().ok());
+    match over.filter(|o| !o.is_empty()) {
+        None => Ok(true),
+        Some(how) => Err(NotStarted::because(format!(
+            "This run's pull request was {how}, so what it waited for is over. Start over begins the ticket again."
+        ))),
+    }
+}
+
+/// Puts a run back that ended because nobody did what it waited for: held
+/// files are asked about again, and an interrupted round goes on in the cloud
+/// from the work its machine sent. The write finds the run as it was read, so
+/// two presses do it once.
+async fn retry_wait(
+    state: &AppState,
+    claims: &Claims,
+    run_id: &str,
+    item: &run_search::Item,
+) -> Result<(), StatusCode> {
+    use common::local_runs::api::machines::{LocalState, RouteReason};
+    use common::local_runs::store::{RunRecord, NOT_TAKEN, TAKEN};
+    let rec = RunRecord::from_item(item);
+    state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(&claims.team_id))
+        .key("run_id", attr_s(run_id))
+        .condition_expression(format!(
+            "#s = :from AND attribute_exists(local_wait_ended) \
+             AND (attribute_not_exists(pr_outcome) OR pr_outcome = :open) AND {NOT_TAKEN}"
+        ))
+        .update_expression(
+            "SET #s = :s, status_run_id = :sri, updated_at = :t \
+             REMOVE error_message, failed_pass, local_wait_ended, #inc",
+        )
+        .expression_attribute_names("#s", "status")
+        .expression_attribute_names("#inc", common::run_round::INCOMPLETE_FIELD)
+        .expression_attribute_values(":taken", attr_s(TAKEN))
+        .expression_attribute_values(":open", attr_s(""))
+        .expression_attribute_values(":from", attr_s(&rec.status))
+        .expression_attribute_values(":s", attr_s("running"))
+        .expression_attribute_values(
+            ":sri",
+            common::run_ending::working(common::run_ending::Working::Running, run_id).sri_attr(),
+        )
+        .expression_attribute_values(":t", attr_s(&chrono::Utc::now().to_rfc3339()))
+        .send()
+        .await
+        .map_err(|e| {
+            if common::run_fail::is_condition_failed(&e) {
+                StatusCode::CONFLICT
+            } else {
+                error!("Failed to put a run back that waited: {e}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        })?;
+    if rec.state == Some(LocalState::HeldFiles) {
+        return Ok(());
+    }
+    let why = RouteReason::OverrideCloud.as_str();
+    let (team, epoch) = (&claims.team_id, Some(rec.lease.epoch));
+    super::local_runs::send_to_cloud_at(state, team, run_id, rec.round, why, epoch)
+        .await
+        .map_err(|e| {
+            // It waits again, with the cloud's button on its page.
+            error!(run_id, error = %e, "Retry: the move to the cloud wasn't queued");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
+}
+
+/// The finished work of a machine's round that never landed, on a run that
+/// ended before it did.
+fn landing_to_retry(
+    item: &run_search::Item,
+    status: &str,
+) -> Option<common::local_runs::LandMessage> {
+    let rec = common::local_runs::store::RunRecord::from_item(item);
+    // A fix round lands on a run that is done otherwise, or that waits for
+    // a person.
+    use common::run_status::{COMPLETED, FAILED, NEEDS_INPUT};
+    let ended = [FAILED, COMPLETED, NEEDS_INPUT].contains(&status);
+    let theirs = rec.state == Some(common::local_runs::api::machines::LocalState::TakenOver);
+    // On its way to its branch, or to the cloud with the run.
+    let moving = rec.executor == common::local_runs::api::machines::Executor::Cloud;
+    let landing = rec.landing.clone()?;
+    let ours = moving || common::local_runs::landing::of_this_round(&rec, &landing);
+    (ended && ours && !theirs).then_some(landing)
+}
+
+/// Whether Retry would take the run `item`, as far as the run itself says
+/// ([`beside`] looks at the ticket's other runs): the cases of [`retry_run`],
+/// in its order.
+pub(crate) fn may_retry(item: &run_search::Item) -> bool {
+    let text = |k: &str| {
+        let v = item.get(k).and_then(|v| v.as_s().ok());
+        v.map(String::as_str).unwrap_or_default()
+    };
+    let status = text("status");
+    let pr = item.get("pr_number").and_then(|v| v.as_n().ok());
+    let pr = pr.and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
+    if super::run_answer::person_has(item).is_some() {
+        return false;
+    }
+    if landing_to_retry(item, status).is_some() {
+        return true;
+    }
+    match waited_too_long(item, status) {
+        Ok(false) => {}
+        // Its pull request is over: refused.
+        Err(_) => return false,
+        Ok(true) => return true,
+    }
+    let resumes = common::run_round::Incomplete::from_item(item)
+        .is_some_and(|inc| common::run_round::may_resume_kept(status, pr, &inc));
+    let ending = item
+        .get(common::run_ending::FIELD_ENDING)
+        .and_then(|v| v.as_m().ok())
+        .and_then(|m| m.get("reason"))
+        .and_then(|v| v.as_s().ok())
+        .map(String::as_str)
+        .unwrap_or("");
+    resumes
+        || common::run_round::may_retry_red_ci(status, pr, ending)
+        || RETRIED_FROM.contains(&status)
+}
+
+/// Puts the run back to work and sends its landing again. The write finds the
+/// run and its landing as they were read, so two presses land it once.
+async fn retry_landing(
+    state: &AppState,
+    claims: &Claims,
+    run_id: &str,
+    item: &run_search::Item,
+    landing: common::local_runs::LandMessage,
+) -> Result<(), StatusCode> {
+    let now = chrono::Utc::now();
+    let kept = |k: &str| item.get(k).cloned().unwrap_or_else(|| attr_s(""));
+    state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(&claims.team_id))
+        .key("run_id", attr_s(run_id))
+        .condition_expression("#s = :from AND local_landing = :landing AND lease_epoch = :epoch")
+        .expression_attribute_values(
+            ":epoch",
+            item.get("lease_epoch")
+                .cloned()
+                .unwrap_or_else(|| AttributeValue::N("0".into())),
+        )
+        .update_expression(
+            "SET #s = :s, status_run_id = :sri, updated_at = :t, local_state = :checking, \
+             local_landing_sends = :zero, local_landing_sent_at = :now \
+             REMOVE error_message, failed_pass, #inc",
+        )
+        .expression_attribute_names("#s", "status")
+        .expression_attribute_names("#inc", common::run_round::INCOMPLETE_FIELD)
+        .expression_attribute_values(":from", kept("status"))
+        .expression_attribute_values(":landing", kept(common::local_runs::landing::FIELD))
+        .expression_attribute_values(":s", attr_s("running"))
+        .expression_attribute_values(
+            ":sri",
+            common::run_ending::working(common::run_ending::Working::Running, run_id).sri_attr(),
+        )
+        .expression_attribute_values(":t", attr_s(&now.to_rfc3339()))
+        .expression_attribute_values(":checking", attr_s("checking"))
+        .expression_attribute_values(":zero", AttributeValue::N("0".into()))
+        .expression_attribute_values(":now", AttributeValue::N(now.timestamp().to_string()))
+        .send()
+        .await
+        .map_err(|e| {
+            if common::run_fail::is_condition_failed(&e) {
+                StatusCode::CONFLICT
+            } else {
+                error!("Failed to put the run back to land its work: {e}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        })?;
+    // Not queued: the work stays on the run, and the sweep sends it.
+    let msg = WorkerMessage::LocalLand(landing);
+    if let Err(e) = super::local_runs::to_worker(state, &msg).await {
+        warn!(run_id, error = %e, "Retry: the landing wasn't queued; the sweep sends it");
+    }
+    info!(run_id, "Retry: the machine's finished work lands again");
+    Ok(())
+}
+
+/// `update` with what a Retry of a CI fix writes on the run.
+fn with_retry(
+    update: aws_sdk_dynamodb::operation::update_item::builders::UpdateItemFluentBuilder,
+    retry: &common::run_round::RetryUpdate,
+) -> aws_sdk_dynamodb::operation::update_item::builders::UpdateItemFluentBuilder {
+    let mut update = update.update_expression(retry.expression());
+    for (k, field) in retry.names() {
+        update = update.expression_attribute_names(k, field);
+    }
+    for (k, v) in retry.values() {
+        update = update.expression_attribute_values(k, v);
+    }
+    update
+}
+
 /// Sends a run that stopped on red CI back to its pull request's red
 /// check: the run waits on CI again under the same id, the worker reads the
 /// checks on the head (never running them again for an unchanged head) and
@@ -3138,26 +3518,20 @@ async fn retry_red_ci(
     item: &run_search::Item,
 ) -> Result<(), StatusCode> {
     let now = chrono::Utc::now().to_rfc3339();
-    state
+    let update = state
         .dynamo
         .update_item()
         .table_name(&state.config.runs_table_name)
         .key("team_id", attr_s(&claims.team_id))
         .key("run_id", attr_s(run_id))
-        .condition_expression("#s = :from")
-        .update_expression(common::run_round::retry_red_ci_update())
+        .condition_expression(format!(
+            "#s = :from AND {}",
+            common::local_runs::store::NOT_TAKEN
+        ))
+        .expression_attribute_values(":taken", attr_s(common::local_runs::store::TAKEN))
         .expression_attribute_names("#s", "status")
-        .expression_attribute_names("#fresh", common::run_round::RETRY_RED_CI_FIELD)
-        .expression_attribute_values(":from", attr_s("failed"))
-        .expression_attribute_values(":s", attr_s("awaiting_ci"))
-        .expression_attribute_values(
-            ":sri",
-            common::run_ending::working(common::run_ending::Working::AwaitingCi, run_id).sri_attr(),
-        )
-        .expression_attribute_values(":p", attr_s("awaiting_ci"))
-        .expression_attribute_values(":t", attr_s(&now))
-        .expression_attribute_values(":zero", AttributeValue::N("0".into()))
-        .expression_attribute_values(":no", AttributeValue::Bool(false))
+        .expression_attribute_values(":from", attr_s("failed"));
+    with_retry(update, &common::run_round::retry_ci_fix(run_id, &now, None))
         .send()
         .await
         .map_err(|e| {
@@ -3176,12 +3550,8 @@ async fn retry_red_ci(
     if installation_id == 0 {
         installation_id = get_team_installation_id(state, &claims.team_id).await?;
     }
-    let message = WorkerMessage::Resume(common::messages::ResumeMessage {
-        team_id: claims.team_id.clone(),
-        run_id: run_id.to_string(),
-        installation_id,
-        ..Default::default()
-    });
+    let message =
+        common::messages::ResumeMessage::of_retry(&claims.team_id, run_id, installation_id);
     let body = serde_json::to_string(&message).map_err(|e| {
         error!("Failed to serialize the red check retry: {e}");
         StatusCode::INTERNAL_SERVER_ERROR
@@ -3253,10 +3623,16 @@ pub(crate) async fn retry_route(
     Ok(())
 }
 
-/// Marks a run as retried, so it can't be retried again.
-async fn mark_retried(state: &AppState, team_id: &str, run_id: &str) {
+/// Marks a run as retried, so it can't be retried again: only while it is
+/// still `was` and nobody has it.
+async fn mark_retried(
+    state: &AppState,
+    team_id: &str,
+    run_id: &str,
+    was: &str,
+) -> Result<(), StatusCode> {
     let now = chrono::Utc::now().to_rfc3339();
-    let _ = state
+    let marked = state
         .dynamo
         .update_item()
         .table_name(&state.config.runs_table_name)
@@ -3264,6 +3640,10 @@ async fn mark_retried(state: &AppState, team_id: &str, run_id: &str) {
         .key("run_id", attr_s(run_id))
         .update_expression("SET #status = :s, status_run_id = :sri, updated_at = :t")
         .expression_attribute_names("#status", "status")
+        .condition_expression(format!(
+            "#status = :was AND {}",
+            common::local_runs::store::NOT_TAKEN
+        ))
         .run_status(
             ":s",
             &common::run_ending::gate(
@@ -3271,9 +3651,40 @@ async fn mark_retried(state: &AppState, team_id: &str, run_id: &str) {
                 &common::run_ending::superseded("the run a person's Retry started"),
             ),
         )
+        .expression_attribute_values(":taken", attr_s(common::local_runs::store::taken_in(was)))
+        .expression_attribute_values(":was", attr_s(was))
         .expression_attribute_values(":t", attr_s(&now))
         .send()
         .await;
+    marked.map(|_| ()).map_err(|e| {
+        if common::run_fail::is_condition_failed(&e) {
+            return StatusCode::CONFLICT;
+        }
+        error!(run_id, error = %common::run_fail::error_text(&e), "Retry: the run wasn't marked");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })
+}
+
+/// Puts a run marked as retried back to `was` when nothing could be queued,
+/// so Retry still works.
+async fn unmark_retried(state: &AppState, team_id: &str, run_id: &str, was: &str) {
+    let back = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(team_id))
+        .key("run_id", attr_s(run_id))
+        .update_expression("SET #status = :was, status_run_id = :sri")
+        .condition_expression("#status = :retried")
+        .expression_attribute_names("#status", "status")
+        .expression_attribute_values(":was", attr_s(was))
+        .expression_attribute_values(":sri", common::run_ending::restored_sri(was, run_id))
+        .expression_attribute_values(":retried", attr_s(common::run_status::RETRIED))
+        .send()
+        .await;
+    if let Err(e) = back {
+        error!(run_id, error = %common::run_fail::error_text(&e), "Retry: the run wasn't put back");
+    }
 }
 
 /// The message that starts a run's ticket again, from the run's record:
@@ -3403,6 +3814,8 @@ pub(crate) async fn retry_message_as(
         attempt: None,
         voyage_item: common::voyage_run::voyage_item_of(item),
         origin: common::start_work::origin_of(item),
+        // What people wrote to it that no pull request has yet.
+        words: common::steer::left_over(item),
         ..Default::default()
     };
     // The run routes as the one it follows did: its assignee, an unsettled
@@ -3482,50 +3895,63 @@ async fn resume_round(
         ResumeRoute::Feedback => ("running", "feedback"),
         _ => ("awaiting_ci", "awaiting_ci"),
     };
-    let mut update = state
+    let update = state
         .dynamo
         .update_item()
         .table_name(&state.config.runs_table_name)
         .key("team_id", attr_s(&claims.team_id))
         .key("run_id", attr_s(run_id))
-        .condition_expression("#s = :from")
+        .condition_expression(format!(
+            "#s = :from AND {}",
+            common::local_runs::store::NOT_TAKEN
+        ))
+        .expression_attribute_values(":taken", attr_s(common::local_runs::store::TAKEN))
         .expression_attribute_names("#s", "status")
-        .expression_attribute_names("#inc", common::run_round::INCOMPLETE_FIELD)
-        .expression_attribute_names("#round", common::run_round::FIELD)
-        .expression_attribute_values(":from", attr_s(&text("status")))
-        .expression_attribute_values(":s", attr_s(status))
-        .expression_attribute_values(
-            ":sri",
-            common::run_ending::working(
-                if status == common::run_status::RUNNING {
-                    common::run_ending::Working::Running
-                } else {
-                    common::run_ending::Working::AwaitingCi
-                },
-                run_id,
+        .expression_attribute_values(":from", attr_s(&text("status")));
+    // Each names only what it writes: the table refuses a name nothing uses.
+    let resumed = |working| {
+        update
+            .clone()
+            .expression_attribute_values(":s", attr_s(status))
+            .expression_attribute_values(
+                ":sri",
+                common::run_ending::working(working, run_id).sri_attr(),
             )
-            .sri_attr(),
-        )
-        .expression_attribute_values(":p", attr_s(pass))
-        .expression_attribute_values(":t", attr_s(&now.to_rfc3339()));
-    update = match &route {
-        ResumeRoute::Parked(round) => update
+            .expression_attribute_values(":p", attr_s(pass))
+            .expression_attribute_values(":t", attr_s(&now.to_rfc3339()))
+            .expression_attribute_names("#round", common::run_round::FIELD)
+    };
+    use common::run_ending::Working;
+    let update = match &route {
+        // A CI fix's counts start again, and what held it is checked again
+        // first (`common::run_round::RETRY_RED_CI_FIELD`).
+        ResumeRoute::Parked(round) if round.kind == common::run_round::Kind::CiFix => {
+            let at = now.to_rfc3339();
+            with_retry(
+                update,
+                &common::run_round::retry_ci_fix(run_id, &at, Some(round)),
+            )
+        }
+        ResumeRoute::Parked(round) => resumed(Working::AwaitingCi)
             .update_expression(
                 "SET #s = :s, status_run_id = :sri, current_pass = :p, updated_at = :t, #round = :r \
                  REMOVE #inc",
             )
+            .expression_attribute_names("#inc", common::run_round::INCOMPLETE_FIELD)
             .expression_attribute_values(":r", round.to_attr()),
         // The feedback round reads its held or unfinished work (its WIP
         // branch, where it started, what it was asked) from the record and
         // continues from it; it clears the record when the work lands.
-        ResumeRoute::Feedback => update.update_expression(
+        ResumeRoute::Feedback => resumed(Working::Running).update_expression(
             "SET #s = :s, status_run_id = :sri, current_pass = :p, updated_at = :t \
              REMOVE #round",
         ),
-        ResumeRoute::Recheck => update.update_expression(
-            "SET #s = :s, status_run_id = :sri, current_pass = :p, updated_at = :t \
-             REMOVE #inc, #round",
-        ),
+        ResumeRoute::Recheck => resumed(Working::AwaitingCi)
+            .update_expression(
+                "SET #s = :s, status_run_id = :sri, current_pass = :p, updated_at = :t \
+                 REMOVE #inc, #round",
+            )
+            .expression_attribute_names("#inc", common::run_round::INCOMPLETE_FIELD),
     };
     update.send().await.map_err(|e| {
         if common::run_fail::is_condition_failed(&e) {
@@ -3564,12 +3990,7 @@ async fn resume_round(
         ),
         _ => (
             &state.config.ticket_queue_url,
-            WorkerMessage::Resume(common::messages::ResumeMessage {
-                team_id: claims.team_id.clone(),
-                run_id: run_id.to_string(),
-                installation_id,
-                ..Default::default()
-            }),
+            common::messages::ResumeMessage::of_retry(&claims.team_id, run_id, installation_id),
         ),
     };
     let body = serde_json::to_string(&message).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -3586,51 +4007,6 @@ async fn resume_round(
         })?;
     info!(run_id, pr_number, "Unfinished fix round resumed");
     Ok(())
-}
-
-/// Close a PR and delete a branch via the GitHub App token. Best-effort.
-async fn github_reset_branch(
-    state: &AppState,
-    installation_id: u64,
-    owner: &str,
-    repo: &str,
-    branch: &str,
-    pr_number: u64,
-) {
-    let token = match crate::auth::github_app::get_installation_token(state, installation_id).await
-    {
-        Ok(t) => t,
-        Err(e) => {
-            warn!("reset: could not get installation token: {e}");
-            return;
-        }
-    };
-    // Close the PR (if any) so the fresh run doesn't reuse it.
-    if pr_number > 0 {
-        let url = format!("https://api.github.com/repos/{owner}/{repo}/pulls/{pr_number}");
-        let _ = state
-            .http
-            .patch(&url)
-            .header("Authorization", format!("Bearer {token}"))
-            .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "Coderhelm-bot")
-            .json(&serde_json::json!({ "state": "closed" }))
-            .send()
-            .await;
-    }
-    // Delete the working branch so the run starts from a clean base. GitHub
-    // 422s if it's already gone — fine.
-    if !branch.is_empty() {
-        let url = format!("https://api.github.com/repos/{owner}/{repo}/git/refs/heads/{branch}");
-        let _ = state
-            .http
-            .delete(&url)
-            .header("Authorization", format!("Bearer {token}"))
-            .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "Coderhelm-bot")
-            .send()
-            .await;
-    }
 }
 
 /// Whether a run may be started over. A run still in flight would have its
@@ -3653,13 +4029,13 @@ pub async fn reset_and_rerun(
     State(state): State<Arc<AppState>>,
     Extension(claims): Extension<Claims>,
     axum::extract::Path(run_id): axum::extract::Path<String>,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<Json<Value>, NotStarted> {
     claims.require_role(1)?; // member+
     if super::github_webhook::check_run_budget(&state, &claims.team_id)
         .await
         .is_some()
     {
-        return Err(StatusCode::TOO_MANY_REQUESTS);
+        return Err(StatusCode::TOO_MANY_REQUESTS.into());
     }
 
     let result = state
@@ -3681,8 +4057,73 @@ pub async fn reset_and_rerun(
         .and_then(|v| v.as_s().ok())
         .map(|s| s.as_str())
         .unwrap_or("");
+    // Starting over deletes the branch: never while a person has the run, or
+    // gave it back with their work and it hasn't gone on yet.
+    let rec = common::local_runs::store::RunRecord::from_item(item);
+    let theirs = rec.state == Some(common::local_runs::api::machines::LocalState::TakenOver)
+        || !rec.given_branch.is_empty();
     if !reset_allowed(status) {
-        return Err(StatusCode::CONFLICT);
+        return Err(NotStarted::because(match status {
+            common::run_status::MERGED => {
+                "This run's pull request merged, so there is nothing to start over."
+            }
+            _ => "This run is still working. Cancel it first, then start it over.",
+        }));
+    }
+    if theirs && !common::run_status::ended_by_person(status) {
+        return Err(NotStarted::because(
+            super::run_answer::person_has(item).unwrap_or_else(|| {
+                "Somebody gave this run back with their work, and it hasn't gone on with it yet. \
+                 Wait until it has."
+                    .to_string()
+            }),
+        ));
+    }
+    // Nor while a person has another run of the ticket: that one may be on
+    // the same branch and pull request.
+    match super::trigger_gate::person_on_ticket_of(&state, &claims.team_id, item).await {
+        Ok(None) => {}
+        Ok(Some((theirs, why))) => return Err(NotStarted::because(why).see(theirs)),
+        Err(e) => {
+            error!(run_id, error = %e, "Start over: the ticket's runs weren't read");
+            return Err(StatusCode::INTERNAL_SERVER_ERROR.into());
+        }
+    }
+    // Nor when the ticket went on in a later run, whoever works on it: the
+    // branch may be that one's now, or hold a person's commits.
+    match super::trigger_gate::later_run_counts(&state, &claims.team_id, item).await {
+        Ok(None) => {}
+        Ok(Some(later)) => {
+            info!(
+                run_id,
+                later, "Start over refused: the ticket has a newer run"
+            );
+            let why = super::trigger_gate::has_newer(&later);
+            return Err(NotStarted::because(why).see(later));
+        }
+        Err(e) => {
+            error!(run_id, error = %e, "Start over: the ticket's runs weren't read");
+            return Err(StatusCode::INTERNAL_SERVER_ERROR.into());
+        }
+    }
+    let runs = match super::trigger_gate::runs_of(&state, &claims.team_id, item).await {
+        Ok(runs) => runs,
+        Err(e) => {
+            error!(run_id, error = %e, "Start over: the ticket's runs weren't read");
+            return Err(StatusCode::INTERNAL_SERVER_ERROR.into());
+        }
+    };
+    if let Some(other) = super::trigger_gate::gave_way_to(item) {
+        let why =
+            "This run never started, because another run had its ticket. Go on with that one.";
+        return Err(NotStarted::because(why).see(other.to_string()));
+    }
+    // Tried again a moment ago: the run that goes on may take this branch.
+    if super::trigger_gate::next_is_due(&runs, item) {
+        return Err(NotStarted::because(
+            "This ticket was tried again, and its new run isn't here yet. Go on there once it is. \
+             If none starts, comment on the ticket.",
+        ));
     }
 
     let repo = item
@@ -3692,7 +4133,7 @@ pub async fn reset_and_rerun(
         .unwrap_or("");
     let parts: Vec<&str> = repo.splitn(2, '/').collect();
     if parts.len() != 2 {
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        return Err(StatusCode::INTERNAL_SERVER_ERROR.into());
     }
 
     let mut installation_id = item
@@ -3715,16 +4156,40 @@ pub async fn reset_and_rerun(
         .and_then(|n| n.parse::<u64>().ok())
         .unwrap_or(0);
 
-    // Clean the GitHub side: close PR + delete branch.
-    github_reset_branch(
-        &state,
+    // The branch goes only when all that is on it is CoderHelm's.
+    let work = super::start_over::Work {
         installation_id,
-        parts[0],
-        parts[1],
-        &branch,
-        pr_number,
-    )
-    .await;
+        repo,
+        branch: &branch,
+        pr: pr_number,
+        retry_works: RETRIED_FROM.contains(&status),
+    };
+    let mut runs = runs;
+    if runs.is_empty() {
+        runs.push(item.clone());
+    }
+    let at = match work.may_go(&state, &runs).await {
+        Ok(at) => at,
+        Err(super::start_over::Stays::Theirs(why)) => return Err(NotStarted::because(why)),
+        Err(super::start_over::Stays::Unread(e)) => {
+            warn!(run_id, error = %e, "Start over: GitHub didn't say whose commits the branch has");
+            return Err(NotStarted {
+                status: StatusCode::BAD_GATEWAY,
+                ..NotStarted::because(
+                    "GitHub couldn't be read, so it isn't clear whose work is on the branch. \
+                     Nothing changed. Try again in a moment.",
+                )
+            });
+        }
+    };
+
+    // Marked first, only while nobody has it: from here it can't be taken
+    // over, so nobody starts working on the branch that goes.
+    mark_retried(&state, &claims.team_id, &run_id, status).await?;
+    if let Err(why) = work.drop_it(&state, at).await {
+        unmark_retried(&state, &claims.team_id, &run_id, status).await;
+        return Err(NotStarted::because(why));
+    }
 
     let ticket_source = item
         .get("ticket_source")
@@ -3796,41 +4261,23 @@ pub async fn reset_and_rerun(
     // ready.
     super::local_runs::route_from_record(&state, &claims.sub, &mut ticket, item).await;
     let message = WorkerMessage::Ticket(ticket);
-    let body = serde_json::to_string(&message).map_err(|e| {
-        error!("Failed to serialize reset message: {e}");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
-    state
-        .sqs
-        .send_message()
-        .queue_url(&state.config.ticket_queue_url)
-        .message_body(&body)
-        .send()
-        .await
-        .map_err(|e| {
-            error!("Failed to enqueue reset run: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-
-    let now = chrono::Utc::now().to_rfc3339();
-    let _ = state
-        .dynamo
-        .update_item()
-        .table_name(&state.config.runs_table_name)
-        .key("team_id", attr_s(&claims.team_id))
-        .key("run_id", attr_s(&run_id))
-        .update_expression("SET #status = :s, status_run_id = :sri, updated_at = :t")
-        .expression_attribute_names("#status", "status")
-        .run_status(
-            ":s",
-            &common::run_ending::gate(
-                &run_id,
-                &common::run_ending::superseded("the run a person's Retry started"),
-            ),
-        )
-        .expression_attribute_values(":t", attr_s(&now))
-        .send()
-        .await;
+    let queued = match serde_json::to_string(&message) {
+        Ok(body) => state
+            .sqs
+            .send_message()
+            .queue_url(&state.config.ticket_queue_url)
+            .message_body(&body)
+            .send()
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    if let Err(e) = queued {
+        error!(run_id, "Failed to enqueue reset run: {e}");
+        unmark_retried(&state, &claims.team_id, &run_id, status).await;
+        return Err(StatusCode::INTERNAL_SERVER_ERROR.into());
+    }
 
     info!(
         run_id,
@@ -3984,6 +4431,7 @@ pub async fn re_review_run(
         (status = 200, description = "The run is cancelled.", body = RunActionResult,
             example = json!({ "status": "cancelled" })),
         (status = 400, description = "The run is not running (or doesn't exist).", body = crate::openapi::ErrorBody),
+        (status = 503, description = "The run could not be cancelled just now and goes on. Try again.", body = crate::openapi::ErrorBody),
     ),
     security(("api_key" = ["runs"])),
 )]
@@ -3993,24 +4441,56 @@ pub async fn cancel_run(
     axum::extract::Path(run_id): axum::extract::Path<String>,
 ) -> Result<Json<RunActionResult>, StatusCode> {
     claims.require_role(1)?; // member+
+    cancel_from(&state, &claims, &run_id, CancelFrom::Working).await
+}
+
+/// Which run a cancel ends; any other answers `400`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CancelFrom<'a> {
+    /// One CoderHelm works on.
+    Working,
+    /// One that is with the person who asks, in this status: they let it go.
+    WithThem(&'a str),
+}
+
+/// Cancels the run, if it is where `from` says in the same write.
+pub(crate) async fn cancel_from(
+    state: &Arc<AppState>,
+    claims: &Claims,
+    run_id: &str,
+    from: CancelFrom<'_>,
+) -> Result<Json<RunActionResult>, StatusCode> {
+    claims.require_role(1)?; // member+
     let now = chrono::Utc::now().to_rfc3339();
 
-    state
+    let write = state
         .dynamo
         .update_item()
         .table_name(&state.config.runs_table_name)
         .key("team_id", attr_s(&claims.team_id))
-        .key("run_id", attr_s(&run_id))
+        .key("run_id", attr_s(run_id))
         .update_expression(
             "SET #s = :s, status_run_id = :sri, updated_at = :t, cancelled_by = :cb, cancel_reason = :cr",
         )
-        .expression_attribute_names("#s", "status")
-        .condition_expression("#s = :running")
+        .expression_attribute_names("#s", "status");
+    let write = match from {
+        CancelFrom::Working => write
+            .condition_expression("#s = :from")
+            .expression_attribute_values(":from", attr_s("running")),
+        CancelFrom::WithThem(status) => write
+            .condition_expression(
+                "#s = :from AND local_state = :taken AND local_taken_over_by = :me",
+            )
+            .expression_attribute_values(":from", attr_s(status))
+            .expression_attribute_values(":taken", attr_s("taken_over"))
+            .expression_attribute_values(":me", attr_s(&claims.sub)),
+    };
+    write
         // Stopped by the person who cancelled, named (`common::run_ending`).
         .run_status(
             ":s",
             &common::run_ending::gate(
-                &run_id,
+                run_id,
                 &common::run_ending::RunEnd::Stopped(common::run_ending::Stopped {
                     reason: common::run_ending::Stop::CancelledBy {
                         who: claims.email.clone(),
@@ -4022,12 +4502,15 @@ pub async fn cancel_run(
         .expression_attribute_values(":t", attr_s(&now))
         .expression_attribute_values(":cb", attr_s(&claims.email))
         .expression_attribute_values(":cr", attr_s("cancelled_by_user"))
-        .expression_attribute_values(":running", attr_s("running"))
         .send()
         .await
         .map_err(|e| {
             error!("Failed to cancel run {run_id}: {e}");
-            StatusCode::BAD_REQUEST
+            // Not where `from` says, or the write itself failed.
+            match common::run_fail::is_condition_failed(&e) {
+                true => StatusCode::BAD_REQUEST,
+                false => StatusCode::SERVICE_UNAVAILABLE,
+            }
         })?;
 
     info!(run_id, "Run cancelled by user");
@@ -4037,7 +4520,7 @@ pub async fn cancel_run(
         &state.dynamo,
         &state.config.runs_table_name,
         &claims.team_id,
-        &run_id,
+        run_id,
         chrono::Utc::now().timestamp(),
     )
     .await;
@@ -4048,7 +4531,7 @@ pub async fn cancel_run(
         .get_item()
         .table_name(&state.config.runs_table_name)
         .key("team_id", attr_s(&claims.team_id))
-        .key("run_id", attr_s(&run_id))
+        .key("run_id", attr_s(run_id))
         .projection_expression("ticket_id")
         .send()
         .await
@@ -4056,14 +4539,14 @@ pub async fn cancel_run(
         .and_then(|o| o.item)
         .and_then(|i| i.get("ticket_id").and_then(|v| v.as_s().ok()).cloned());
     if let Some(ticket) = ticket {
-        super::security::on_run_ended(&state, &claims.team_id, &ticket).await;
-        super::chat_apps::run_moved(&state, &claims.team_id, &ticket, &run_id).await;
+        super::security::on_run_ended(state, &claims.team_id, &ticket).await;
+        super::chat_apps::run_moved(state, &claims.team_id, &ticket, run_id).await;
     }
     common::decision_log::on_run_acted(
         &state.dynamo,
         &state.config.settings_table_name,
         &claims.team_id,
-        &run_id,
+        run_id,
         common::decision_log::Outcome::CancelledRun,
     )
     .await;

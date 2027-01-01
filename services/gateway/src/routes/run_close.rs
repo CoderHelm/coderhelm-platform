@@ -257,15 +257,31 @@ pub fn plan_reopen(item: Option<&Item>) -> ReopenPlan {
     if status != run_status::CLOSED {
         return ReopenPlan::NotClosed(status);
     }
-    ReopenPlan::Reopen {
-        to: run_status::reopen_status(&s(item, "closed_from")),
-    }
+    // Its person took it over before it was closed: it is theirs again.
+    let to = match taken(item) {
+        true => run_status::NEEDS_INPUT,
+        false => run_status::reopen_status(&s(item, "closed_from")),
+    };
+    ReopenPlan::Reopen { to }
 }
 
-/// What a run reopened as `needs_input` waits for: what it waited for before
-/// it was closed, else a Retry.
+/// Whether a person took the run over and hasn't given it back.
+fn taken(item: &Item) -> bool {
+    s(item, "local_state") == common::local_runs::store::TAKEN
+}
+
+/// What a run reopened as `needs_input` waits for: its person when they took
+/// it over, what it waited for before it was closed, else a Retry.
 pub fn reopened_wait(item: Option<&Item>) -> common::run_wait::WaitingOn {
     use common::run_wait::WaitingOn;
+    let theirs = item.filter(|i| taken(i)).and_then(|i| {
+        let who = Some(s(i, "runner_person_name")).filter(|n| !n.is_empty());
+        let who = who.unwrap_or_else(|| "Somebody on the team".into());
+        super::local_runs::session::taken_wait(&who, &s(i, "pr_url"))
+    });
+    if let Some(theirs) = theirs {
+        return theirs;
+    }
     let asked = item
         .and_then(|i| i.get(common::run_questions::FIELD_QUESTIONS))
         .and_then(|v| v.as_s().ok())
@@ -553,7 +569,14 @@ impl Ctx<'_> {
                         chrono::Utc::now().timestamp(),
                     )
                     .await;
-                    return self.after_close(run_id, &steps).await;
+                    let ends = Box::pin(self.after_close(run_id, &steps));
+                    return super::ticket_comments::writing_for(
+                        self.state,
+                        self.team_id,
+                        run_id,
+                        ends,
+                    )
+                    .await;
                 }
                 Err(e)
                     if e.as_service_error()
@@ -577,6 +600,28 @@ impl Ctx<'_> {
             Outcome::Failed,
             "The run kept changing while closing it. Try again.",
         )
+    }
+
+    /// Has the worker take a stopped pull request out of the merge queue, when
+    /// the gate put it there.
+    async fn look_after_stop(&self, run_id: &str, pr: &PrRef) {
+        let (db, config) = (&self.state.dynamo, &self.state.config);
+        let (table, team) = (&config.settings_table_name, self.team_id);
+        let look =
+            merge_gate::look_after_stop(db, table, team, &pr.owner, &pr.repo, pr.number).await;
+        let look = match look {
+            Ok(Some(look)) => crate::models::WorkerMessage::AwaitMerge(look),
+            Ok(None) => return,
+            Err(e) => {
+                warn!(run_id, pr = pr.number, error = %e, "close: could not read whether the pull request is queued to merge");
+                return;
+            }
+        };
+        let sent =
+            super::github_webhook::send_to_queue(self.state, &config.ticket_queue_url, &look).await;
+        if let Err(status) = sent {
+            warn!(run_id, pr = pr.number, %status, "close: the look at the merge queue wasn't sent");
+        }
     }
 
     async fn after_close(&self, run_id: &str, steps: &CloseSteps) -> CloseResult {
@@ -622,6 +667,7 @@ impl Ctx<'_> {
             {
                 warn!(run_id, pr = pr.number, error = %e, "close: could not stop auto-merge");
             }
+            self.look_after_stop(run_id, pr).await;
         }
         if !steps.close_prs.is_empty() {
             let installation_id = if steps.installation_id > 0 {
@@ -1043,6 +1089,24 @@ pub async fn reopen_run(
         }
         ReopenPlan::Reopen { to } => to,
     };
+    // A ticket has one current run: a later one took its place.
+    if let Some(item) = &item {
+        let later = super::trigger_gate::later_run(&state, &claims.team_id, item).await;
+        let later = later.map_err(|e| {
+            warn!(run_id, error = %e, "reopen: the ticket's runs weren't read");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+        if let Some(later) = later {
+            return Ok((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "status": run_status::CLOSED,
+                    "run_id": later,
+                    "message": super::trigger_gate::has_newer(&later),
+                })),
+            ));
+        }
+    }
     let now = chrono::Utc::now().to_rfc3339();
     let update = state
         .dynamo
@@ -1091,7 +1155,10 @@ pub async fn reopen_run(
             Ok((
                 StatusCode::OK,
                 Json(
-                    json!({ "status": to, "message": "Reopened. Nothing restarted; use Retry to run it again." }),
+                    json!({ "status": to, "message": match item.as_ref().is_some_and(taken) {
+                        true => "Reopened. The person who took it over still has it, and it goes on when they give it back.",
+                        false => "Reopened. Nothing restarted; use Retry to run it again.",
+                    } }),
                 ),
             ))
         }

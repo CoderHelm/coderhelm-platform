@@ -305,12 +305,14 @@ fn a_run_writes_its_work_and_none_of_gits_own_files() {
     ] {
         assert!(!d.did(what), "{what}");
     }
-    // A repository in the copy stays out, its settings unused.
+    // The files of a repository made in the copy are in the change, its
+    // settings unused.
     assert!(d.did("nested") && d.did("nested-added"));
     assert!(d.plainly, "the test's filter works");
     assert!(!d.started);
     assert!(d.files.contains(&"mine.txt".to_string()));
-    assert!(!d.files.iter().any(|f| f.starts_with("nest")));
+    let nest = d.files.iter().filter(|f| f.starts_with("nest"));
+    assert!(nest.eq(["nest/a.txt", "nest/run.sh"]), "{:?}", d.files);
 
     // The rules do that: without them some of it can be written.
     let d = run("live-without", &|s| {

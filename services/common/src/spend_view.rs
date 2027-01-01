@@ -876,6 +876,7 @@ mod tests {
             tag: String::new(),
             run_id: String::new(),
             subject: subject.into(),
+            agent: None,
         };
         let mut apply = |period: String, (names, values): (_, _)| {
             let names: HashMap<String, String> = names;

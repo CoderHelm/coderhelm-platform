@@ -29,7 +29,8 @@ Repos
   coderhelm project link <repo> <folder>   use this clone of the repo
   coderhelm project use <repo> [--clone DIR | --own-copy] [--bring FILE]... [--setup CMD | --no-setup]
                        [--check CMD]... [--workdir DIR] [--shell login|runner] [--port-var NAME | --no-port]
-  coderhelm project clean       remove run copies no run holds
+  coderhelm project clean [folder]   remove run copies no run holds, and list those that stay for their work;
+                       with a folder: remove that one too, with its work
 
 Settings
   coderhelm settings [--json] [--plain]   how runs use this machine; on a terminal, change them with the arrow keys
@@ -42,20 +43,24 @@ Settings
 Runs
   coderhelm runs [--json] [--here]   what runs here, what waits for your yes, and your team's runs
   coderhelm say <run> \"...\"   tell a run what to do differently; it reads it at its next step (--now: at once)
+  coderhelm say <run> --json    the same for a program, with the text on standard input
+  coderhelm talk <run> [--json] [--after <cursor>]   what was said and done on it, or only what is new since
   coderhelm attach [run]        look inside a run: its plan, its live log, and a word to it (q leaves; the run goes on)
-  coderhelm interrupt <run>     stop it where it is; its work is kept and it waits for you
-  coderhelm continue <run>      let an interrupted run go on
+  coderhelm interrupt <run> [--json]   stop it where it is; its work is kept and it waits for you
+  coderhelm continue <run> [--json]   let an interrupted run go on
   coderhelm diff <run>          what it changed so far
-  coderhelm show <run> [--json]   one run: its state, plan, question and changed files
+  coderhelm show <run> [--json]   one run: its state, plan, questions and changed files
+  coderhelm answer <run> [\"...\"] [--json]   answer what it asked and it goes on; with no words, it asks you each question
   coderhelm wait <run> [--for done|needs-me] [--timeout 30m]   come back when it ended or needs you
   coderhelm retry <run> [--here|--cloud] [--json]   try a run again that failed or was cancelled
   coderhelm cancel <run> [--yes] [--json]   end a run; it says first what that does
   coderhelm start <ticket>      start a ticket on this machine, or say yes to one that waits here
-  coderhelm asks                what runs are asking you to allow
-  coderhelm allow <ask> once|always|deny   answer one
+  coderhelm asks [--json]       what runs are asking you to allow
+  coderhelm allow <ask> once|always|deny [--json]   answer one
   coderhelm start <ticket> --from-here   start it from your branch and uncommitted changes here
-  coderhelm takeover <ticket>   take your run over: its copy opens here, Claude resumes there
-  coderhelm giveback <ticket>   give it back: your changes go back and CoderHelm goes on
+  coderhelm tickets [word] [--json]   your own tickets: Enter works on one here with your own Claude Code
+  coderhelm takeover <ticket>   take your run over: it opens in your own Claude Code, in this terminal
+  coderhelm giveback <ticket> [--note \"...\"]   give it back: your work goes on its branch and CoderHelm goes on
   coderhelm move <ticket> [--to here|mine|cloud|<machine>]   move a run before its coding starts
   coderhelm logs <ticket> [-f] [--full]   one run's log (followed while it runs)
   coderhelm                     every run of yours, live, on one screen; ? lists the keys (coderhelm watch too)
@@ -67,10 +72,64 @@ Help
   coderhelm claude-login        sign in Claude for CoderHelm runs again
   coderhelm update [--rollback] check and apply a verified update now
   coderhelm notifications [test | fix]   whether macOS shows CoderHelm's notifications; send one; turn them on
+  coderhelm claude-tools [on | off]   your tickets inside your own Claude Code; it asks before it hands one back
   coderhelm notify test         show one notification of each kind here
   coderhelm completion zsh | bash | fish | --install   tab completion
   coderhelm uninstall           take CoderHelm off this machine
 ";
+
+/// Commands CoderHelm starts itself: their words aren't a person's.
+const OWN: [&str; 4] = ["daemon", "mcp", "__complete", crate::renew::COMMAND];
+
+/// The help to print when `args` of `cmd` ask for it, as in `coderhelm
+/// update --help` and `coderhelm help update`. After `--`, every word
+/// belongs to a message.
+pub fn help_asked(cmd: &str, args: &[String]) -> Option<String> {
+    let asks = |a: &&String| *a == "--help" || *a == "-h";
+    if cmd == "help" {
+        let of = args.iter().find(|a| !asks(a)).map_or("", String::as_str);
+        return Some(help_of(of).unwrap_or_else(|| HELP.to_string()));
+    }
+    // These send words: one that didn't go never ends as if it had.
+    let room = match cmd {
+        "say" | "answer" => 1,
+        _ => args.len(),
+    };
+    let mut words = args.iter().take(room).take_while(|a| *a != "--");
+    if OWN.contains(&cmd) || !words.any(|a| asks(&a)) {
+        return None;
+    }
+    Some(help_of(cmd).unwrap_or_else(|| HELP.to_string()))
+}
+
+/// The lines of `HELP` about `cmd`, each with the lines that go on with it.
+fn help_of(cmd: &str) -> Option<String> {
+    let cmd = match cmd {
+        "link" => "add",
+        "unlink" => "remove",
+        "projects" => "project",
+        "give-back" => "giveback",
+        "doctor" | "report" => "diagnose",
+        c => c,
+    };
+    let (mut out, mut on) = (String::new(), false);
+    for l in HELP.lines() {
+        if let Some(rest) = l.strip_prefix("  coderhelm ") {
+            // `pause | resume` is one line for two commands.
+            let named = rest.split("  ").next().unwrap_or("");
+            let mut words = named.split_whitespace();
+            on = words.next() == Some(cmd)
+                || (words.next() == Some("|") && words.next() == Some(cmd));
+        } else if !l.starts_with("     ") {
+            on = false;
+        }
+        if on {
+            out.push_str(l.strip_prefix("  ").unwrap_or(l));
+            out.push('\n');
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
 
 /// What an unknown command gets: the nearest one, and where the rest are.
 pub fn unknown_command(cmd: &str) -> String {
@@ -142,6 +201,12 @@ pub(crate) fn ask(prompt: &str) -> String {
         let _ = std::io::BufReader::new(t).read_line(&mut s);
     }
     s.trim().to_string()
+}
+
+/// A question that only a typed yes answers with yes.
+pub(crate) fn yes_to(prompt: &str) -> bool {
+    let a = ask(prompt);
+    a.eq_ignore_ascii_case("y") || a.eq_ignore_ascii_case("yes")
 }
 
 pub(crate) fn flag(args: &[String], name: &str) -> Option<String> {
@@ -498,6 +563,12 @@ pub fn setup(args: &[String]) -> i32 {
     }
     crate::completion::install();
 
+    // Only once CoderHelm answered: the tools need it.
+    if done.is_some() {
+        show::say(&step("Your own Claude Code"));
+        crate::my_mcp::setup_step(interactive, crate::repos_cli::plain_flag(args));
+    }
+
     let bin = service_bin();
     let since = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let service = std::env::var("CODERHELM_NO_UNIT").is_err();
@@ -762,6 +833,9 @@ pub fn status() -> i32 {
             say!("{l}");
         }
     }
+    for l in crate::own_mcp::approval_lines(&crate::own_mcp::approvals()) {
+        say!("{l}");
+    }
     if let Some(s) = s {
         for r in &s.runs {
             let task = if r.task.is_empty() {
@@ -870,16 +944,21 @@ fn yes_file(ticket: &str) -> std::path::PathBuf {
 /// The person's yes to a ticket that waits to start here; answers what
 /// happens next.
 pub fn say_yes(ticket: &str) -> String {
+    keep_yes(ticket).unwrap_or_else(|why| why)
+}
+
+/// [`say_yes`], with an error when the yes couldn't be kept.
+pub fn keep_yes(ticket: &str) -> Result<String, String> {
     let f = yes_file(ticket);
     if let Some(dir) = f.parent() {
         let _ = home::private_dir(dir);
     }
     match home::write_private(&f, b"yes") {
-        Ok(()) => format!(
+        Ok(()) => Ok(format!(
             "Starting {} here when CoderHelm offers it again.",
             crate::notify::key(ticket)
-        ),
-        Err(e) => format!("The yes couldn't be kept on this machine: {e}"),
+        )),
+        Err(e) => Err(format!("The yes couldn't be kept on this machine: {e}")),
     }
 }
 
@@ -928,6 +1007,9 @@ pub fn update_cmd(args: &[String]) -> i32 {
             Ok(()) => {
                 unit::restart();
                 println!("Back on the previous version.");
+                if let Some(next) = update::after_rollback() {
+                    println!("{next}");
+                }
                 0
             }
             Err(e) => {
@@ -953,12 +1035,21 @@ pub fn update_cmd(args: &[String]) -> i32 {
         }
     };
     let target = update::target_bin().ok();
-    let code = match update::update_now() {
+    let left = update::left_behind();
+    let code = match update::update_now(update::By::Person) {
+        // Nothing else either: what follows changes other copies on PATH.
+        Err(e) if e == update::BUSY => {
+            eprintln!("{e}");
+            return 1;
+        }
         Ok(Some(tag)) => {
             refresh(true);
             match &target {
                 Some(t) => println!("Updated to {tag}, at {}.", t.display()),
                 None => println!("Updated to {tag}."),
+            }
+            if left.is_some() && left == update::tag_version(&tag) {
+                println!("This machine went back from that version before; it is installed again because you asked. To go back once more: coderhelm update --rollback");
             }
             0
         }
@@ -1291,6 +1382,17 @@ pub fn uninstall(args: &[String]) -> i32 {
     }
     remove_path_lines();
     crate::completion::uninstall();
+    // Its command goes with CoderHelm; an entry of the person's stays.
+    let claude = home::PersonClaude::current().json;
+    if crate::my_mcp::there(&claude) == Some(crate::my_mcp::There::Ours) {
+        match crate::my_mcp::disconnect() {
+            Ok(t) => println!("{t}"),
+            Err(t) => println!(
+                "{t} Take them out yourself: claude mcp remove {}",
+                crate::my_mcp::NAME
+            ),
+        }
+    }
     let cfg = home::Config::load();
     // Tell CoderHelm the machine is gone, so no work waits for it: tried
     // again a few times while the network or server is briefly away. When

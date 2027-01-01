@@ -21,7 +21,7 @@ use common::agent_policy::model::Pause;
 use common::agent_policy::store::{PolicyStore, StoreError};
 use common::local_runs::links::Page;
 use common::local_runs::notify as nt;
-use common::local_runs::store::{action, Accepted, Device, RunRecord, Work};
+use common::local_runs::store::{action, Accepted, Device, RunRecord, Work, Write};
 use runner_api::enrol::{ConsentAnswer, ConsentView};
 use runner_api::machines::{
     Channel, Executor, KillSwitch, LearningFinding, LocalForYou, LocalForYouRun, LocalLearning,
@@ -289,6 +289,15 @@ pub fn verdict_of(
         couldnt_check: &[],
         repos: &beat.repos,
     })
+}
+
+/// What a server would start is for the machine's own person, signed in as
+/// themselves.
+fn hide_shown(machines: &mut [Machine]) {
+    for inv in machines.iter_mut().filter_map(|m| m.own_mcp.as_mut()) {
+        inv.approved.clear();
+        inv.servers.iter_mut().for_each(|s| s.shown = None);
+    }
 }
 
 async fn machines_of(
@@ -617,8 +626,13 @@ async fn progress_of(
         .unwrap_or(None);
     let Some(b) = brief else { return (0, 0, None) };
     let events = t.events(team, run, round).await.unwrap_or_default();
-    let mut done: BTreeSet<String> = b
-        .plan
+    // Numbers that repeat are told for the first repository's tasks only.
+    let repeat = runner_api::run::numbers_repeat(b.tasks().map(|t| t.id.as_str()));
+    let plan: Vec<_> = b
+        .tasks()
+        .take(if repeat { b.plan.len() } else { usize::MAX })
+        .collect();
+    let mut done: BTreeSet<String> = plan
         .iter()
         .filter(|p| p.done)
         .map(|p| p.id.clone())
@@ -632,15 +646,18 @@ async fn progress_of(
             match status {
                 runner_api::progress::StepStatus::Done
                 | runner_api::progress::StepStatus::Skipped => {
-                    done.insert(task_id.clone());
+                    // One the round no longer has counts for nothing.
+                    if plan.iter().any(|p| p.id == *task_id) {
+                        done.insert(task_id.clone());
+                    }
                 }
                 runner_api::progress::StepStatus::Started => current = Some(task_id.clone()),
                 _ => {}
             }
         }
     }
-    let title = current.and_then(|c| b.plan.iter().find(|p| p.id == c).map(|p| p.title.clone()));
-    (done.len() as u32, b.plan.len() as u32, title)
+    let title = current.and_then(|c| plan.iter().find(|p| p.id == c).map(|p| p.title.clone()));
+    (done.len() as u32, plan.len() as u32, title)
 }
 
 /// `GET /api/local-runs/me`: the person's card.
@@ -662,10 +679,13 @@ pub async fn me(State(state): State<Shared>, Extension(claims): Extension<Claims
         Ok(s) => s,
         Err(e) => return unavailable("Person settings not read", e),
     };
-    let machines = match machines_of(&state, &claims.team_id, Some(&claims.sub)).await {
+    let mut machines = match machines_of(&state, &claims.team_id, Some(&claims.sub)).await {
         Ok(v) => v,
         Err(r) => return r,
     };
+    if claims.api_key.is_some() || claims.support_view.is_some() {
+        hide_shown(&mut machines);
+    }
     let works = t
         .works(&claims.team_id, &claims.sub)
         .await
@@ -785,6 +805,20 @@ pub fn refused_shape<'a>(shapes: impl IntoIterator<Item = &'a str>) -> Option<St
     shapes
         .into_iter()
         .find_map(runner_api::commands::shape_refusal)
+}
+
+/// The commands a person allows that wouldn't hold as a rule: the machine,
+/// the repository and the shape.
+fn refused_rules(set: &PersonSettings) -> Vec<(&str, &str, &str)> {
+    let mut out = Vec::new();
+    for (device, list) in &set.allowed_commands {
+        let bad = |c: &&runner_api::machines::AllowedCommand| {
+            c.on && runner_api::commands::rule_refusal(&c.shape).is_some()
+        };
+        let each = list.iter().filter(bad);
+        out.extend(each.map(|c| (device.as_str(), c.repo.as_str(), c.shape.as_str())));
+    }
+    out
 }
 
 /// Why the person's settings can't be saved.
@@ -941,6 +975,23 @@ pub async fn save_settings(
             runner_api::asks::domain_refusal(&d.host).unwrap_or("")
         ));
     }
+    // A new rule the runner would drop isn't saved. One that is there from
+    // before stays, so that it never stands in the way of other settings.
+    let new = refused_rules(&set);
+    if !new.is_empty() {
+        let was = match tables(&state)
+            .settings_of(&claims.team_id, &claims.sub)
+            .await
+        {
+            Ok(w) => w,
+            Err(e) => return unavailable("Settings not read for a save", e),
+        };
+        let had = refused_rules(&was);
+        let mut new = new.iter().filter(|r| !had.contains(r));
+        if let Some(why) = new.find_map(|r| runner_api::commands::rule_refusal(r.2)) {
+            return invalid(&why);
+        }
+    }
     // Commands only for the person's own machines.
     if !set.allowed_commands.is_empty()
         || !set.allowed_domains.is_empty()
@@ -950,6 +1001,7 @@ pub async fn save_settings(
         || !set.projects.is_empty()
         || !set.plan_folder.is_empty()
         || !set.team_work.is_empty()
+        || !set.mcp.is_empty()
     {
         // A failed read would clear every machine's choices on save.
         let devices = match tables(&state).devices(&claims.team_id).await {
@@ -969,6 +1021,7 @@ pub async fn save_settings(
         set.projects.retain(|k, _| mine.contains(k));
         set.plan_folder.retain(|k, _| mine.contains(k));
         set.team_work.retain(|k, _| mine.contains(k));
+        set.mcp.retain(|k, _| mine.contains(k));
     }
     let expect = if_match(&headers).unwrap_or(set.version);
     let t = tables(&state);
@@ -1687,13 +1740,29 @@ pub(crate) async fn run_view(
         epoch: rec.lease.epoch,
         lease_until,
         fallback_at: fallback,
+        work_sent: super::goes_on::begins_again(&tables(state), team, &rec)
+            .await
+            .is_some(),
+        stays_because: match rec.state {
+            Some(LocalState::AwaitingStart) => gs(&item, super::goes_on::STAYS),
+            _ => String::new(),
+        },
+        stays_until: item
+            .get(super::goes_on::STAYS_UNTIL)
+            .and_then(|v| v.as_n().ok()?.parse().ok())
+            .filter(|at| *at > 0 && rec.state == Some(LocalState::AwaitingStart))
+            .map(rfc)
+            .unwrap_or_default(),
         resets_at: rec.resets_at.clone(),
         end_code: rec.end_code.clone(),
         progress,
         gate: rec.gate.clone(),
         trust: common::local_runs::trust::known(&rec.trust).to_string(),
         trust_detail: rec.trust.clone(),
-        rounds: rec.rounds.clone(),
+        rounds: common::local_runs::rounds::shown(
+            &rec,
+            item.contains_key(common::run_round::FIELD),
+        ),
         repro: if sees_repo {
             super::evidence::repro_of(&tables(state), team, run_id, rec.round).await
         } else {
@@ -1719,6 +1788,7 @@ pub(crate) async fn run_view(
             line: rec.team_line().unwrap_or_default(),
             routed_by: rec.team_by.clone(),
         }),
+        claude: super::open_here::view(state, claims, team, &item, &rec).await,
     })
 }
 
@@ -1873,12 +1943,26 @@ pub(crate) async fn where_as(
             {
                 return conflict("It already runs in CoderHelm's cloud.");
             }
-            if let Err(e) = super::send_to_cloud(
+            if rec.state == Some(LocalState::Pushed) && rec.landing.is_none() {
+                let person = match rec.person.as_str() {
+                    "" => &assignee,
+                    p => p,
+                };
+                match t.work(&team, person, &run_id).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return conflict(
+                        "The machine's work is on its branch already, so nothing is left to move.",
+                    ),
+                    Err(e) => return unavailable("Waiting round not read", e),
+                }
+            }
+            if let Err(e) = super::send_to_cloud_at(
                 state,
                 &team,
                 &run_id,
                 rec.round,
                 RouteReason::OverrideCloud.as_str(),
+                Some(rec.lease.epoch),
             )
             .await
             {
@@ -1890,7 +1974,7 @@ pub(crate) async fn where_as(
                     &team,
                     &run_id,
                     &format!(
-                        "Moving to CoderHelm's cloud, asked by {}.",
+                        "Asked to move to CoderHelm's cloud, by {}.",
                         if name.trim().is_empty() {
                             "a teammate"
                         } else {
@@ -1921,11 +2005,13 @@ pub(crate) async fn where_as(
             let mut sets = vec![("route_reason", s(RouteReason::OverrideLocal.as_str()))];
             if body.to == Where::WaitForMachine {
                 // Bounded by the team's longest hold.
-                let until = now() + pol.local_runs.max_hold_hours as i64 * 3600;
-                w.fallback_at = until;
+                w.wait_longer(pol.local_runs.max_hold_hours, now());
+                let until = w.fallback_at;
                 sets.push(("local_fallback_at", AttributeValue::N(until.to_string())));
                 sets.push(("local_state", s("waiting_for_machine")));
             } else {
+                // Its wait still ends: only what held it back goes.
+                w.fallback_at = w.due_at();
                 w.hold_until = 0;
                 if w.state != "claimed" {
                     w.state = "queued".into();
@@ -2065,10 +2151,24 @@ pub async fn run_held(
     };
     let rec = RunRecord::from_item(&item);
     if assignee_of(&rec) != claims.sub && rec.person != claims.sub {
-        return forbidden("Only the person whose machine did the work decides on its held files.");
+        return forbidden("Only the person whose machine did the work, or the one the run is assigned to, says which of its files to keep and which to drop.");
     }
-    if rec.state != Some(LocalState::HeldFiles) || rec.held_upload.is_empty() {
+    if common::local_runs::landing::over(&rec.status) {
+        return conflict("This run is over, so its files aren't waiting for you any more.");
+    }
+    if rec.state != Some(LocalState::HeldFiles) {
         return conflict("No files are waiting for you on this run.");
+    }
+    if rec.held_upload.is_empty() {
+        // Kept work lands; with nothing to land, the run goes to the cloud,
+        // and it is told again.
+        if rec.landing.is_some() {
+            return conflict("No files are waiting for you on this run.");
+        }
+        return match super::send_to_cloud(&state, &team, &run_id, rec.round, "failed").await {
+            Ok(()) => conflict("The files were decided on already; the run goes on in the cloud."),
+            Err(e) => unavailable("Run not moved to the cloud", e),
+        };
     }
     let held: BTreeSet<String> = rec
         .gate
@@ -2082,36 +2182,41 @@ pub async fn run_held(
         return invalid("Say keep or drop for each held file, once.");
     }
     let t = tables(&state);
-    let kept: Accepted = match t.blob(&rec.held_upload).await {
-        Ok(Some(a)) => a,
-        Ok(None) => return conflict("The held work is gone; the run goes on in the cloud."),
+    let kept: Option<Accepted> = match t.blob(&rec.held_upload).await {
+        Ok(kept) => kept,
         Err(e) => return unavailable("Held upload not read", e),
     };
-    let Some(next) = drop_held(&kept, &drop) else {
+    let gone = kept.is_none();
+    // Two presses, or a run that moved on since it was read: only the one the
+    // files still wait for decides.
+    const DECIDED: &str =
+        "The files were decided on already, or the run moved on. Look at it again.";
+    let Some(next) = kept.and_then(|k| drop_held(&k, &drop)) else {
+        match t.decide_held(&team, &rec, &[]).await {
+            Ok(Write::Done) => {}
+            Ok(Write::Refused) => return conflict(DECIDED),
+            Err(e) => return unavailable("Run not updated", e),
+        }
         if let Err(e) = super::send_to_cloud(&state, &team, &run_id, rec.round, "failed").await {
+            // Not told: they wait for the person again.
+            if let Err(e) = t.hold_again(&team, &rec).await {
+                tracing::warn!(run_id, error = %e, "A run's held files weren't put back");
+            }
             return unavailable("Run not moved to the cloud", e);
+        }
+        if gone {
+            return conflict("The held work is gone; the run goes on in the cloud.");
         }
         return match run_view(&state, &claims, &team, &run_id).await {
             Ok(v) => ok(v),
             Err(r) => r,
         };
     };
-    let key = rec.held_upload.replace(".json", "-decided.json");
+    // A name of its own for each answer.
+    let decided = format!("-decided-{}.json", ulid::Ulid::new());
+    let key = rec.held_upload.replace(".json", &decided);
     if let Err(e) = t.put_blob(&key, &next).await {
         return unavailable("Upload not kept", e);
-    }
-    if let Err(e) = t
-        .set_run(
-            &team,
-            &run_id,
-            &[
-                ("local_state", s("uploading")),
-                ("local_held_upload", s("")),
-            ],
-        )
-        .await
-    {
-        return unavailable("Run not updated", e);
     }
     let flags: Vec<_> = rec
         .gate
@@ -2119,7 +2224,7 @@ pub async fn run_held(
         .filter(|n| n.code != "out_of_scope")
         .cloned()
         .collect();
-    let msg = common::messages::WorkerMessage::LocalLand(common::local_runs::LandMessage {
+    let landing = common::local_runs::LandMessage {
         team_id: team.clone(),
         run_id: run_id.clone(),
         round: rec.round,
@@ -2128,7 +2233,19 @@ pub async fn run_held(
         regenerate: Vec::new(),
         flags,
         cloud: String::new(),
-    });
+        tries: 0,
+    };
+    let mut sets = vec![("local_state", s("uploading"))];
+    sets.extend(common::local_runs::landing::keep(&landing, now()));
+    if common::local_runs::sent::goes_on(rec.kind) {
+        sets.push(common::local_runs::sent::opened(&[&landing.upload_key]));
+    }
+    match t.decide_held(&team, &rec, &sets).await {
+        Ok(Write::Done) => {}
+        Ok(Write::Refused) => return conflict(DECIDED),
+        Err(e) => return unavailable("Run not updated", e),
+    }
+    let msg = common::messages::WorkerMessage::LocalLand(landing);
     if let Err(e) = super::to_worker(&state, &msg).await {
         return unavailable("Landing not queued", e);
     }
@@ -2146,16 +2263,28 @@ pub async fn run_held(
     }
 }
 
+/// How a waiting round starts.
+#[derive(Debug, Default, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct StartHow {
+    /// Without the work that was sent before. Asked for in these words only:
+    /// otherwise a round never begins from nothing while CoderHelm has work
+    /// of it.
+    #[serde(default)]
+    pub begin_again: bool,
+}
+
 /// `POST /api/runs/{run_id}/local/start`: the assignee says yes to a round
 /// held for them (they ask before each start); the next offer is claimed
 /// without asking.
 #[utoipa::path(post, path = "/api/runs/{run_id}/local/start", tag = "Local runs",
-    params(("run_id" = String, Path)),
+    params(("run_id" = String, Path), StartHow),
     responses((status = 200, body = RunLocal), (status = 409, body = ErrorBody)))]
 pub async fn run_start(
     State(state): State<Shared>,
     Extension(claims): Extension<Claims>,
     Path(run_id): Path<String>,
+    Query(how): Query<StartHow>,
 ) -> Response {
     if let Err(r) = claims.require_role(1).map_err(role_refused) {
         return r;
@@ -2176,11 +2305,20 @@ pub async fn run_start(
         Ok(s) => s,
         Err(e) => return unavailable("Person settings not read", e),
     };
+    if rec.round_over(&w) {
+        return conflict("This run ended. Retry goes on with it.");
+    }
     let waiting = rec.state == Some(LocalState::AwaitingStart)
         || (matches!(w.state.as_str(), "queued" | "offered") && settings.ask_before_start);
     if !waiting || w.state == "claimed" {
         return conflict("This run isn't waiting for your start.");
     }
+    if !how.begin_again {
+        if let Some(why) = super::goes_on::begins_again(&t, &team, &rec).await {
+            return conflict(why);
+        }
+    }
+    w.begin_again = how.begin_again;
     w.start_approved = true;
     if let Err(e) = t.put_work(&w).await {
         return unavailable("Waiting round not saved", e);
@@ -2190,7 +2328,12 @@ pub async fn run_start(
     } else {
         "queued"
     };
-    if let Err(e) = t.set_run(&team, &run_id, &[("local_state", s(next))]).await {
+    // Its machine has as long as any to take it, from now.
+    let sets = [
+        ("local_state", s(next)),
+        ("updated_at", s(&chrono::Utc::now().to_rfc3339())),
+    ];
+    if let Err(e) = t.set_run(&team, &run_id, &sets).await {
         return unavailable("Run not updated", e);
     }
     t.audit(
@@ -2435,6 +2578,9 @@ pub async fn foryou(State(state): State<Shared>, Extension(claims): Extension<Cl
                 String::new()
             },
             awaiting_start: rec.state == Some(LocalState::AwaitingStart),
+            work_sent: super::goes_on::begins_again(&t, &team, &rec)
+                .await
+                .is_some(),
         });
     }
     // A round parked on a question leaves the queue; the run still waits
@@ -2460,6 +2606,7 @@ pub async fn foryou(State(state): State<Shared>, Extension(claims): Extension<Cl
             machine_name: rec.machine_name.clone(),
             fallback_at: String::new(),
             awaiting_start: false,
+            work_sent: false,
         });
     }
     for i in &runs {
@@ -2492,6 +2639,7 @@ pub async fn foryou(State(state): State<Shared>, Extension(claims): Extension<Cl
             machine_name: String::new(),
             fallback_at: String::new(),
             awaiting_start: false,
+            work_sent: false,
         });
     }
     ok(out)
@@ -2520,7 +2668,7 @@ fn observe(i: &Item) -> Observed {
     let fix_rounds = rec
         .rounds
         .iter()
-        .filter(|r| r.kind != runner_api::run::RoundKind::Initial)
+        .filter(|r| common::local_runs::rounds::fixes(r))
         .count()
         .max(facts.fix_commits as usize) as u32;
     let minutes_to_pr = match (
@@ -3527,6 +3675,36 @@ pub async fn push_forget(
 mod unit {
     use super::*;
 
+    /// A round that began before a change of its tasks' numbers may have
+    /// reported one its plan doesn't have.
+    #[tokio::test]
+    async fn a_task_the_plan_doesnt_have_isnt_counted() {
+        use super::super::tests::{setup, TEAM};
+        let (_f, state) = setup().await;
+        let t = tables(&state);
+        let brief: runner_api::run::Brief = serde_json::from_value(json!({
+            "run_id": "RUN1", "round": 1, "kind": "initial", "ticket_key": "SHOP-1",
+            "ticket_title": "Show the total", "ticket_body": "", "repo": "larkspur/checkout",
+            "base_branch": "main", "base_sha": "a".repeat(40), "plan_summary": "",
+            "plan": [{"id": "t1", "title": "One"}, {"id": "t2", "title": "Two"}],
+            "answers": [], "team_rules": [], "scope": [],
+            "limits": {"max_turns": 5, "wall_minutes": 5, "stall_minutes": 5,
+                "model": "", "commands": []},
+            "brain": {}
+        }))
+        .unwrap();
+        let key = common::local_runs::store::Tables::blob_key(TEAM, "RUN1", 1, "brief");
+        t.put_blob(&key, &brief).await.unwrap();
+        for (seq, id) in (1u64..).zip(["t1", "t2", "t3"]) {
+            let e = serde_json::from_value(json!({"seq": seq, "at": "2026-12-18T14:10:00Z",
+                "kind": "plan_task", "task_id": id, "status": "done"}))
+            .unwrap();
+            t.put_event(TEAM, "RUN1", 1, &e).await.unwrap();
+        }
+        let (done, of, _) = progress_of(&state, TEAM, "RUN1", 1).await;
+        assert_eq!((done, of), (2, 2));
+    }
+
     #[test]
     fn a_check_the_runner_couldnt_make_is_a_note_not_not_ready() {
         use runner_api::unchecked::{Check, Unchecked};
@@ -3687,5 +3865,36 @@ mod unit {
         assert_eq!(kept.commits[0].files.len(), 1);
         let all = BTreeSet::from(["README.md".to_string(), "src/a.ts".to_string()]);
         assert!(drop_held(&a, &all).is_none());
+    }
+}
+
+#[cfg(test)]
+mod round_tests {
+    use super::*;
+
+    /// Learning counts the rounds that fixed something, on a machine or in
+    /// the cloud: never the plan, the first code or its going on.
+    #[test]
+    fn learning_counts_fix_rounds_only() {
+        use common::local_runs::rounds::{began, moved, FIELD};
+        use runner_api::run::RoundKind;
+        let mut i = Item::new();
+        let take = |i: &mut Item, (_, v): (&str, AttributeValue)| {
+            i.insert(FIELD.into(), v);
+            RunRecord::from_item(i)
+        };
+        let rec = take(
+            &mut i,
+            began(&RunRecord::default(), 0, RoundKind::Plan, false, 1),
+        );
+        let rec = take(&mut i, began(&rec, 1, RoundKind::Initial, false, 2));
+        let why = runner_api::machines::RouteReason::HandedBack;
+        let rec = take(&mut i, moved(&rec, 1, RoundKind::Initial, why, 3).unwrap());
+        assert_eq!(observe(&i).fix_rounds, 0);
+        let rec = take(&mut i, began(&rec, 2, RoundKind::ReviewFix, false, 4));
+        let rec = take(&mut i, began(&rec, 3, RoundKind::CiFix, false, 5));
+        // The machine checks that one again: the same fix.
+        take(&mut i, began(&rec, 4, RoundKind::CiFix, true, 6));
+        assert_eq!(observe(&i).fix_rounds, 2);
     }
 }

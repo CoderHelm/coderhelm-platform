@@ -3,13 +3,14 @@
 //! epoch is refused everywhere; the kill switch stops every machine; a
 //! removed machine or member is wiped. Invented data only.
 
+use crate::behind::on_heap;
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
 use axum::{Extension, Json};
-use common::local_runs::store::{Tables, Work, Write};
+use common::local_runs::store::{RunRecord, Tables, Work, Write};
 use runner_api::enrol::{ConsentAnswer, EnrolStart, EnrolToken, Refresh};
 use runner_api::poll::{ClaudeInfo, PollRequest, RepoReadiness};
 use runner_api::progress::{Event, EventsPost, Summary};
@@ -212,10 +213,22 @@ pub(super) async fn upload(
     commits: Vec<UploadCommit>,
     hash: Option<String>,
 ) -> (StatusCode, Value) {
+    upload_as(UploadKind::Final, state, tok, run, epoch, commits, hash).await
+}
+
+async fn upload_as(
+    kind: UploadKind,
+    state: &Arc<AppState>,
+    tok: &str,
+    run: &str,
+    epoch: u64,
+    commits: Vec<UploadCommit>,
+    hash: Option<String>,
+) -> (StatusCode, Value) {
     let req = UploadRequest {
         round: 1,
         epoch,
-        kind: UploadKind::Final,
+        kind,
         base_sha: BASE.into(),
         diff_hash: hash.unwrap_or_else(|| diff_hash(&commits)),
         commits,
@@ -239,12 +252,22 @@ pub(super) async fn poll(
     tok: &str,
     req: PollRequest,
 ) -> (StatusCode, Value) {
-    read(runner::poll(State(state.clone()), bearer(tok), Json(req)).await).await
+    read(on_heap(|| runner::poll(State(state.clone()), bearer(tok), Json(req))).await).await
 }
 
 /// Enrol a machine for Priya: start, consent, token. Answers (access,
 /// refresh, device id).
 pub(super) async fn enrol(state: &Arc<AppState>, name: &str) -> (String, String, String) {
+    enrol_as(state, name, PRIYA, "priya-raman").await
+}
+
+/// The same for the member `who`, whose GitHub login is `login`.
+pub(super) async fn enrol_as(
+    state: &Arc<AppState>,
+    name: &str,
+    who: &str,
+    login: &str,
+) -> (String, String, String) {
     let start = EnrolStart {
         machine_name: name.into(),
         os_user: "priya".into(),
@@ -280,7 +303,7 @@ pub(super) async fn enrol(state: &Arc<AppState>, name: &str) -> (String, String,
         (s, v["code"].as_str()),
         (StatusCode::BAD_REQUEST, Some("authorization_pending"))
     );
-    let priya = claims(PRIYA, "member", Some("priya-raman"));
+    let priya = claims(who, "member", Some(login));
     let (s, view) = read(
         dash::consent(
             State(state.clone()),
@@ -360,6 +383,106 @@ pub(super) async fn setup() -> (fake_aws::Fake, Arc<AppState>) {
     (f, state)
 }
 
+/// Work of an earlier round that nobody went on from stays the run's, in the
+/// very write that takes newer work. What the round sent before is in its
+/// finished work.
+#[tokio::test]
+async fn work_that_is_replaced_stays_open_until_newer_work_has_it() {
+    use aws_sdk_dynamodb::types::AttributeValue;
+    use common::local_runs::sent;
+    let (f, state) = setup().await;
+    let (tok, _) = super::handed_tests::claimed(&f, &state, "RUN9").await;
+    let good = commit("src/cart.ts", "export const total = 2;\n");
+    let earlier = Tables::blob_key(TEAM, "RUN9", 0, "checkpoint");
+    let of = |claim| Tables::blob_key(TEAM, "RUN9", 1, &sent::checkpoint(claim));
+    let so_far = of(1);
+    let had = AttributeValue::S(earlier.clone());
+    let t = tables(&state);
+    t.set_run(TEAM, "RUN9", &[("local_checkpoint", had)])
+        .await
+        .unwrap();
+    let open = || async {
+        let rec = t.run_local(TEAM, "RUN9").await.unwrap().unwrap();
+        (rec.checkpoint.clone(), rec.kept.open().to_vec())
+    };
+    let half = UploadKind::Checkpoint;
+    // The run moves on while the work is on its way: neither is written, and
+    // what the next claim sent stays as it is.
+    t.put_blob(&of(9), &json!("newer")).await.unwrap();
+    let epoch = |n: &str| [("lease_epoch", AttributeValue::N(n.into()))];
+    post_events(&state, &tok, "RUN9", 1, vec![diff_event(5, &good)]).await;
+    let held = f.store.stop_update(&so_far);
+    let moves = async {
+        held.came.notified().await;
+        t.set_run(TEAM, "RUN9", &epoch("9")).await.unwrap();
+        held.go.notify_one();
+    };
+    let late = upload_as(half, &state, &tok, "RUN9", 1, good.clone(), None);
+    let ((s, v), ()) = tokio::join!(late, moves);
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(open().await, (earlier.clone(), vec![]));
+    let newer: Option<Value> = t.blob(&of(9)).await.unwrap();
+    assert_eq!(newer, Some(json!("newer")));
+    t.set_run(TEAM, "RUN9", &epoch("1")).await.unwrap();
+    // However often a long round sends its work, it is one piece.
+    for seq in 6..9 {
+        post_events(&state, &tok, "RUN9", 1, vec![diff_event(seq, &good)]).await;
+        let sent = upload_as(half, &state, &tok, "RUN9", 1, good.clone(), None);
+        let (_, v) = sent.await;
+        assert_eq!(v["verdict"], "accepted", "{v}");
+        let (now, kept) = open().await;
+        assert_eq!(now, so_far);
+        assert_eq!(kept, [so_far.clone(), earlier.clone()]);
+    }
+    post_events(&state, &tok, "RUN9", 1, vec![diff_event(9, &good)]).await;
+    let (_, v) = upload(&state, &tok, "RUN9", 1, good, None).await;
+    assert_eq!(v["verdict"], "accepted", "{v}");
+    let (_, kept) = open().await;
+    let done = kept.iter().filter(|k| k.contains("/1/upload-")).count();
+    assert_eq!((kept.len(), done), (2, 1), "{kept:?}");
+    assert!(kept.contains(&earlier), "{kept:?}");
+}
+
+/// A round that only checks has the finished work it checks, and what that
+/// was begun from: what its machine sends takes the place of both. A claim to
+/// code ends that, also when the round has the same number.
+#[tokio::test]
+async fn what_a_round_that_only_checks_sends_has_the_work_it_checks() {
+    use aws_sdk_dynamodb::types::AttributeValue;
+    use common::local_runs::sent;
+    let (f, state) = setup().await;
+    let (tok, _) = super::handed_tests::claimed(&f, &state, "RUN9").await;
+    let t = tables(&state);
+    let of = |name: &str| Tables::blob_key(TEAM, "RUN9", 0, name);
+    let (first, from) = (of("upload-1"), of("checkpoint-1"));
+    let asked = RunRecord {
+        goes_on_from: from.clone(),
+        ..Default::default()
+    };
+    let mut sets = sent::checks(&asked, 1, &first);
+    sets.push(("local_checkpoint", AttributeValue::S(from.clone())));
+    sets.push(sent::opened(&[&first, &from]));
+    t.set_run(TEAM, "RUN9", &sets).await.unwrap();
+    let good = commit("src/cart.ts", "export const total = 2;\n");
+    post_events(&state, &tok, "RUN9", 1, vec![diff_event(5, &good)]).await;
+    let (_, v) = upload(&state, &tok, "RUN9", 1, good, None).await;
+    assert_eq!(v["verdict"], "accepted", "{v}");
+    let rec = t.run_local(TEAM, "RUN9").await.unwrap().unwrap();
+    let [done] = rec.kept.open() else {
+        panic!("{:?}", rec.kept.open());
+    };
+    assert!(done.contains("/1/upload-"), "{done}");
+    let claims = |checks| Work {
+        checks,
+        ..Default::default()
+    };
+    for checks in [true, false] {
+        let starts = super::goes_on::at_claim(&t, &claims(checks), &rec).await;
+        let ends = starts.unwrap().contains(&sent::codes());
+        assert_eq!(ends, !checks);
+    }
+}
+
 #[tokio::test]
 async fn a_runner_connects_claims_reports_uploads_and_finishes() {
     let (f, state) = setup().await;
@@ -428,6 +551,14 @@ async fn a_runner_connects_claims_reports_uploads_and_finishes() {
     assert_eq!(claimed["epoch"], 1);
     assert_eq!(claimed["clone"]["token"], super::e2e::CLONE_TOKEN);
     assert_eq!(claimed["brief"]["plan"][0]["id"], "t1");
+    // The run's list says who has the round from here on.
+    let rec = tables(&state).run_local(TEAM, "RUN1").await.unwrap();
+    let list = rec.unwrap().rounds;
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!(
+        (list[0].round, list[0].executor, list[0].state.as_str()),
+        (1, runner_api::machines::Executor::Local, "working")
+    );
     let run_token = claimed["run_token"].as_str().unwrap();
     let rc =
         super::token::read_run(run_token, &state.secrets.jwt_secret, super::now() as u64).unwrap();
@@ -552,6 +683,13 @@ async fn a_runner_connects_claims_reports_uploads_and_finishes() {
     assert_eq!(landed[0]["epoch"], 1);
     let key = landed[0]["upload_key"].as_str().unwrap();
     assert!(f.store.object("bucket", key).is_some());
+    // Kept on the run too: a lost message is no lost work.
+    let rows = f.store.rows("runs");
+    let run = rows.iter().find(|r| r["run_id"] == "RUN1").unwrap();
+    let kept: Value =
+        serde_json::from_str(run["local_landing"].as_str().unwrap_or("null")).unwrap();
+    assert_eq!(kept["upload_key"], landed[0]["upload_key"]);
+    assert_eq!(kept["epoch"], 1);
 
     // The run page shows it.
     let (s, view) = read(
@@ -1427,6 +1565,7 @@ async fn a_held_round_starts_when_its_person_says_yes() {
             State(state.clone()),
             Extension(claims(SAM, "member", None)),
             Path("RUN4".into()),
+            Default::default(),
         )
         .await,
     )
@@ -1437,6 +1576,7 @@ async fn a_held_round_starts_when_its_person_says_yes() {
             State(state.clone()),
             Extension(claims(PRIYA, "member", Some("priya-raman"))),
             Path("RUN4".into()),
+            Default::default(),
         )
         .await,
     )
@@ -1665,4 +1805,360 @@ async fn the_terminal_and_your_machine_give_the_same_answer() {
         "coderhelm settings set run-here on"
     );
     assert_eq!(page(state.clone(), mine).await["verdict"], v["verdict"]);
+}
+
+#[tokio::test]
+async fn what_a_server_would_start_is_shown_only_to_the_machines_person() {
+    use runner_api::mcp_shown::{McpApproval, McpShown, McpView};
+    use runner_api::own_mcp::{McpChoice, OwnMcpInventory, OwnServer};
+    let (_f, state) = setup().await;
+    let (tok, _, device) = enrol(&state, "Priya's MacBook").await;
+    let server: OwnServer = serde_json::from_value(json!({
+        "name": "preview", "scope": "project", "repo": REPO, "transport": "stdio",
+        "default_on": false, "why": "came with the repo",
+    }))
+    .unwrap();
+    let mut b = beat();
+    b.runner_version = "0.1.30".into();
+    b.own_mcp = Some(OwnMcpInventory {
+        servers: vec![OwnServer {
+            shown: Some(Box::new(McpShown {
+                look: "a1".into(),
+                now: McpView {
+                    command: "preview-mcp".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })),
+            ..server
+        }],
+        approved: vec![McpApproval {
+            server: "preview".into(),
+            repo: REPO.into(),
+            ..Default::default()
+        }],
+    });
+    let (s, v) = poll(&state, &tok, b).await;
+    assert_eq!(
+        (s, &v["person"]["shows_mcp"]),
+        (StatusCode::OK, &json!(true))
+    );
+    let me = |c: Claims| {
+        let state = state.clone();
+        async move { read(dash::me(State(state), Extension(c)).await).await.1 }
+    };
+    let mine = claims(PRIYA, "member", Some("priya-raman"));
+    let v = me(mine.clone()).await;
+    let inv = &v["machines"][0]["own_mcp"];
+    assert_eq!(inv["servers"][0]["shown"]["now"]["command"], "preview-mcp");
+    assert_eq!(inv["approved"][0]["server"], "preview");
+
+    // Nobody else: not an admin, a support view or an API key.
+    let others = [
+        me(claims(ADMIN, "admin", None)).await,
+        me(claims(SAM, "member", None)).await,
+        read(
+            dash::machines(
+                State(state.clone()),
+                Extension(claims(ADMIN, "admin", None)),
+            )
+            .await,
+        )
+        .await
+        .1,
+        me(Claims {
+            api_key: Some(crate::models::ApiKeyRef {
+                id: "k1".into(),
+                name: "ci".into(),
+                scopes: Vec::new(),
+                rate_limit_per_minute: 60,
+                expires_at: None,
+                created_by: String::new(),
+                created_by_id: PRIYA.into(),
+                repos: Vec::new(),
+            }),
+            ..mine.clone()
+        })
+        .await,
+        me(Claims {
+            support_view: Some(crate::models::SupportView {
+                team_id: TEAM.into(),
+                until: u64::MAX,
+                grant_id: "g1".into(),
+                admin_sub: ADMIN.into(),
+                admin_email: "admin@example.com".into(),
+            }),
+            ..mine.clone()
+        })
+        .await,
+    ];
+    for v in &others {
+        assert!(!v.to_string().contains("preview-mcp"), "{v}");
+    }
+
+    // Another person's yes for this machine is not kept, and never sent.
+    let yes = runner_api::machines::PersonSettings {
+        mcp: [(
+            device.clone(),
+            vec![McpChoice {
+                server: "preview".into(),
+                on: true,
+                repo: REPO.into(),
+                look: "a1".into(),
+            }],
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let save = |who: Claims| {
+        let (state, yes) = (state.clone(), yes.clone());
+        async move {
+            let version = tables(&state)
+                .settings_of(TEAM, &who.sub)
+                .await
+                .unwrap()
+                .version;
+            let set = runner_api::machines::PersonSettings { version, ..yes };
+            read(
+                dash::save_settings(State(state), Extension(who), Default::default(), Json(set))
+                    .await,
+            )
+            .await
+        }
+    };
+    let (s, v) = save(claims(ADMIN, "admin", None)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v["mcp"].get(&device).is_none(), "{v}");
+    let mut b = beat();
+    b.runner_version = "0.1.30".into();
+    let (_, v) = poll(&state, &tok, b.clone()).await;
+    assert!(!v["person"].to_string().contains("preview"), "{v}");
+    let (s, _) = save(mine).await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, v) = poll(&state, &tok, b).await;
+    assert_eq!(v["person"]["mcp"][0]["look"], "a1", "{v}");
+    // Nor does the person's other machine get this one's yes.
+    let (other, _, _) = enrol(&state, "Priya's Mac mini").await;
+    let (_, v) = poll(&state, &other, beat()).await;
+    assert!(
+        v["person"].is_object() && v["person"]["mcp"].is_null(),
+        "{v}"
+    );
+
+    // It goes with the machine.
+    let t = tables(&state);
+    assert!(t
+        .device(TEAM, &device)
+        .await
+        .unwrap()
+        .unwrap()
+        .beat
+        .is_some());
+    t.remove_device(TEAM, &device, "removed").await.unwrap();
+    assert!(t
+        .device(TEAM, &device)
+        .await
+        .unwrap()
+        .unwrap()
+        .beat
+        .is_none());
+}
+
+/// Under "wait for the machine" a round says how long it may wait, not when
+/// it may start: a ready machine gets it with its next poll. A round that
+/// waits for a Claude plan's reset isn't offered before it.
+#[tokio::test]
+async fn a_round_that_waits_for_the_machine_is_offered_as_soon_as_it_is_ready() {
+    let (f, state) = setup().await;
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    let t = tables(&state);
+    let set = |run: &'static str, fallback_at: i64, hold_until: i64| {
+        let t = tables(&state);
+        async move {
+            let mut w = t.work(TEAM, PRIYA, run).await.unwrap().unwrap();
+            (w.fallback_at, w.hold_until) = (fallback_at, hold_until);
+            t.put_work(&w).await.unwrap();
+        }
+    };
+    let now = super::now();
+    // The plan's reset in an hour, and the cloud an hour after it.
+    seed_run(&f, &state, "RUNH1", "SHOP-701").await;
+    set("RUNH1", now + 7200, now + 3600).await;
+    let (_, v) = poll(&state, &tok, beat()).await;
+    assert_eq!(v["offers"].as_array().map_or(0, Vec::len), 0, "{v}");
+    // As the hand-off writes a wait of up to 16 hours.
+    seed_run(&f, &state, "RUNH2", "SHOP-702").await;
+    let (cloud, hold) = Work::longest_wait(16, now);
+    set("RUNH2", cloud, hold).await;
+    let (_, v) = poll(&state, &tok, beat()).await;
+    assert_eq!(v["offers"].as_array().map_or(0, Vec::len), 1, "{v}");
+    assert_eq!(v["offers"][0]["run_id"], "RUNH2");
+    // The person's own choices on the run page hold it back neither, and
+    // its wait still ends.
+    for to in ["local", "wait_for_machine"] {
+        set("RUNH2", cloud, hold).await;
+        let body = serde_json::from_value(json!({ "where": to })).unwrap();
+        let r = super::dash::run_where(
+            State(state.clone()),
+            Extension(claims(PRIYA, "member", Some("priya-raman"))),
+            Path("RUNH2".into()),
+            Json(body),
+        );
+        let (s, v) = read(r.await).await;
+        assert_eq!(s, StatusCode::OK, "{to}: {v}");
+        let w = t.work(TEAM, PRIYA, "RUNH2").await.unwrap().unwrap();
+        assert!(w.not_before() == 0 && w.due_at() >= hold, "{to}: {w:?}");
+    }
+    // Once the reset is past, the other one too.
+    set("RUNH1", now + 7200, now - 1).await;
+    t.delete_work(TEAM, PRIYA, "RUNH2").await.unwrap();
+    let (_, v) = poll(&state, &tok, beat()).await;
+    assert_eq!(v["offers"][0]["run_id"], "RUNH1", "{v}");
+}
+
+/// "Run the next round on my machine" is taken while a machine of theirs would
+/// be offered the round, and refused in one sentence while none would.
+#[tokio::test]
+async fn the_next_round_on_my_machine_is_offered_and_taken() {
+    use runner_api::machines::{FollowAction, FollowRequest, PersonSettings};
+    let (f, state) = setup().await;
+    let t = tables(&state);
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    seed_run(&f, &state, "RUN1", "SHOP-1").await;
+    let waiting = t.work(TEAM, PRIYA, "RUN1").await.unwrap().unwrap();
+    t.delete_work(TEAM, PRIYA, "RUN1").await.unwrap();
+    let choose = || async {
+        read(
+            super::follow::run_follow_up(
+                State(state.clone()),
+                Extension(claims(PRIYA, "member", Some("priya-raman"))),
+                Path("RUN1".into()),
+                Json(FollowRequest {
+                    action: FollowAction::NextOnMyMachine,
+                }),
+            )
+            .await,
+        )
+        .await
+    };
+    let chosen = || async {
+        let rec = t.run_local(TEAM, "RUN1").await.unwrap().unwrap();
+        rec.follow_choice
+    };
+    let settings = |on: bool, repo: &str| PersonSettings {
+        on,
+        repos: vec![repo.to_string()],
+        ..Default::default()
+    };
+    for (n, on, repo, says) in [
+        (1, false, REPO, "switched off"),
+        (2, true, "larkspur/other", "didn't pick this repository"),
+    ] {
+        let saved = t.save_settings(TEAM, PRIYA, &settings(on, repo), n).await;
+        assert_eq!(saved.unwrap(), Write::Done);
+        let (s, v) = choose().await;
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+        assert!(v["message"].as_str().unwrap().contains(says), "{v}");
+        assert_eq!(chosen().await, "");
+    }
+    // Team work goes by her consent for the machine, and a pause holds it.
+    let text = |v: &str| aws_sdk_dynamodb::types::AttributeValue::S(v.into());
+    let team_work = [("team_kind", text("ci_and_review"))];
+    t.set_run(TEAM, "RUN1", &team_work).await.unwrap();
+    let (s, v) = choose().await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    // No machine had the run: the answer is its page's, with where it codes.
+    assert_eq!(v["local"], false, "{v}");
+    assert_eq!(chosen().await, "local_once");
+    let none = [("local_follow_choice", text(""))];
+    t.set_run(TEAM, "RUN1", &none).await.unwrap();
+    let paused = PersonSettings {
+        paused: true,
+        ..settings(true, REPO)
+    };
+    let saved = t.save_settings(TEAM, PRIYA, &paused, 3).await;
+    assert_eq!(saved.unwrap(), Write::Done);
+    let (s, v) = choose().await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(chosen().await, "");
+    let her_own = [("team_kind", text(""))];
+    t.set_run(TEAM, "RUN1", &her_own).await.unwrap();
+    let saved = t.save_settings(TEAM, PRIYA, &settings(true, REPO), 4).await;
+    assert_eq!(saved.unwrap(), Write::Done);
+    let (s, v) = choose().await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(chosen().await, "local_once");
+    // The round, as it is placed for a run that began in the cloud.
+    let round = Work {
+        follow_up: true,
+        ..waiting
+    };
+    t.put_work(&round).await.unwrap();
+    let (_, v) = poll(&state, &tok, beat()).await;
+    let offer = v["offers"][0]["offer_id"].as_str().expect("an offer");
+    let (s, v) = read(
+        runner::claim(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUN1".into()),
+            Json(ClaimRequest {
+                offer_id: offer.to_string(),
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+}
+
+/// A machine with two places that works on one round is offered a second, and
+/// no third.
+#[tokio::test]
+async fn a_machine_is_offered_rounds_up_to_its_places() {
+    let (f, state) = setup().await;
+    let t = tables(&state);
+    let two = runner_api::machines::PersonSettings {
+        on: true,
+        slots: 2,
+        ..Default::default()
+    };
+    assert_eq!(
+        t.save_settings(TEAM, PRIYA, &two, 1).await.unwrap(),
+        Write::Done
+    );
+    let (tok, _, _) = enrol(&state, "Priya's MacBook").await;
+    seed_run(&f, &state, "RUN1", "SHOP-1").await;
+    let mut free = beat();
+    free.free_slots = 2;
+    let (_, v) = poll(&state, &tok, free).await;
+    let offer = v["offers"][0]["offer_id"].as_str().unwrap().to_string();
+    let (s, v) = read(
+        runner::claim(
+            State(state.clone()),
+            bearer(&tok),
+            Path("RUN1".into()),
+            Json(ClaimRequest { offer_id: offer }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    for (run, ticket) in [("RUN2", "SHOP-2"), ("RUN3", "SHOP-3")] {
+        seed_run(&f, &state, run, ticket).await;
+    }
+    let mut works = beat();
+    works.free_slots = 1;
+    works.held = vec![runner_api::poll::HeldRun {
+        run_id: "RUN1".into(),
+        round: 1,
+        epoch: 1,
+        acked_seq: 0,
+        alive: true,
+        interrupted: false,
+    }];
+    // The offer stays the only one until it is taken.
+    for _ in 0..2 {
+        let (_, v) = poll(&state, &tok, works.clone()).await;
+        assert_eq!(v["offers"].as_array().unwrap().len(), 1, "{v}");
+    }
 }

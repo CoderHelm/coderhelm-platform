@@ -10,7 +10,7 @@
 use common::local_runs::api::machines::{Executor, LocalState, RouteReason, WhereWhy};
 use common::local_runs::api::run::{Brief, Limits, PlanTask, RoundKind};
 use common::local_runs::route::{Decision, Override};
-use common::local_runs::store::{action, Tables, Work};
+use common::local_runs::store::{action, Tables, Work, Write};
 use common::local_runs::{Tick, TickMessage};
 use tracing::{info, warn};
 
@@ -75,6 +75,15 @@ pub(crate) fn plan_tasks(tasks: &str) -> Vec<PlanTask> {
     out
 }
 
+/// `tasks` numbered on after the `before` tasks of the plan's repositories
+/// that come first: a number stands for one task of the whole plan.
+pub(crate) fn numbered_after(mut tasks: Vec<PlanTask>, before: usize) -> Vec<PlanTask> {
+    for (n, t) in tasks.iter_mut().enumerate() {
+        t.id = format!("t{}", before + n + 1);
+    }
+    tasks
+}
+
 /// The files the brief lets the round change: every file the plan names.
 pub(crate) fn plan_scope(tasks: &[PlanTask]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -108,7 +117,7 @@ pub(crate) fn limits(
 pub(crate) fn wait_until(d: &Decision, max_hold_hours: u32, now: i64) -> (i64, i64) {
     match d.wait_minutes {
         Some(Some(m)) => (now + i64::from(m) * 60, 0),
-        Some(None) => (0, now + i64::from(max_hold_hours.max(1)) * 3600),
+        Some(None) => Work::longest_wait(max_hold_hours, now),
         // A ready machine: offered now, and the team's default wait for
         // it to claim.
         None => (now + 10 * 60, 0),
@@ -117,11 +126,7 @@ pub(crate) fn wait_until(d: &Decision, max_hold_hours: u32, now: i64) -> (i64, i
 
 /// The moment the round's wait for a machine ends.
 pub(crate) fn due_at(w: &Work) -> i64 {
-    if w.fallback_at > 0 {
-        w.fallback_at
-    } else {
-        w.hold_until
-    }
+    w.due_at()
 }
 
 /// What else the hand-off knows about the run.
@@ -154,7 +159,7 @@ pub(crate) async fn at_plan(
     let t = tables(state);
     // Decided once per run: a continuation (the cloud after a machine, or
     // a later step) never routes again.
-    let rec = match t.run_local(&msg.team_id, run_id).await {
+    let rec = match super::read_again!(t.run_local(&msg.team_id, run_id)) {
         Ok(Some(r)) if r.route_reason.is_some() && !only.moving => return HandOff::Cloud,
         Ok(r) => r.unwrap_or_default(),
         Err(e) => {
@@ -451,7 +456,10 @@ pub(crate) async fn offer(
         repo: format!("{owner}/{repo}"),
         base_branch: msg.base_branch.clone(),
         base_sha: base_sha.clone(),
-        plan_summary: common::truncate_str(&plan.proposal, 4000).to_string(),
+        plan_summary: common::steer::plan_summary(
+            &msg.answers,
+            common::truncate_str(&plan.proposal, 4000),
+        ),
         scope: plan_scope(&tasks),
         plan: tasks,
         fix: None,
@@ -497,6 +505,8 @@ pub(crate) async fn offer(
             &[
                 ("local_branch", s(branch)),
                 (OFFERED_HEAD, s(&head)),
+                // What an earlier try said of its tasks isn't this one's.
+                (common::run_state::TASKS_FIELD, s("")),
                 (super::land::LEFT_ALONE, s("")),
                 ("assignee_id", s(&person.user_id)),
             ],
@@ -541,7 +551,13 @@ pub(crate) struct FollowWork {
     pub what: Vec<String>,
     /// The person's yes to the round before it holds for this one.
     pub approved: bool,
+    /// The row it was decided on, which it takes the place of; `None` when
+    /// it goes there whatever stands there.
+    pub there: Option<Option<Work>>,
 }
+
+/// Another round took the place of the one a new round was decided on.
+pub(crate) const MOVED_ON: &str = "another round took its place meanwhile";
 
 /// Writes a round for the person's machines: the brief, the message the
 /// cloud goes on from, the waiting round, the route and the first check.
@@ -583,7 +599,13 @@ pub(crate) async fn write_round(
     }
     let at = now();
     let (fallback_at, hold_until) = wait_until(d, policy.local_runs.max_hold_hours, at);
+    // Retry may have started another run in this one's place, with the pull
+    // request still open: the round is this run's all the same.
+    let since_retry = follow.is_some()
+        && (t.run_local(team, run_id).await?)
+            .is_some_and(|r| r.status == common::run_status::RETRIED);
     let w = Work {
+        since_retry,
         team_id: team.clone(),
         person_id: person.user_id.clone(),
         run_id: run_id.to_string(),
@@ -602,6 +624,7 @@ pub(crate) async fn write_round(
         triggers: follow.map(|f| f.triggers.clone()).unwrap_or_default(),
         what: follow.map(|f| f.what.clone()).unwrap_or_default(),
         start_approved: follow.is_some_and(|f| f.approved),
+        checks: brief.check_only.is_some(),
         ..Default::default()
     };
     // Team work goes only to the machine it was routed to, as that kind.
@@ -609,14 +632,31 @@ pub(crate) async fn write_round(
         Some(tw) => super::team::tag_work(w, tw),
         None => w,
     };
-    t.put_work(&w).await?;
+    match follow.and_then(|f| f.there.as_ref()) {
+        Some(there) => {
+            if t.replace_work(&w, there.as_ref()).await? == Write::Refused {
+                return Err(MOVED_ON.into());
+            }
+        }
+        None => t.put_work(&w).await?,
+    }
     let st = if waits_for_machine(d) {
         LocalState::WaitingForMachine
     } else {
         LocalState::Queued
     };
-    t.set_route(team, run_id, Executor::Local, d.reason, Some(st))
-        .await?;
+    let offered = match brief.check_only {
+        Some(_) => t.set_route_to_check(team, run_id, d.reason, st).await,
+        None => {
+            t.set_route(team, run_id, Executor::Local, d.reason, Some(st))
+                .await
+        }
+    };
+    if let Err(e) = offered {
+        // Nobody's to offer: its person has the run, or its work lands.
+        let _ = t.delete_work(team, &person.user_id, run_id).await;
+        return Err(e);
+    }
     if let Some(tw) = team_work {
         super::team::record(t, team, run_id, tw).await;
     }
@@ -754,6 +794,17 @@ mod tests {
         - [ ] [modify] src/cart/total.ts: round the total once\n\
         - [x] [create] src/cart/total.test.ts: cover the rounding\n\
         Some prose that is not a task.\n";
+
+    /// The second repository's tasks go on where the first one's end, as they
+    /// do in the plan's one list.
+    #[test]
+    fn a_number_stands_for_one_task_of_the_whole_plan() {
+        let first = plan_tasks(PLAN);
+        let second = numbered_after(plan_tasks(PLAN), first.len());
+        let ids: Vec<&str> = first.iter().chain(&second).map(|t| &*t.id).collect();
+        assert_eq!(ids, ["t1", "t2", "t3", "t4"]);
+        assert!(!common::local_runs::api::run::numbers_repeat(ids));
+    }
 
     #[test]
     fn the_brief_carries_one_task_per_checklist_line_and_its_files() {

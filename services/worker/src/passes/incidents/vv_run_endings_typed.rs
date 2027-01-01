@@ -187,7 +187,7 @@ fn rounds_the_usage_limit_refused_are_not_stalls() {
     assert!(after.contains(
         "RoundEnd::Parked | RoundEnd::Incomplete | RoundEnd::Held { .. } => Ran::Unfinished"
     ));
-    assert!(after.contains("RoundEnd::Limited(why) => Ran::Limited(why)"));
+    assert!(after.contains("RoundEnd::Limited(why, _) => Ran::Limited(why)"));
     assert!(after.contains("super::end_at_usage_limit("));
     // The limit is known from the refused call's kind, before the fault
     // decision runs the round again.

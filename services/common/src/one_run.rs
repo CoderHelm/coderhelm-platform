@@ -113,6 +113,12 @@ pub fn claim_sk(canonical: &str) -> String {
 /// holds for this long.
 pub const STARTING_SECS: i64 = 300;
 
+/// The worker's word, in its health answer's `takes`, that it leaves a
+/// ticket to the person whose run holds it. One from before would start a
+/// second run of the ticket and end the person's, so nobody is given a
+/// ticket until the worker says it.
+pub const LEAVES_TO_PERSON: &str = "leaves_to_person";
+
 /// Who holds a ticket's claim, as the run table shows them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Holder {
@@ -123,13 +129,21 @@ pub struct Holder {
     pub idle_hours: i64,
     /// Seconds since the claim was taken.
     pub claim_secs: i64,
+    /// The person who took the holder run over, or started it as theirs, and
+    /// has it now ([`crate::local_runs::store::person_of`]).
+    pub person: Option<String>,
 }
 
 impl Holder {
     /// Whether the holder is still working the ticket: the same bounds as
     /// the run start's duplicate check, so a run that died can't hold a
-    /// ticket forever.
+    /// ticket forever. A run its person has is theirs until they give it
+    /// back or let it go, however long they take: a second run would write
+    /// the same change beside theirs.
     pub fn live(&self) -> bool {
+        if self.person.is_some() {
+            return true;
+        }
         match self.status.as_deref() {
             None => self.claim_secs < STARTING_SECS,
             Some("running" | "queued") => self.idle_hours < 2,
@@ -185,6 +199,14 @@ pub fn held_note(ticket_id: &str, source: &TicketSource) -> String {
     )
 }
 
+/// The note on a run its person has when its ticket comes in again.
+pub fn taken_note(who: &str) -> String {
+    format!(
+        "The ticket came in again while {who} has this run, so no second run was started. Read \
+         the ticket again before giving the run back."
+    )
+}
+
 /// The ticket's earlier runs that still wait on a person (`needs_input`)
 /// when fresh run `me` of it starts in `repo` (`owner/name`): `runs` is the
 /// ticket's runs as `(run_id, status, repo)`. A waiting run is not live, so a
@@ -215,6 +237,12 @@ pub fn ended_wait_note(new_run: &str) -> String {
         "A newer run of this ticket started ({new_run}): this run no longer waits, and the \
          ticket's work goes on there."
     )
+}
+
+/// The note on a run that didn't start because another has its ticket, whose
+/// page is `url`. The page links an address a note ends with.
+pub fn not_started_note(url: &str) -> String {
+    format!("This run didn't start: another run of the same ticket is already on it. {url}")
 }
 
 #[cfg(test)]
@@ -279,8 +307,17 @@ mod tests {
             status: status.map(str::to_string),
             idle_hours,
             claim_secs,
+            person: None,
         };
         assert_eq!(decide("R2", None), Claim::Take);
+        // A run its person has is held however long they take.
+        let mut theirs = h(Some("needs_input"), 500, 1_000_000);
+        assert_eq!(
+            decide("R2", Some(&theirs)),
+            Claim::TakeOver("R1".to_string())
+        );
+        theirs.person = Some("Priya".into());
+        assert_eq!(decide("R2", Some(&theirs)), Claim::Held("R1".to_string()));
         assert_eq!(decide("R1", Some(&h(Some("running"), 0, 9))), Claim::Take);
         for live in [
             h(Some("running"), 1, 9),
@@ -307,5 +344,40 @@ mod tests {
                 "{ended:?}"
             );
         }
+    }
+
+    /// The holder as it is read from the run's record.
+    #[test]
+    fn a_ticket_a_person_works_on_is_held_until_they_are_done() {
+        use crate::local_runs::store::person_of;
+        use aws_sdk_dynamodb::types::AttributeValue::S;
+        let h = |status: &str, local_state: &str| {
+            let run = [("status", status), ("local_state", local_state)];
+            let run = run.map(|(k, v)| (k.to_string(), S(v.into()))).into();
+            Holder {
+                run_id: "R1".into(),
+                status: Some(status.into()),
+                idle_hours: 400,
+                claim_secs: 2_000_000,
+                person: person_of(&run),
+            }
+        };
+        // However long it takes them.
+        assert_eq!(
+            decide("R2", Some(&h("needs_input", "taken_over"))),
+            Claim::Held("R1".into())
+        );
+        for over in ["cancelled", "closed", "merged", "retried", "archived"] {
+            assert_eq!(
+                decide("R2", Some(&h(over, "taken_over"))),
+                Claim::TakeOver("R1".into()),
+                "{over}"
+            );
+        }
+        // Given back, and a question nobody answered, hold nothing.
+        assert_eq!(
+            decide("R2", Some(&h("needs_input", "running"))),
+            Claim::TakeOver("R1".into())
+        );
     }
 }

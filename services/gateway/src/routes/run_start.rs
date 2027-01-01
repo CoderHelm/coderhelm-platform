@@ -174,6 +174,7 @@ pub struct StartRunResult {
 fn gate_refusal(gate: &TicketGate) -> Option<ApiError> {
     match gate {
         TicketGate::Enqueue | TicketGate::SkipInFlight | TicketGate::OpenPr(_) => None,
+        TicketGate::WithPerson(why) => Some(fail(StatusCode::CONFLICT, why)),
         TicketGate::SkipUnchanged => Some(fail(
             StatusCode::CONFLICT,
             "CoderHelm already finished this ticket and it hasn't changed since.",
@@ -203,7 +204,8 @@ async fn run_it_has(
     )
     .await
     .ok()?;
-    let r = shown_run(&runs, repo, again, chrono::Utc::now())?;
+    let now = chrono::Utc::now();
+    let r = shown_run(&runs, repo, again, now)?;
     let open = !trigger_gate::in_flight(&r.0.status, r.1);
     let (status, message) = if open {
         (
@@ -214,10 +216,11 @@ async fn run_it_has(
             ),
         )
     } else {
-        (
-            "already_running",
-            format!("CoderHelm is already working on {ticket}."),
-        )
+        let said = match r.0.waits_for {
+            Some(w) => format!("{ticket} already has a run. {}", w.said()),
+            None => format!("CoderHelm is already working on {ticket}."),
+        };
+        ("already_running", said)
     };
     Some(Ticket::Has(StartRunResult {
         status: status.into(),
@@ -240,11 +243,7 @@ fn shown_run<'a>(
     again: bool,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Option<(&'a common::log_findings::RunRef, i64)> {
-    let idle = |r: &common::log_findings::RunRef| {
-        chrono::DateTime::parse_from_rfc3339(&r.updated_at)
-            .map(|t| now.signed_duration_since(t).num_hours())
-            .unwrap_or(i64::MAX)
-    };
+    let idle = |r: &common::log_findings::RunRef| r.idle_hours(now);
     let mut own: Vec<_> = runs
         .iter()
         .filter(|r| repo.is_none_or(|x| r.repo.eq_ignore_ascii_case(x)))
@@ -603,6 +602,7 @@ async fn start_ticket(
         return Err(internal("A ticket start wasn't kept", "no record"));
     };
     message.new_run_id = Some(rec.run_id.clone());
+    message.recorded = true;
     w.send(&WorkerMessage::Ticket(message.clone()))
         .await
         .map_err(|e| internal("A run wasn't queued", e))?;
@@ -1007,6 +1007,8 @@ mod tests {
             pr_outcome: outcome.into(),
             updated_at: "2026-12-22T09:00:00Z".into(),
             repo: repo.into(),
+            waits_until: 0,
+            waits_for: None,
         }
     }
 
@@ -1034,5 +1036,10 @@ mod tests {
         // A run that died long ago holds nothing.
         let later = "2026-12-23T09:30:00Z".parse().unwrap();
         assert!(shown_run(&working, None, false, later).is_none());
+        // One that waits for a machine holds it for as long as it may wait.
+        let mut waits = working;
+        waits[1].waits_until = later.timestamp() + 1;
+        let shown = shown_run(&waits, None, true, later);
+        assert_eq!(shown.map(|(r, h)| (r.run_id.as_str(), h)), Some(("01A", 0)));
     }
 }

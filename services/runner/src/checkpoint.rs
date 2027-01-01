@@ -14,7 +14,7 @@
 //!   cloud has it: the copy goes. No network keeps it for the next try;
 //!   after [`KEEP_DAYS`] it goes too.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use runner_api::progress::Summary;
@@ -70,6 +70,7 @@ pub fn send(
     api: &Api,
     dev: &str,
     run_id: &str,
+    repo: &str,
     round: u32,
     epoch: u64,
     base_sha: &str,
@@ -116,6 +117,12 @@ pub fn send(
     );
     ob.flush(|p| api.events(dev, run_id, p))?;
     let a = api.upload(dev, run_id, &req)?;
+    if a.verdict != Verdict::Refused {
+        crate::kept::sent(run_id, repo, worktree, &tip);
+        if kind == UploadKind::Final {
+            crate::kept::all_sent(run_id);
+        }
+    }
     crate::runlog::write(
         run_id,
         "upload",
@@ -215,16 +222,67 @@ pub fn hold_copy(j: &Journal) -> crate::secrets::Held {
     )
 }
 
+/// Whether the person has the run now. Then what the round left is theirs.
+fn taken_over(api: &Api, dev: &str, j: &Journal) -> bool {
+    let said = crate::handover::whose(api, dev, &j.run_id);
+    let Some(said) = said.ok().flatten().filter(|s| s.whose == "yours") else {
+        return false;
+    };
+    let worktree = PathBuf::from(&j.worktree);
+    if !worktree.is_dir() || crate::handover::keeps(&worktree) {
+        return false;
+    }
+    let left = crate::handover::Left {
+        worktree,
+        base: j.base_sha.clone(),
+        round: j.round,
+    };
+    // One they work in already stays the one they give back.
+    let theirs = crate::handover::mine(&j.run_id);
+    if theirs.is_some_and(|mut h| crate::handover::note_whose(&mut h, &said)) {
+        crate::handover::set_aside(&j.run_id, &j.ticket_key, &j.repo, &left);
+    } else {
+        // Sent back under this round's own number, which the server compares.
+        let h = crate::handover::adopt(&j.run_id, &j.ticket_key, &j.repo, &left, j.round);
+        crate::handover::save(&crate::handover::Handed {
+            taken_at: said.taken_at,
+            ..h
+        });
+    }
+    log::event("salvage", &[("run", &j.run_id), ("result", "taken_over")]);
+    true
+}
+
+/// Writes down whose work the copies of `j` have, when an older runner made
+/// them: they go only by `kept::let_go`. `false` when that can't be written.
+fn whose_copies(j: &Journal) -> bool {
+    let own = (j.repo.as_str(), j.worktree.as_str(), j.base_sha.as_str());
+    let parts = j.parts.iter();
+    let parts = parts.map(|p| (p.repo.as_str(), p.worktree.as_str(), p.base_sha.as_str()));
+    std::iter::once(own).chain(parts).all(|(repo, copy, base)| {
+        crate::kept::is_of(&j.run_id, &j.ticket_key, (repo, Path::new(copy), base))
+    })
+}
+
 /// Salvages one kept round; answers what became of it.
 pub fn salvage(api: &Api, dev: &str, j: &Journal, key: Option<[u8; 32]>) -> Next {
     let now = chrono::Utc::now().timestamp();
+    let copy = Path::new(&j.worktree);
+    if copy.is_dir() && crate::handover::keeps(copy) {
+        // A person has it: nothing is committed there, sent or removed.
+        return Next::Leave;
+    }
     if too_old(j, now) {
+        if taken_over(api, dev, j) {
+            return Next::Leave;
+        }
         log::event("salvage_expired", &[("run", &j.run_id)]);
         return Next::Delete;
     }
     let worktree = Path::new(&j.worktree);
     let pending = j.pending.as_ref();
     let _held = hold_copy(j);
+    let mut unsaved = false;
     let uploaded: Result<Option<Verdict>, ApiError> =
         match (key, worktree.is_dir() && !j.base_sha.is_empty()) {
             (Some(k), true) => {
@@ -236,21 +294,28 @@ pub fn salvage(api: &Api, dev: &str, j: &Journal, key: Option<[u8; 32]>) -> Next
                 let kind = pending.map_or(UploadKind::Checkpoint, |p| p.kind);
                 if kind == UploadKind::Final {
                     // Anything Claude left after the round's commit.
-                    let _ =
-                        git::commit_all(worktree, &format!("{}: finish the round", j.ticket_key));
+                    let message = format!("{}: finish the round", j.ticket_key);
+                    unsaved = git::commit_all(worktree, &message).is_err();
                 }
-                send(
-                    api,
-                    dev,
-                    &j.run_id,
-                    j.round,
-                    j.epoch,
-                    &j.base_sha,
-                    &j.ticket_key,
-                    worktree,
-                    &mut ob,
-                    kind,
-                )
+                if unsaved {
+                    // Part of the work would land as all of it.
+                    crate::runlog::write(&j.run_id, "error", crate::run::NOT_SAVED);
+                    Ok(None)
+                } else {
+                    send(
+                        api,
+                        dev,
+                        &j.run_id,
+                        &j.repo,
+                        j.round,
+                        j.epoch,
+                        &j.base_sha,
+                        &j.ticket_key,
+                        worktree,
+                        &mut ob,
+                        kind,
+                    )
+                }
             }
             _ => Ok(None),
         };
@@ -270,8 +335,14 @@ pub fn salvage(api: &Api, dev: &str, j: &Journal, key: Option<[u8; 32]>) -> Next
                     ),
                 ],
             );
+            // "Try again" is also what a run its person took over answers.
+            let reached = matches!(uploaded, Err(ApiError::Refused { .. } | ApiError::Bad(_)));
+            if n == Next::Keep && reached && taken_over(api, dev, j) {
+                return Next::Leave;
+            }
             return n;
         }
+        AfterUpload::Finish(o, _) if unsaved => (o, "R-NOT-SAVED".into()),
         AfterUpload::Finish(o, c) => (o, c),
     };
     let r = api.finish(
@@ -287,6 +358,10 @@ pub fn salvage(api: &Api, dev: &str, j: &Journal, key: Option<[u8; 32]>) -> Next
         },
     );
     let mut n = after_finish(&r);
+    let reached = matches!(r, Err(ApiError::Refused { .. } | ApiError::Bad(_)));
+    if n == Next::Keep && reached && taken_over(api, dev, j) {
+        return Next::Leave;
+    }
     if code == SECRET_CODE && n == Next::Delete {
         crate::runlog::write(
             &j.run_id,
@@ -322,19 +397,38 @@ pub fn salvage(api: &Api, dev: &str, j: &Journal, key: Option<[u8; 32]>) -> Next
 
 /// Forgets a kept round (its buffer and journal) and leaves its copy.
 pub fn forget(j: &Journal) {
+    if !whose_copies(j) {
+        return;
+    }
     crate::run::clean_session(&j.session_id);
     home::remove(&home::runs_state_dir().join(&j.run_id));
     home::remove_run_files(&j.run_id);
 }
 
-/// Deletes a kept round's copy, buffer and journal.
+/// Deletes a kept round's copy, buffer and journal. Work in a copy that
+/// CoderHelm doesn't have stays on this machine (`kept::let_go`).
 pub fn delete(j: &Journal) {
+    if !whose_copies(j) {
+        // The next look tries it again.
+        return;
+    }
     // From the clone the copy belongs to (the person's or CoderHelm's).
     let wt = Path::new(&j.worktree);
     crate::project::remove_worktree_of(
         &crate::project::owner_clone(wt).unwrap_or_else(|| home::clone_dir(&j.repo)),
         wt,
     );
+    // The copies of a round across repositories, and the folder they were in.
+    for p in &j.parts {
+        let copy = Path::new(&p.worktree);
+        let clone = crate::project::owner_clone(copy);
+        let clone = clone.unwrap_or_else(|| home::clone_dir(&p.repo));
+        crate::project::remove_worktree_of(&clone, copy);
+    }
+    if let Some(folder) = wt.parent().filter(|_| !j.parts.is_empty()) {
+        // Only when nothing is left in it.
+        let _ = std::fs::remove_dir(folder);
+    }
     crate::run::clean_session(&j.session_id);
     home::remove(&home::runs_state_dir().join(&j.run_id));
     home::remove_run_files(&j.run_id);

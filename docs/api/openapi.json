@@ -984,6 +984,36 @@
         ],
         "type": "string"
       },
+      "ContextUse": {
+        "description": "Tokens the agent that works now holds in its context.",
+        "properties": {
+          "limit": {
+            "description": "The most it can hold. Left out when it isn't known.",
+            "examples": [
+              1000000
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "used": {
+            "description": "In use now.",
+            "examples": [
+              84200
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "used"
+        ],
+        "type": "object"
+      },
       "Conversation": {
         "description": "A run's conversation and progress.",
         "properties": {
@@ -5275,10 +5305,31 @@
             ],
             "type": "string"
           },
+          "by_bot": {
+            "description": "An app wrote it, not a person: its own round reads it, and no other.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
+          },
           "by_name": {
             "description": "The name people read.",
             "examples": [
               "Dana Ortiz"
+            ],
+            "type": "string"
+          },
+          "coded": {
+            "description": "A coder finished its work with it, and that work was taken. A round\nthat only got it says nothing here.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
+          },
+          "done_at": {
+            "description": "When the work done with it was in a pull request (RFC 3339).",
+            "examples": [
+              "2026-12-18T15:40:00Z"
             ],
             "type": "string"
           },
@@ -5288,6 +5339,32 @@
               ""
             ],
             "type": "string"
+          },
+          "given_before": {
+            "description": "An earlier run's coder had it, and that work never became a pull\nrequest.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
+          },
+          "had_in": {
+            "description": "The repositories of a plan across several whose coder had it.",
+            "examples": [
+              [
+                "fernway/shop"
+              ]
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "had_unknown": {
+            "description": "An earlier coder had it too, and in which repository isn't known.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
           },
           "id": {
             "description": "Unique within the run, in time order (a ULID).",
@@ -5310,6 +5387,20 @@
             ],
             "type": "string"
           },
+          "planned": {
+            "description": "The run's plan was made with it.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
+          },
+          "read_at": {
+            "description": "When its agent, having been given it, first answered or went on\nworking (RFC 3339). Empty while that isn't known: the run taking the\nmessage (`picked_at`) isn't its agent reading it.",
+            "examples": [
+              "2026-12-18T15:04:19Z"
+            ],
+            "type": "string"
+          },
           "reply": {
             "description": "The agent's first words after it read the message.",
             "examples": [
@@ -5318,14 +5409,14 @@
             "type": "string"
           },
           "route": {
-            "description": "`live`, `fix_round`, `retry` or `pr_round` ([`Route`]).",
+            "description": "`live`, `fix_round`, `retry`, `pr_round` or `carried` ([`Route`]).",
             "examples": [
               "live"
             ],
             "type": "string"
           },
           "source": {
-            "description": "`page`, `cli`, `mcp`, `api`, `pr_comment`, `slack` or `teams`.",
+            "description": "`page`, `cli`, `mcp`, `api`, `pr_comment`, `slack`, `teams`,\n`pr_review`, `ticket` or `voyage`.",
             "examples": [
               "page"
             ],
@@ -9426,6 +9517,17 @@
               }
             ]
           },
+          "now": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunNow",
+                "description": "What the run does now: whether it works, since when, with which model,\nand what you may do with it. What isn't known is left out. Null where\na run is read without asking for it."
+              }
+            ]
+          },
           "outside_change_report": {
             "description": "The report written when (part of) the fix is a change outside the code.",
             "examples": [
@@ -9627,6 +9729,16 @@
             },
             "type": "array"
           },
+          "questions_closed": {
+            "description": "Why its questions can't be answered now: somebody took the run over.",
+            "examples": [
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "questions_url": {
             "description": "The comment with the questions on the ticket or issue, when known.",
             "examples": [
@@ -9776,7 +9888,7 @@
               },
               {
                 "$ref": "#/components/schemas/RunUiProof",
-                "description": "The UI proof of the pull request's head: each criterion's scenario\non the head and the base, its frames, video, GIF and trace, and\nwhat wasn't verified and why. Null before one ran."
+                "description": "The UI proof of the pull request's head: each criterion's scenario\non the head and the base, its frames, video and trace, and\nwhat wasn't verified and why. Null before one ran."
               }
             ]
           },
@@ -10739,6 +10851,128 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "RunNow": {
+        "description": "What a run does now. A field that isn't known is left out.",
+        "properties": {
+          "can": {
+            "description": "What the person who asks may do with it now: `say`, `answer`,\n`retry`, `cancel`. What isn't here would be refused. A machine's own\nruns also have `interrupt`, `continue` and `allow` in its commands.",
+            "examples": [
+              [
+                "say",
+                "cancel"
+              ]
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "context": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ContextUse",
+                "description": "The context of the agent that works on it now."
+              }
+            ]
+          },
+          "effort": {
+            "description": "How hard that model thinks: `low`, `medium`, `high`...",
+            "examples": [
+              "high"
+            ],
+            "type": "string"
+          },
+          "last_sign_of_life": {
+            "description": "When it was last heard of (RFC 3339).",
+            "examples": [
+              "2026-12-18T15:04:21Z"
+            ],
+            "type": "string"
+          },
+          "model": {
+            "description": "The model that works on it now, by its name.",
+            "examples": [
+              "Opus 5.6"
+            ],
+            "type": "string"
+          },
+          "needs_you": {
+            "description": "Whether it waits for the person who asks.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
+          },
+          "now": {
+            "description": "What it does, waits for or came to, in one sentence.",
+            "examples": [
+              "Editing src/address/postcode.ts"
+            ],
+            "type": "string"
+          },
+          "now_since": {
+            "description": "Since when `now` is so (RFC 3339).",
+            "examples": [
+              "2026-12-18T15:04:09Z"
+            ],
+            "type": "string"
+          },
+          "phase_since": {
+            "description": "When the step it is in started (RFC 3339).",
+            "examples": [
+              "2026-12-18T14:52:40Z"
+            ],
+            "type": "string"
+          },
+          "started_at": {
+            "description": "When the run started (RFC 3339).",
+            "examples": [
+              "2026-12-18T14:41:02Z"
+            ],
+            "type": "string"
+          },
+          "tasks_done": {
+            "description": "How many tasks of its plan are done.",
+            "examples": [
+              3
+            ],
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "tasks_total": {
+            "description": "How many tasks its plan has.",
+            "examples": [
+              7
+            ],
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "working": {
+            "description": "Whether something works on it at this moment. False while it waits\nfor a person, its checks, a machine or its turn.",
+            "examples": [
+              true
+            ],
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "working",
+          "needs_you",
+          "can"
+        ],
         "type": "object"
       },
       "RunOnChange": {
@@ -11777,6 +12011,13 @@
       "RunUiProof": {
         "description": "The UI proof of the run's pull request head.",
         "properties": {
+          "asked_by": {
+            "description": "Who asked for it on this pull request alone; empty when the\nrepository's setting did.",
+            "examples": [
+              ""
+            ],
+            "type": "string"
+          },
           "base_ref": {
             "description": "The base branch.",
             "examples": [
@@ -11787,6 +12028,24 @@
           "base_side": {
             "$ref": "#/components/schemas/RunUiProofSide",
             "description": "Where the base ran."
+          },
+          "build_secs": {
+            "description": "Seconds it took in the sandbox.",
+            "examples": [
+              210
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "bytes": {
+            "description": "Bytes kept.",
+            "examples": [
+              640000
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
           },
           "conclusion": {
             "description": "The check's conclusion: `neutral`, `success` or `failure`.",
@@ -11813,6 +12072,48 @@
             "$ref": "#/components/schemas/RunUiProofSide",
             "description": "Where the head ran."
           },
+          "kept_until": {
+            "description": "The day the videos and pictures are deleted.",
+            "examples": [
+              "2027-01-21"
+            ],
+            "type": "string"
+          },
+          "limit": {
+            "description": "Why nothing was made yet: a limit was reached. Empty otherwise.",
+            "examples": [
+              ""
+            ],
+            "type": "string"
+          },
+          "made_on": {
+            "description": "The commit it was made on, when the screens haven't changed since.",
+            "examples": [
+              "abc1234def56"
+            ],
+            "type": "string"
+          },
+          "media_gone": {
+            "description": "They are deleted already.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
+          },
+          "not_made": {
+            "description": "Why the last ask for a video made none; the proof here stands. Empty\notherwise.",
+            "examples": [
+              "this pull request has used its 10 UI proofs"
+            ],
+            "type": "string"
+          },
+          "recording": {
+            "description": "It is being recorded now; the steps are what will be done.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
+          },
           "required": {
             "description": "The repository requires the proof (\"UI proof required\").",
             "examples": [
@@ -11828,11 +12129,20 @@
             "type": "boolean"
           },
           "title": {
-            "description": "The check's title on the pull request.\nThe check's title.",
+            "description": "The check's title on the pull request.",
             "examples": [
               "2 of 3 checked: both work on this pull request and were broken on `main`. 1 couldn't be checked."
             ],
             "type": "string"
+          },
+          "tokens": {
+            "description": "Model tokens it used, already counted in the run's own.",
+            "examples": [
+              9200
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
           },
           "unverified": {
             "description": "Everything not verified, always listed.",
@@ -11840,6 +12150,27 @@
               "$ref": "#/components/schemas/RunUiProofGap"
             },
             "type": "array"
+          },
+          "video": {
+            "description": "A video was made, or is being made; false: pictures only.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
+          },
+          "video_asked": {
+            "description": "A person asked for a video that isn't made yet.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
+          },
+          "waits_for": {
+            "description": "What the head's other checks still lack before it is made; empty when\nit waits for none.",
+            "examples": [
+              "test to pass and deploy to finish"
+            ],
+            "type": "string"
           },
           "why": {
             "description": "Why it didn't run or was cut, or why nothing ran; empty otherwise.",
@@ -11860,7 +12191,20 @@
           "unverified",
           "title",
           "conclusion",
-          "required"
+          "required",
+          "recording",
+          "build_secs",
+          "tokens",
+          "bytes",
+          "kept_until",
+          "video",
+          "asked_by",
+          "video_asked",
+          "waits_for",
+          "limit",
+          "not_made",
+          "made_on",
+          "media_gone"
         ],
         "type": "object"
       },
@@ -11868,9 +12212,9 @@
         "description": "One assertion of a scenario on one side.",
         "properties": {
           "desktop": {
-            "description": "The frame at 1280 wide; empty when none was kept.\nThe frame at 1280 wide.",
+            "description": "The frame at 1280 wide, by name (see `/ui-proof/media`), or a\nsimulator's by its address; empty when none was kept.",
             "examples": [
-              "https://github.com/acme/shop/blob/c0ffee/pr-7/abc1234def56/ui-proof/s0/head/a2-desktop.png?raw=true"
+              "s0/head/a2-desktop.png"
             ],
             "type": "string"
           },
@@ -11880,6 +12224,18 @@
               ""
             ],
             "type": "string"
+          },
+          "does": {
+            "description": "What is done right before it, in words.",
+            "examples": [
+              [
+                "Open `/cart`"
+              ]
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "dropped": {
             "description": "Why a frame of it was hidden by the redaction; empty when none was.",
@@ -11895,8 +12251,24 @@
             ],
             "type": "string"
           },
+          "film_at": {
+            "description": "Where its result shows in the video, in seconds.",
+            "examples": [
+              6.4
+            ],
+            "format": "float",
+            "type": "number"
+          },
+          "film_from": {
+            "description": "Where its chapter starts in the video, in seconds.",
+            "examples": [
+              3.2
+            ],
+            "format": "float",
+            "type": "number"
+          },
           "passed": {
-            "description": "True passed, false failed, null not run.",
+            "description": "True passed, false failed, null couldn't check.",
             "examples": [
               true
             ],
@@ -11929,12 +12301,15 @@
         },
         "required": [
           "says",
+          "does",
           "error",
           "desktop",
           "phone",
           "desktop_full",
           "phone_full",
-          "dropped"
+          "dropped",
+          "film_from",
+          "film_at"
         ],
         "type": "object"
       },
@@ -12060,8 +12435,16 @@
             },
             "type": "array"
           },
+          "film_secs": {
+            "description": "The video's length in seconds.",
+            "examples": [
+              14.0
+            ],
+            "format": "float",
+            "type": "number"
+          },
           "gif": {
-            "description": "The decisive moment as a GIF (head only).",
+            "description": "The GIF of a simulator's deciding moment; empty when there is none.",
             "examples": [
               ""
             ],
@@ -12081,6 +12464,13 @@
             ],
             "format": "float",
             "type": "number"
+          },
+          "skipped": {
+            "description": "Left out on purpose (the team proves only the pull request): there is\nno frame to show and nothing is missing.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
           },
           "trace": {
             "description": "The Playwright trace (zip) to download.",
@@ -12106,9 +12496,11 @@
         },
         "required": [
           "ran",
+          "skipped",
           "why",
           "assertions",
           "video",
+          "film_secs",
           "gif",
           "trace",
           "console_errors",
@@ -12121,7 +12513,7 @@
         "description": "One side and how it was reached.",
         "properties": {
           "how": {
-            "description": "`preview`, `staging`, `base_preview`, `local_app`, `ci` or `none`.",
+            "description": "`preview`, `staging`, `base_preview`, `local_app`, `ci`, `simulator` or\n`none`.",
             "examples": [
               "preview"
             ],
@@ -19106,7 +19498,7 @@
     },
     "/api/runs/{run_id}/answer": {
       "post": {
-        "description": "Answers the questions a `needs_input` run asked (its `questions`) and continues the work: the answers are posted on the ticket or issue as a reply from you, kept on the run, and the ticket starts again as a new run whose plan reads them word for word. The old run becomes `retried` with `continued_run_id` set. A run that isn't `needs_input` any more (answered, retried or closed meanwhile) is refused with `409`.",
+        "description": "Answers the questions a `needs_input` run asked (its `questions`) and continues the work: the answers are posted on the ticket or issue as a reply from you, kept on the run, and the ticket starts again as a new run whose plan reads them word for word. The old run becomes `retried` with `continued_run_id` set. A run that isn't `needs_input` any more (answered, retried or closed meanwhile), or that somebody took over, is refused with `409`.",
         "operationId": "answerRun",
         "parameters": [
           {
@@ -19396,6 +19788,16 @@
               }
             },
             "description": "Something failed on CoderHelm's side. Safe to retry reads."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The run could not be cancelled just now and goes on. Try again."
           }
         },
         "security": [
@@ -19810,6 +20212,16 @@
               }
             },
             "description": "No run with this id in the team."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Somebody has this run or another run of its ticket. `error` says who, and `run_id` is that other run."
           },
           "429": {
             "content": {

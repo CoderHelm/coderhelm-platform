@@ -2274,17 +2274,18 @@ mod tests {
         ));
         // GitHub: connecting from a session that still stands only; the
         // same holds for a sign-in, and no reader joins a gated team.
+        let connect = body(auth, "connect_team");
+        for last in ["SET github_id = :gid", "link_one_of("] {
+            assert!(before(
+                connect,
+                "check_member_session(state, &claims)",
+                last
+            ));
+            assert!(before(connect, "require_sso::check_claims(", last));
+        }
         let gh = body(auth, "github_sign_in_with_token");
-        assert!(before(
-            gh,
-            "check_member_session(state, &claims)",
-            "SET github_id = :gid"
-        ));
-        assert!(before(
-            gh,
-            "require_sso::check_claims(",
-            "SET github_id = :gid"
-        ));
+        assert!(before(gh, "connect_team(", "selfhost_landing("));
+        assert!(before(gh, "connect_team(", "github_landing("));
         assert!(before(
             gh,
             "selfhost_pre_gate(state, &super::require_sso::way_in(\"github\"))",

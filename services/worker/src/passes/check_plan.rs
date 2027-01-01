@@ -186,7 +186,13 @@ impl Repo {
         rv::workflow_lines(&self.workflows)
             .into_iter()
             .find_map(|(at, line)| {
-                if !super::is_test_cmd(&line) || line.contains("&&") || line.contains(';') {
+                // With a variable only CI sets, a file added to the line can
+                // land where its value belongs.
+                if !super::is_test_cmd(&line)
+                    || line.contains("&&")
+                    || line.contains(';')
+                    || line.contains('$')
+                {
                     return None;
                 }
                 let first = line.split_whitespace().next().unwrap_or("");
@@ -544,7 +550,7 @@ fn failing_texts(steps: &[checks::Step], codes: &[Option<i32>], output: &str) ->
                 .map(|c| format!("--- {} failed (exit {c}), last output ---", s.label()))
         })
         .collect();
-    texts_under(heads, output, "=== CoderHelm check summary ===")
+    texts_under(heads, output, checks::SUMMARY)
 }
 
 /// The text under each step's header (`None`: no header to look for),
@@ -774,6 +780,22 @@ mod tests {
         );
         assert_eq!(r.ci_test_line("e2e"), None);
         assert_eq!(r.ci_test_line(""), None);
+    }
+
+    /// A file is added at the end of CI's test line. Where the line ends in
+    /// an option whose value only CI has, the report would go to that file.
+    #[test]
+    fn a_test_line_with_a_variable_is_never_given_files() {
+        let line = |run: &str| {
+            let ci = format!("on: pull_request\njobs:\n  t:\n    steps:\n      - run: {run}\n");
+            let files = [
+                ("package.json", r#"{"scripts":{"test":"jest"}}"#),
+                ("package-lock.json", ""),
+            ];
+            repo(&files, Some(&ci)).ci_test_line("")
+        };
+        assert!(line("npx jest --ci").is_some_and(|l| l.ends_with("npx jest --ci")));
+        assert_eq!(line("npx jest --json --outputFile $REPORT"), None);
     }
 
     #[test]

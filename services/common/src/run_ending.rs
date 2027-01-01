@@ -329,6 +329,8 @@ pub struct Write {
     /// A done or waiting ending: written only while the run's own plan owes
     /// no repository ([`PLAN_GATE`]).
     plan_gate: bool,
+    /// A done ending: held to [`DONE_GATE`].
+    done: bool,
 }
 
 /// The condition every done or waiting ending is written under: the run's
@@ -340,6 +342,12 @@ pub struct Write {
 /// (`plan_continue`). A stop (an error, a person cancelling or closing it)
 /// is not held.
 pub const PLAN_GATE: &str = "(attribute_not_exists(#plan_owed) OR #plan_owed = :plan_owed_none)";
+
+/// The condition a done ending is written under: [`PLAN_GATE`], and a Retry
+/// has no repository left of the plan it took up
+/// (`plan_repos::TAKEN_UP_FIELD`), which it owes from its first step on.
+pub const DONE_GATE: &str = "(attribute_not_exists(#plan_owed) OR #plan_owed = :plan_owed_none) \
+     AND (attribute_not_exists(plan_taken_up) OR plan_taken_up = :plan_owed_none)";
 
 /// Runs this process asked a done or waiting ending for since the last
 /// [`take_gated`]: the step that asked reads, once it ends, whether the
@@ -613,6 +621,7 @@ pub fn gate(run_id: &str, end: &RunEnd) -> Write {
         sri: format!("{status}#{run_id}"),
         ending: Some(AttributeValue::M(m)),
         plan_gate: matches!(end, RunEnd::Done(_) | RunEnd::Waiting(_)),
+        done: matches!(end, RunEnd::Done(_)),
     }
 }
 
@@ -623,6 +632,7 @@ pub fn working(w: Working, run_id: &str) -> Write {
         sri: format!("{}#{run_id}", w.status()),
         ending: None,
         plan_gate: false,
+        done: false,
     }
 }
 
@@ -637,6 +647,7 @@ pub fn restored(status: &str, run_id: &str) -> Option<Write> {
         sri: format!("{status}#{run_id}"),
         ending: None,
         plan_gate: false,
+        done: false,
     })
 }
 
@@ -866,9 +877,10 @@ impl EndWrite for UpdateItemFluentBuilder {
             .expression_attribute_values(":sri", w.sri_attr());
         if w.plan_gate {
             note_gated(w);
+            let gate = if w.done { DONE_GATE } else { PLAN_GATE };
             let cond = match b.get_condition_expression().clone() {
-                Some(c) if !c.trim().is_empty() => format!("({c}) AND {PLAN_GATE}"),
-                _ => PLAN_GATE.to_string(),
+                Some(c) if !c.trim().is_empty() => format!("({c}) AND {gate}"),
+                _ => gate.to_string(),
             };
             b = b
                 .condition_expression(cond)
@@ -1418,7 +1430,7 @@ mod tests {
         assert!(taken.contains(&"R-gated-note".to_string()), "{taken:?}");
         assert!(!taken.contains(&"R-not-gated-note".to_string()));
         assert!(!take_gated().contains(&"R-gated-note".to_string()));
-        for w in [&done, &waiting] {
+        for (w, held) in [(&done, DONE_GATE), (&waiting, PLAN_GATE)] {
             assert!(w.plan_gated());
             let b = offline_update()
                 .update_expression("SET #s = :s, status_run_id = :sri")
@@ -1431,7 +1443,7 @@ mod tests {
                 .get_condition_expression()
                 .clone()
                 .unwrap_or_default();
-            assert_eq!(cond, format!("(#s = :was) AND {PLAN_GATE}"));
+            assert_eq!(cond, format!("(#s = :was) AND {held}"));
             assert_eq!(
                 b.request()
                     .get_expression_attribute_names()
@@ -1448,7 +1460,7 @@ mod tests {
                 .run_status(":s", w);
             assert_eq!(
                 alone.request().get_condition_expression().as_deref(),
-                Some(PLAN_GATE)
+                Some(held)
             );
         }
         // A stop is never held by the plan: an error or a person's cancel
@@ -1512,7 +1524,7 @@ mod tests {
         assert_eq!(placeholders(new.request()), Ok(()));
         assert_eq!(
             new.request().get_condition_expression().as_deref(),
-            Some(format!("({not_ended}) AND {PLAN_GATE}").as_str())
+            Some(format!("({not_ended}) AND {DONE_GATE}").as_str())
         );
         // A value never given, and a value nothing uses, are refused too.
         let missing = offline_update()
@@ -1676,7 +1688,16 @@ mod tests {
             let arg = call_args(text, open);
             expression(code, start + open, arg, &mut w.condition, &mut w.unread);
             if arg.contains("not_ended(") {
-                w.condition.push(":ended_cancelled :ended_closed".into());
+                w.condition.push(st::not_ended("#s").replace("#s", ""));
+            }
+            // A shared condition is a constant: its own text is read, so a
+            // value it stops using is found here too.
+            if arg.contains("store::NOT_TAKEN") {
+                w.condition.push(crate::local_runs::store::NOT_TAKEN.into());
+            }
+            if arg.contains("store::NO_MACHINE") {
+                w.condition
+                    .push(crate::local_runs::store::NO_MACHINE.into());
             }
         }
         for (needle, sigil, into) in [
@@ -1706,7 +1727,13 @@ mod tests {
         };
         gives(
             text.contains("ended_values("),
-            &[":ended_cancelled", ":ended_closed"],
+            &[
+                ":ended_cancelled",
+                ":ended_closed",
+                ":ended_merged",
+                ":ended_none",
+                ":ended_one",
+            ],
             &mut w.values,
         );
         gives(
@@ -1720,6 +1747,11 @@ mod tests {
             &mut w.values,
         );
         gives(text.contains(".run_status("), &[":sri"], &mut w.values);
+        gives(
+            text.contains("no_machine_values("),
+            &crate::local_runs::store::no_machine_values().map(|(k, _)| k),
+            &mut w.values,
+        );
         w
     }
 

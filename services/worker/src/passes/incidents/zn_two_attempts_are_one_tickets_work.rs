@@ -458,6 +458,7 @@ fn the_one_run_guards_never_cancel_the_sibling() {
         status: Some("running".into()),
         idle_hours: 0,
         claim_secs: 30,
+        person: None,
     };
     assert_eq!(one_run::decide("r2", Some(&live)), Claim::Held("r1".into()));
     // The pair's second attempt does not take that path: it is admitted by
@@ -476,7 +477,9 @@ fn the_one_run_guards_never_cancel_the_sibling() {
     // The records two attempts are read from are kept per kind of work: the
     // run notes its kind once triage has read it.
     assert!(m.contains("earned::note_work(state, &msg.team_id, run_id"));
-    assert!(m.contains("!second_attempt && is_ticket_already_running"));
+    assert!(m.contains(
+        "!is_continuation && !second_attempt {\n        if let Some(live) = run_already_on("
+    ));
 }
 
 #[test]
@@ -541,7 +544,7 @@ fn nothing_passes_the_earned_budget_the_caps_or_the_ceiling() {
     // attempt is held to: the second attempt takes the first's code path.
     let r = src("passes/rewards.rs");
     assert!(r.contains("two_attempts::attempt_budget(link, picked.budget_tokens"));
-    assert!(r.contains("bind_run_budget(picked.budget_tokens"));
+    assert!(r.contains("bind_build_budget(picked.budget_tokens"));
 }
 
 #[test]

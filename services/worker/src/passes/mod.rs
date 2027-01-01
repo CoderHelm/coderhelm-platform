@@ -24,6 +24,89 @@ const _: () = assert!(MIN_TIME_FOR_IMPLEMENT_SECS >= 150 + 120 + 180);
 
 /// The pass the checks on the open pull request run under.
 pub(crate) const PASS_CHECKS: &str = "review";
+/// The run field that says whether the plan it codes has a person's yes
+/// ([`PlanYes`]).
+const PLAN_YES: &str = "plan_yes";
+/// The run field with the branch whose code the run's plan was made on top
+/// of, kept with the plan as [`PLAN_YES`] is.
+const PLAN_ON: &str = "plan_on_branch";
+
+/// The yes a run's plan has. It is kept with the plan: a run that takes up an
+/// earlier run's plan takes this up as well ([`PlanYes::taken_up`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlanYes {
+    /// Nothing was said: nobody asked to see it, or the run is older than
+    /// this field.
+    Unsaid,
+    /// A person said yes to this plan.
+    Given,
+    /// This plan waits for a yes, whatever was said to an earlier one.
+    Waits,
+    /// The same, made because the plan the yes was to is gone.
+    Gone,
+    /// The same, made because a person's message changes what the approved
+    /// plan builds.
+    Changed,
+}
+
+impl PlanYes {
+    fn parse(kept: &str) -> PlanYes {
+        match kept {
+            "given" => PlanYes::Given,
+            "waits" => PlanYes::Waits,
+            "gone" => PlanYes::Gone,
+            "changed" => PlanYes::Changed,
+            _ => PlanYes::Unsaid,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            PlanYes::Unsaid => "",
+            PlanYes::Given => "given",
+            PlanYes::Waits => "waits",
+            PlanYes::Gone => "gone",
+            PlanYes::Changed => "changed",
+        }
+    }
+
+    fn waits(self) -> bool {
+        matches!(self, PlanYes::Waits | PlanYes::Gone | PlanYes::Changed)
+    }
+
+    /// What a run that takes up the plan of a run with `self` starts from.
+    /// `yes`: a person said yes to that very plan, with this run's message or
+    /// on that run's own question. `before`: the ticket has a yes at all,
+    /// which counts only where the earlier run says nothing of its own.
+    fn taken_up(self, yes: bool, before: bool) -> PlanYes {
+        match self {
+            _ if yes => PlanYes::Given,
+            PlanYes::Given => PlanYes::Given,
+            PlanYes::Waits | PlanYes::Gone | PlanYes::Changed => PlanYes::Waits,
+            PlanYes::Unsaid if before => PlanYes::Given,
+            PlanYes::Unsaid => PlanYes::Unsaid,
+        }
+    }
+
+    async fn of_run(state: &WorkerState, team: &str, run: &str) -> Result<PlanYes, String> {
+        let kept = local_run::land::read_text(state, team, run, PLAN_YES).await?;
+        Ok(PlanYes::parse(&kept))
+    }
+
+    /// Whether `run`'s own question about its plan was answered with a yes.
+    async fn answered(state: &WorkerState, team: &str, run: &str) -> Result<bool, String> {
+        let field = common::run_questions::FIELD_ANSWERS;
+        let kept = local_run::land::read_text(state, team, run, field).await?;
+        let given: Vec<common::run_questions::Answer> =
+            serde_json::from_str(&kept).unwrap_or_default();
+        Ok(common::foryou::plan_approved(&given))
+    }
+
+    async fn keep(self, state: &WorkerState, team: &str, run: &str) -> Result<(), String> {
+        let sets = [(PLAN_YES, attr_s(self.as_str()))];
+        local_run::tables(state).set_run(team, run, &sets).await
+    }
+}
 
 /// Other repos of the same owner that an agent tried to read or edit, by the
 /// paths it passed (`owner/other-repo/path/to/file`): a sign the ticket's
@@ -142,6 +225,35 @@ async fn send_ticket_after(state: &WorkerState, msg: &TicketMessage, delay: u64)
             false
         }
     }
+}
+
+/// Said on a ticket whose runs couldn't be read, time after time.
+pub(crate) const RUNS_UNREAD: &str = "CoderHelm couldn't check whether somebody is working on this \
+    ticket's run, so it didn't start a new one. Nothing was changed. Start it again in a few minutes.";
+
+/// Whether a person has a run of this ticket couldn't be read, so none
+/// starts now: the message is sent again a few times
+/// ([`common::model_retry::requeue_delay`]). False once the last one was
+/// tried: the run ends then ([`RUNS_UNREAD`]).
+async fn starts_once_read(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: &str,
+    why: &str,
+) -> bool {
+    let Some(delay) = common::model_retry::requeue_delay(msg.model_retries) else {
+        error!(run_id, ticket_id = %msg.ticket_id, why, "Not started: who has the ticket's runs was never read");
+        return false;
+    };
+    let mut next = msg.clone();
+    next.model_retries += 1;
+    if send_ticket_after(state, &next, delay).await {
+        warn!(run_id, ticket_id = %msg.ticket_id, why, delay, "Who has the ticket's runs wasn't read: it starts later");
+        return true;
+    }
+    let e = comes_back::NotKept::new(format!("who has the ticket's runs wasn't read ({why})"));
+    warn!(run_id, error = %e, "This ticket's message comes again");
+    true
 }
 
 /// The GitHub wait a run's error calls for, if any: the error is GitHub
@@ -512,8 +624,11 @@ async fn try_auto_continue(
     if state.config.ticket_queue_url.is_empty() {
         return Handoff::Stopped("no queue to continue on".into());
     }
-    if let Some(reason) = over_limit(state, &msg.team_id, run_id).await {
-        return Handoff::Stopped(reason);
+    // A run that comes to the cloud waits for the limit at its step's start.
+    if step != run_guard::NextStep::Moved {
+        if let Some(reason) = over_limit(state, &msg.team_id, run_id).await {
+            return Handoff::Stopped(reason);
+        }
     }
     if !steps::under_ceiling(msg.continuation) {
         return Handoff::Stopped(format!(
@@ -1103,8 +1218,13 @@ mod continuation_tests {
         // Offered, not started: like any run.
         assert!(!super::on_a_machine(&r, "mac"));
         r.lease.epoch = 1;
+        r.kind = common::local_runs::api::run::RoundKind::Plan;
         assert!(super::on_a_machine(&r, "mac"));
         assert!(!super::on_a_machine(&r, "cloud"));
+        // Its code round moved to the cloud, which hasn't begun.
+        r.kind = common::local_runs::api::run::RoundKind::Initial;
+        assert!(!super::on_a_machine(&r, "mac"));
+        r.kind = common::local_runs::api::run::RoundKind::Plan;
         // Its code went to the cloud.
         r.cloud_code_started_at = 1;
         assert!(!super::on_a_machine(&r, "mac"));
@@ -1445,13 +1565,15 @@ mod branch_update;
 pub mod change_wait;
 pub mod chat_turn;
 mod check_plan;
-mod checks;
+pub(crate) mod checks;
 pub(crate) mod ci_repro;
+pub(crate) mod ci_shell;
 pub mod code_graph;
 /// The repository's code map: brought to the base before planning, given
 /// to the planner and the coder (`common::code_map`).
 pub(crate) mod code_map;
-mod completeness;
+pub(crate) mod comes_back;
+pub(crate) mod completeness;
 pub mod conventions;
 pub mod conversation;
 /// Navigator: what each sprint item's plan and pull request add and use.
@@ -1461,6 +1583,7 @@ mod cross_repo;
 pub mod customer_guard;
 pub mod dead_base;
 pub mod dep_fix;
+pub(crate) mod deploy_failure;
 /// The repository's deploy label, read for the preview of CoderHelm's own
 /// pull request and the auto-merge gate (`common::deploy_label`).
 pub mod deploy_label;
@@ -1485,7 +1608,7 @@ mod explore_guard;
 pub mod feature;
 pub mod feedback;
 pub mod file_claims;
-mod finish_planned;
+pub(crate) mod finish_planned;
 pub mod fix_location;
 pub(crate) mod flaky;
 pub mod followup_dedupe;
@@ -1516,6 +1639,7 @@ pub mod infra_findings;
 pub mod infra_inventory;
 mod infra_repo;
 pub mod jira_comment;
+pub(crate) mod kept_work;
 pub mod knowledge;
 pub mod knowledge_sync;
 pub mod learning_wait;
@@ -1557,7 +1681,7 @@ pub mod own_review;
 pub mod own_review_ledger;
 pub mod ownership;
 pub(crate) mod person_gate;
-mod plan;
+pub(crate) mod plan;
 pub mod plan_chat;
 pub mod plan_continue;
 pub(crate) mod plan_coverage;
@@ -1566,11 +1690,14 @@ mod plan_judge;
 pub(crate) mod plan_sections;
 mod plan_shape;
 pub mod plan_sync;
+/// A plan across repositories stays whole while its tasks are ticked.
+mod plan_whole;
+pub mod planned_cases;
 /// Plugin runs, publishing, source sync and results.
 pub mod plugins;
-mod pr;
+pub(crate) mod pr;
 pub mod pr_care;
-mod pr_holder;
+pub(crate) mod pr_holder;
 pub mod pr_notify;
 pub mod pr_outcomes;
 pub mod pr_records;
@@ -1578,8 +1705,9 @@ pub mod pr_rest_fill;
 mod pr_risk;
 pub mod pr_watch;
 pub mod preview;
-mod proof;
+pub(crate) mod proof;
 pub(crate) mod proof_routes;
+pub(crate) mod pull_ended;
 mod push_checks;
 pub mod push_stop;
 pub mod quarantine;
@@ -1648,10 +1776,12 @@ pub mod review_visible;
 pub mod second_reading;
 pub mod ticket_approach;
 pub(crate) mod ui_proof;
+pub(crate) mod ui_proof_expo;
 pub mod voyage_digest;
 pub mod voyage_epic_sync;
 pub(crate) mod voyage_run;
 pub(crate) mod voyage_run_live;
+pub(crate) mod words;
 // Compiled by `build.rs` for the stamp; here only for its tests.
 pub mod auto_task;
 pub mod map_use;
@@ -1680,13 +1810,14 @@ pub mod run_notice;
 pub mod run_stop;
 pub mod run_wake;
 pub(crate) mod scope_ledger;
-mod security;
+pub(crate) mod security;
 pub mod security_fixes;
 #[cfg(test)]
 mod selfhost_links;
 mod series;
 pub(crate) mod settle;
 pub mod setup;
+pub(crate) mod shared_branch;
 pub mod skill_compat;
 pub mod skill_run;
 pub mod skill_schedule;
@@ -1772,6 +1903,26 @@ pub async fn orchestrate_ticket(
     // A run waiting for GitHub longer than one SQS delay is sent on in hops;
     // a hop touches nothing on the run (see `common::github_wait`).
     if is_continuation {
+        // Its person took it over: the run goes on when they give it back,
+        // with a step of its own.
+        match local_run::fix_route::taken_over(state, &msg.team_id, &run_id).await {
+            Ok(false) => {}
+            Ok(true) => {
+                info!(run_id, "The run is its person's: this step doesn't start");
+                return Ok(());
+            }
+            Err(e) => {
+                warn!(run_id, error = %e, "Whose the run is couldn't be read: this step comes again");
+                if send_ticket_after(state, &msg, 60).await {
+                    return Ok(());
+                }
+                // The queue delivers this message again (`comes_back`): the
+                // run hasn't failed, so this isn't one of its errors.
+                let e = comes_back::NotKept::new("a run's step couldn't be sent again");
+                warn!(run_id, error = %e, "This step's message comes again");
+                return Ok(());
+            }
+        }
         let now = chrono::Utc::now().timestamp().max(0) as u64;
         if let Some(hop) = common::github_wait::hop(msg.github_wait.until, now) {
             if send_ticket_after(state, &msg, hop).await {
@@ -1851,14 +2002,17 @@ pub async fn orchestrate_ticket(
     // duplicate, and a run that is not the pair's named second attempt never
     // passes as one.
     let second_attempt = !is_continuation && msg.attempt.as_ref().is_some_and(|l| l.is_second());
-    if !is_continuation && !second_attempt && is_ticket_already_running(state, &msg, &run_id).await
-    {
-        warn!(
-            run_id,
-            ticket_id = %msg.ticket_id,
-            "Skipping duplicate: another run for this ticket is already active"
-        );
-        return Ok(());
+    if !is_continuation && !second_attempt {
+        if let Some(live) = run_already_on(state, &msg, &run_id).await {
+            warn!(
+                run_id,
+                live = %live,
+                ticket_id = %msg.ticket_id,
+                "Skipping duplicate: another run for this ticket is already active"
+            );
+            one_run::end_queued(state, &msg, &run_id, &live).await;
+            return Ok(());
+        }
     }
     // One ticket, one run, from any source: the claim on the ticket's
     // canonical key (`common::one_run`). A second trigger for a ticket a live
@@ -1870,15 +2024,70 @@ pub async fn orchestrate_ticket(
             return Ok(());
         }
     } else if !is_continuation {
-        if let Err(live) = one_run::claim(state, &msg, &run_id).await {
+        if let Err(why) = one_run::claim(state, &msg, &run_id).await {
+            let live = match why {
+                one_run::Refused::HeldBy(live) => live,
+                // It may be somebody's now: it starts when that can be read.
+                one_run::Refused::Unread(e) => {
+                    if starts_once_read(state, &msg, &run_id, &e).await {
+                        return Ok(());
+                    }
+                    // It ends instead, and its ticket hears why once.
+                    local_run::assignee::settle(state, &mut msg).await;
+                    let mut wrote =
+                        create_run_record(state, &msg, &run_id, RecordDetail::Full).await;
+                    if let Some(e) = wrote.as_ref().err().filter(|e| !record_is_there(&***e)) {
+                        warn!(run_id, error = %common::run_fail::error_text(&**e), "Run record write failed");
+                        wrote =
+                            create_run_record(state, &msg, &run_id, RecordDetail::Minimal).await;
+                    }
+                    let now = match wrote {
+                        Ok(()) => Ok(common::run_status::QUEUED.to_string()),
+                        Err(e) if record_is_there(&*e) => status_of(state, &msg, &run_id).await,
+                        Err(e) => Err(common::run_fail::error_text(&*e)),
+                    };
+                    match now {
+                        Ok(s) if s == common::run_status::QUEUED => {}
+                        // Cancelled while it waited, or it runs: not this
+                        // message's to end, and nothing to tell.
+                        Ok(s) => {
+                            left_as_it_is(state, &msg, &run_id, &s).await;
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            let e = comes_back::NotKept::new(e);
+                            warn!(run_id, error = %e, "This run's end wasn't kept: its message comes again");
+                            return Ok(());
+                        }
+                    }
+                    let stop = common::run_ending::Stopped {
+                        reason: common::run_ending::Stop::Guard {
+                            why: RUNS_UNREAD.into(),
+                        },
+                        tried: common::run_ending::Tried::default(),
+                    };
+                    stop_run(state, &msg, &run_id, RUNS_UNREAD, stop, &usage, 0).await;
+                    // Nothing else looks at a queued run.
+                    let now = status_of(state, &msg, &run_id).await;
+                    if now.is_ok_and(|s| s == common::run_status::QUEUED) {
+                        let e = comes_back::NotKept::new("a queued run's end wasn't written");
+                        warn!(run_id, error = %e, "This run's message comes again");
+                    }
+                    release_ticket_lock(state, &msg.team_id, &msg.ticket_id).await;
+                    return Ok(());
+                }
+            };
             info!(
                 run_id,
                 live = %live,
                 ticket_id = %msg.ticket_id,
                 "Skipping duplicate: a live run holds this ticket"
             );
+            one_run::end_queued(state, &msg, &run_id, &live).await;
             return Ok(());
         }
+        // The waits before it could start (`starts_once_read`) aren't the run's.
+        msg.model_retries = 0;
     }
 
     // Who the run is for, settled once by the one step every new run of a
@@ -1900,7 +2109,14 @@ pub async fn orchestrate_ticket(
             );
             return Ok(());
         }
+        local_run::land::step_began(state, &msg.team_id, &run_id).await;
     } else if let Err(e) = create_run_record(state, &msg, &run_id, RecordDetail::Full).await {
+        // Cancelled while its message waited: it doesn't start.
+        if record_is_there(&*e) {
+            let now = status_of(state, &msg, &run_id).await.unwrap_or_default();
+            left_as_it_is(state, &msg, &run_id, &now).await;
+            return Ok(());
+        }
         // Left alone, a record that was written would sit in "running" with
         // no pass until the stuck-run sweep called it a timeout "during
         // unknown pass", and a record that wasn't would leave the ticket with
@@ -1918,7 +2134,7 @@ pub async fn orchestrate_ticket(
             fail_run(state, &msg, &run_id, &reason, &usage, 0).await;
         } else {
             // No record to fail: the ticket still hears why.
-            notify_ticket_failed(state, &msg, &run_id, &reason).await;
+            notify_ticket_failed(state, &msg, &run_id, &reason, None).await;
         }
         release_ticket_lock(state, &msg.team_id, &msg.ticket_id).await;
         return Err(reason.into());
@@ -2572,6 +2788,9 @@ async fn run_passes(
     usage: &mut TokenUsage,
     start: &std::time::Instant,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // Read before the answers of the ticket's earlier runs are added below.
+    let yes_here = common::foryou::plan_approved(&msg.answers);
+    let yes_here = *msg.plan_yes.get_or_insert(yes_here);
     // Resolve installation_id: if 0 (e.g. Jira-sourced tickets), look it up from team META
     if msg.installation_id == 0 {
         msg.installation_id = lookup_team_installation_id(state, &msg.team_id).await?;
@@ -2591,12 +2810,19 @@ async fn run_passes(
     // progress change the approach: the plan in hand is built as it stands,
     // its open gaps going to the pull request as assumptions
     // (`steps::settle_plan_stall`); only a run with no plan at all stops.
+    // What people wrote is the run's before it can wait or stop: a run that
+    // goes on after it finds it there.
+    words::arrived(state, msg, run_id).await;
+    // A step that only waits for the token limit is no planning step without
+    // progress.
+    let limited = over_limit(state, &msg.team_id, run_id).await;
     let plan_resume = if msg.same_run() {
         let st = steps::load(state, &msg.team_id, run_id).await;
         let mut resume = st.planning();
         let step = steps::step_number(msg.continuation);
         if let Some(ps) = resume
             .as_mut()
+            .filter(|_| limited.is_none())
             .filter(|p| msg.continuation > 0 && st.mark_step != step && !p.checked)
         {
             let stalled = steps::plan_stalled_after(st.mark.as_deref(), ps, st.stalled);
@@ -2644,14 +2870,19 @@ async fn run_passes(
     // The hosted plan's gate (only while billing is enforced): a new run
     // waits, its continuation kept, when the team has no model key, or its
     // Free plan's build minutes or runs are used up. It goes on by itself
-    // (`plan_wake`). The run is counted here, once, when it starts.
-    if !msg.same_run() {
+    // (`plan_wake`). The run is counted here, once, when it starts; one its
+    // person started, when CoderHelm goes on with it.
+    let given = plan_wake::uncounted(state, &msg.team_id, run_id).await;
+    if !msg.same_run() || given {
         if let Some(p) = plan_wake::start_gate(state, msg, run_id).await {
             info!(run_id, team_id = %msg.team_id, line = %p.line, "Run waits on the plan");
             let duration = start.elapsed().as_secs();
             let needs = common::run_recovery::paused(p);
             token_room::pause(state, msg, run_id, &needs, usage, duration).await;
             return Ok(());
+        }
+        if given {
+            plan_wake::counted(state, &msg.team_id, run_id).await;
         }
     }
 
@@ -2693,7 +2924,7 @@ async fn run_passes(
     // (its continuation kept), and it goes on by itself when the month
     // turns or the limit is raised (`token_room`). The ending is written
     // here, once: nothing is returned for the error path to end again.
-    if let Some(reason) = over_limit(state, &msg.team_id, run_id).await {
+    if let Some(reason) = limited {
         info!(run_id, team_id = %msg.team_id, %reason, "Run paused: the token limit is reached");
         let duration = start.elapsed().as_secs();
         let _ = end_at_usage_limit(state, msg, run_id, &reason, usage, duration).await;
@@ -2719,6 +2950,7 @@ async fn run_passes(
         msg.installation_id,
         &state.http,
     )?;
+    local_run::land::knows_own_commits(state, &github, (&msg.team_id, run_id)).await;
 
     // Load must-rules (global + repo-specific)
     let rules = load_rules(state, msg).await;
@@ -3361,6 +3593,14 @@ async fn run_passes(
 
     // --- Checkpoint Resume: skip expensive passes if we've already completed them ---
     let checkpoint = load_checkpoint(state, &msg.team_id, run_id).await;
+    // Whose work the run that is retried has, before anything of it is taken
+    // up here.
+    if let Some(prev) = msg.resume_from.as_deref() {
+        if !msg.same_run() && !prev.is_empty() && prev != run_id {
+            let t = local_run::tables(state);
+            local_run::theirs::goes_on_from(&t, (&msg.team_id, run_id), prev).await?;
+        }
+    }
     // A person's Retry of a run that finished its work (implemented, its
     // branch kept, stopped after: the pull request GitHub refused, a check)
     // goes on from that work: the earlier run's checkpoint becomes this
@@ -3461,20 +3701,144 @@ async fn run_passes(
         .resume_from
         .clone()
         .filter(|r| !same_run && !r.is_empty() && r != run_id);
-    let own_plan = if same_run {
+    let mut own_plan = if same_run {
         load_run_plan(state, msg, run_id).await
-    } else if let Some(prev) = &retried_from {
-        let taken = load_run_plan(state, msg, prev).await;
-        if let Some(p) = &taken {
-            plan::mark_plan_run(state, msg, run_id).await;
-            save_run_triage(state, msg, run_id, &p.triage, &p.used_mcp_ids, false).await;
-            info!(run_id, retried = %prev, "Retry: taking up the earlier run's plan");
-        }
-        taken
     } else {
         None
     };
+    // Whether the plan this run codes has a person's yes. The ticket's
+    // answers hold every yes it ever got; a plan has only the one that was
+    // given to it.
+    let ticket_yes = common::foryou::plan_approved(&msg.answers);
+    let mut plan_yes = if same_run {
+        PlanYes::of_run(state, &msg.team_id, run_id).await?
+    } else {
+        PlanYes::Unsaid
+    };
+    // The run's first step may have ended before it took the earlier plan up:
+    // a later step does then.
+    let said = ticket_yes || plan_yes != PlanYes::Unsaid || !msg.words.is_empty();
+    // What people wrote before this run started and no pull request has yet.
+    let words = words::open(state, msg, run_id).await?;
+    let takes_up = if same_run {
+        let from = msg.resume_from.clone();
+        // A plan that was put aside for a new one isn't taken up again.
+        let aside = plan_yes == PlanYes::Changed;
+        from.filter(|r| own_plan.is_none() && said && !aside && !r.is_empty() && r != run_id)
+    } else {
+        retried_from.clone()
+    };
+    let mut plan_on = local_run::land::read_text(state, &msg.team_id, run_id, PLAN_ON).await?;
+    let mut aside = false;
+    if let Some(prev) = &takes_up {
+        let mut taken = load_run_plan(state, msg, prev).await;
+        let theirs = PlanYes::of_run(state, &msg.team_id, prev).await?;
+        if taken.is_none() {
+            // It stopped before its new plan was there: the code that plan
+            // was to be made on stays, and so does why there is a new one.
+            let on = local_run::land::read_text(state, &msg.team_id, prev, PLAN_ON).await?;
+            if !on.is_empty() {
+                plan_on = on;
+            }
+            if theirs == PlanYes::Changed {
+                plan_yes = PlanYes::Changed;
+            }
+            let sets = [
+                (PLAN_ON, attr_s(&plan_on)),
+                (PLAN_YES, attr_s(plan_yes.as_str())),
+            ];
+            local_run::tables(state)
+                .set_run(&msg.team_id, run_id, &sets)
+                .await?;
+        }
+        if let Some(p) = &taken {
+            // Before the plan is this run's: a step that ends here leaves no
+            // plan that nothing is said of.
+            let yes = yes_here || PlanYes::answered(state, &msg.team_id, prev).await?;
+            plan_yes = theirs.taken_up(yes, ticket_yes);
+            plan_yes.keep(state, &msg.team_id, run_id).await?;
+            let yes = (plan_yes.waits(), plan_yes == PlanYes::Given);
+            aside = words::needs_new_plan(&provider, msg, &p.plan, yes, &words, usage).await?;
+            if aside {
+                // The code there is stays, and the new plan is made on it.
+                let coded = checkpoint.as_ref().map(|(_, b, _)| b.clone());
+                if let Some(b) = coded.filter(|b| !b.is_empty()) {
+                    plan_on = b;
+                }
+                if plan_yes == PlanYes::Given {
+                    plan_yes = PlanYes::Changed;
+                }
+                info!(run_id, retried = %prev, "Retry: what was written since asks for a new plan");
+                let line = "Planning again, because of what was written after the plan was made";
+                add_progress_note(state, &msg.team_id, run_id, line).await;
+            } else {
+                plan_on = local_run::land::read_text(state, &msg.team_id, prev, PLAN_ON).await?;
+            }
+            let sets = [
+                (PLAN_ON, attr_s(&plan_on)),
+                (PLAN_YES, attr_s(plan_yes.as_str())),
+            ];
+            local_run::tables(state)
+                .set_run(&msg.team_id, run_id, &sets)
+                .await?;
+            if !aside {
+                // What the plan still owes comes with it: this run isn't done
+                // either while a repository of it has no pull request.
+                plan_continue::take_over(state, &msg.team_id, prev, run_id).await;
+                plan::mark_plan_run(state, msg, run_id).await;
+                save_run_triage(state, msg, run_id, &p.triage, &p.used_mcp_ids, false).await;
+                info!(run_id, retried = %prev, "Retry: taking up the earlier run's plan");
+            }
+        }
+        if aside {
+            taken = None;
+        }
+        own_plan = taken;
+    }
+    // The planner reads them, or the coder and the checks after it do.
+    common::steer::give(&mut msg.answers, &words, own_plan.is_none());
+    // Finished code is taken up again until a coder's work with them was
+    // taken; a new plan starts before any code. That is written down before
+    // anything else happens, and the cloud does it: a machine starts from
+    // the base, and this code is on the run's branch.
+    let checkpoint = match checkpoint {
+        Some(_) if aside => {
+            checkpoint_back_to_plan(state, &msg.team_id, run_id).await;
+            Some(("plan".to_string(), String::new(), 0))
+        }
+        Some((_, branch, cycle))
+            if can_skip_implement && own_plan.is_some() && words::unread(&words) =>
+        {
+            let started = "implement_started";
+            plan_on.clone_from(&branch);
+            local_run::tables(state)
+                .set_run(&msg.team_id, run_id, &[(PLAN_ON, attr_s(&plan_on))])
+                .await?;
+            save_checkpoint(state, &msg.team_id, run_id, started, &branch, cycle, usage).await;
+            Some((started.to_string(), branch, cycle))
+        }
+        other => other,
+    };
+    let can_skip_implement = can_skip_implement
+        && checkpoint
+            .as_ref()
+            .is_some_and(|(last, ..)| !matches!(last.as_str(), "plan" | "implement_started"));
     let resumed_plan = own_plan.is_some();
+    if same_run && !resumed_plan {
+        // Its plan is gone: this run ends by what it finds now.
+        plan_continue::forget(state, &msg.team_id, run_id).await;
+    }
+    // There is a yes, but its plan isn't there: what this run plans now is a
+    // plan nobody has seen. Kept on the run, whose plan may come from a
+    // machine or a later step.
+    if !resumed_plan && !plan_yes.waits() && (ticket_yes || plan_yes == PlanYes::Given) {
+        plan_yes = if yes_here {
+            PlanYes::Gone
+        } else {
+            PlanYes::Waits
+        };
+        plan_yes.keep(state, &msg.team_id, run_id).await?;
+    }
     // The retry takes up the earlier run's branch only with its plan: the
     // commits there were made against it.
     let retry_keeps_branch = retried_from.is_some() && resumed_plan;
@@ -3812,6 +4176,9 @@ async fn run_passes(
     let mut ps = plan_resume.clone().unwrap_or_else(|| {
         steps::PlanState::new(&msg.repo_owner, &msg.repo_name, &msg.base_branch)
     });
+    if !resumed_plan {
+        ps.plans_from(chrono::Utc::now().timestamp_millis());
+    }
     if !plan_final {
         steps::save_plan(state, &msg.team_id, run_id, &ps).await;
     }
@@ -3871,6 +4238,11 @@ async fn run_passes(
         msg.base_branch = dep.branch.clone();
         stacked_on = Some(dep.clone());
     }
+    if let Some(d) = &stacked_on {
+        let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
+        let run = (msg.team_id.as_str(), run_id);
+        local_run::theirs::builds_on(&local_run::tables(state), run, (&repo, d.number)).await?;
+    }
 
     // The ticket's history (read before the repo was chosen) goes to the
     // planner.
@@ -3896,6 +4268,32 @@ async fn run_passes(
             "Ticket has history — the planner gets it"
         );
     }
+    // Commits somebody made on an earlier run's branch: the plan builds on
+    // them and the code goes on top of them (`kept_work`). Work this run
+    // has on a branch already is found by its checkpoint.
+    let coding_on = checkpoint.as_ref().is_some_and(|(_, b, _)| !b.is_empty());
+    let kept_work =
+        if coding_on || dep_run.is_some() || common::security_fixes::is_ticket(&msg.ticket_id) {
+            None
+        } else {
+            let own = match plan_on.as_str() {
+                "" => None,
+                on => kept_work::own(state, msg, run_id, &github, on).await?,
+            };
+            match own {
+                Some(k) => Some(k),
+                None => kept_work::find(state, msg, run_id, &github, &history).await?,
+            }
+        };
+    if let Some(k) = &kept_work {
+        let note = msg.ticket_history_note.get_or_insert_default();
+        let changes = k.branch == plan_on;
+        note.push_str(&if changes {
+            k.note_to_change()
+        } else {
+            k.note()
+        });
+    }
     // The cached plan is reused only when nothing that can change it has
     // changed: the ticket, what memory recalled (lessons), the history, and
     // the planner itself, and the team agents that review plans.
@@ -3906,9 +4304,10 @@ async fn run_passes(
         &context_hash,
         &memory_context,
         &format!(
-            "{}{}{approach_key}",
+            "{}{}{approach_key}{}",
             history.digest(),
-            common::run_questions::digest(&msg.answers)
+            common::run_questions::digest(&msg.answers),
+            kept_work.as_ref().map_or("", |k| k.head.as_str())
         ),
         &msg.team_instructions,
         &review_key,
@@ -3947,9 +4346,11 @@ async fn run_passes(
     // lessons): the findings stand, and the new run files what is left of
     // its drafts instead of planning again and drafting them anew.
     let findings_plan = if !resumed_plan
+        && words.is_empty()
         && !msg.same_run()
         && !context_changed
         && dep_run.is_none()
+        && kept_work.is_none()
         && lookup
             .plan
             .as_ref()
@@ -3963,15 +4364,20 @@ async fn run_passes(
         );
         match lookup.plan.clone() {
             Some(p) => Some(p),
-            None => load_cached_plan_files(state, &prefix).await,
+            None if saved_plan_dropped(state, &msg.team_id, &prefix).await => None,
+            None => load_cached_plan_files(state, &prefix, None).await,
         }
         .filter(followups::reusable_findings)
     } else {
         None
     };
     let mut plan_was_reused = false;
-    // AWS reads refused from here on are the plan's (`plan_aws_ask`).
-    let plan_started_ms = chrono::Utc::now().timestamp_millis();
+    // AWS reads refused from here on are the plan's (`plan_aws_ask`), and
+    // those since it was started when an earlier step wrote it.
+    let plan_started_ms = match ps.started_ms {
+        0 => chrono::Utc::now().timestamp_millis(),
+        since => since,
+    };
     let mut plan_result = if let Some(run) = dep_run.as_ref() {
         // The bump list is the plan: one task per lockfile, kept as this
         // run's own so a continuation reads the same one. It comes first: a
@@ -4105,6 +4511,9 @@ async fn run_passes(
             ps.planned(&open_gaps_of(&plan_result));
         }
         steps::save_plan(state, &msg.team_id, run_id, &ps).await;
+    }
+    if !resumed_plan && !words.is_empty() {
+        words::planned(state, msg, run_id).await?;
     }
     info!(run_id, "Plan complete");
     update_progress_comment(
@@ -4417,12 +4826,18 @@ async fn run_passes(
         }
         early_validation = Some(v);
     }
+    if resumed_plan && !plan_was_reused {
+        // Planned anew: what the earlier plan owed is gone.
+        plan_continue::forget(state, &msg.team_id, run_id).await;
+    }
     if !plan_final {
         // The plan is final: a step that runs out of time from here resumes
         // from it without checking it again.
         ps.checked = true;
         steps::save_plan(state, &msg.team_id, run_id, &ps).await;
     }
+    // The run's own budget is for building the plan: it starts here.
+    earned::building_starts(state, &msg.team_id, run_id).await;
 
     // --- Guard: a malformed/truncated plan must not proceed to implement ---
     // parse_openspec_files returns empty strings for any fence the model
@@ -4837,6 +5252,8 @@ async fn run_passes(
     // the plan's reason on the run page, the open pull request this run was
     // continuing decided, and the alert or ticket answered (`no_change`).
     if plan_result.tasks.starts_with(no_change::SENTINEL) {
+        // Nothing is left to do in any repository of the plan.
+        plan_continue::forget(state, &msg.team_id, run_id).await;
         no_change::finish(
             no_change::Run {
                 state,
@@ -4859,10 +5276,18 @@ async fn run_passes(
     }
 
     // An AWS read the planner was refused is asked up front, before any
-    // code: the run waits on one plain question with a grant button
-    // (`stop_judge::plan_needs_aws` settles it), never the coder hitting the
-    // same refusal halfway.
-    if !plan_result.tasks.starts_with("CLARIFICATION_NEEDED:") && !run_id.is_empty() {
+    // code, when the plan can't be built as written without it: the run
+    // waits on one plain question with a grant button, never the coder
+    // hitting the same refusal halfway. A finished plan that doesn't depend on the read
+    // is built, and the read is one line in the run's notes. The stop judge
+    // decides which, with the plan in view; when it gave no answer, a plan
+    // with its fix decided and nothing open is built and any other asks.
+    // Decided once for a plan, whichever step takes it up.
+    let mut refused: Vec<common::aws_access::Need> = Vec::new();
+    if !plan_result.tasks.starts_with("CLARIFICATION_NEEDED:")
+        && !run_id.is_empty()
+        && !ps.reads_settled
+    {
         let needs = common::aws_access::store::needs_since(
             &state.dynamo,
             &state.config.settings_table_name,
@@ -4872,11 +5297,45 @@ async fn run_passes(
         )
         .await;
         if let Some(ask) = plan_aws_ask(&needs, &msg.answers) {
-            info!(
-                run_id,
-                "The plan needs an AWS read the role lacks: asking first"
+            let picture = stop_judge::aws_reads_picture(
+                &stop_judge::Work {
+                    step: stop_judge::AWS_READS,
+                    what: "plan",
+                    title: &msg.title,
+                    body: &msg.body,
+                    written: &plan_in_short(&plan_result),
+                },
+                &needs,
             );
-            plan_result.tasks = ask;
+            if stop_judge::needs_aws_reads(
+                state,
+                &provider,
+                usage,
+                &msg.team_id,
+                run_id,
+                picture,
+                !fix_is_decided(&plan_result),
+            )
+            .await
+            {
+                info!(
+                    run_id,
+                    "The plan needs an AWS read the role lacks: asking first"
+                );
+                // Written without the read: the run the grant starts plans
+                // again with it, never builds this one.
+                plan::drop_saved_plan(state, msg, run_id).await;
+                plan_result.tasks = ask;
+                refused = needs;
+            } else {
+                info!(run_id, "The plan doesn't need the AWS read it was refused");
+                let note = stop_judge::aws_reads_note(
+                    "plan",
+                    &needs,
+                    common::public_urls::app_url(&state.config.stage),
+                );
+                add_progress_note(state, &msg.team_id, run_id, &note).await;
+            }
         }
     }
 
@@ -4884,7 +5343,11 @@ async fn run_passes(
     // The planner's questions go to the stop judge first: it proceeds on a
     // written assumption unless only a person has the answer. A proceed
     // plans again once with the assumption as the answer; a plan that still
-    // asks after that is a planner failure, never a question.
+    // asks after that is a planner failure, never a question. A decision that
+    // doesn't proceed is the one the run waits on: decided a second time, on a
+    // picture without the question, it lost the grant the first one carried,
+    // and granting the read never started the run again.
+    let mut stops: Option<stop_judge::Judged> = None;
     if plan_result.tasks.starts_with("CLARIFICATION_NEEDED:") {
         let detail = plan_result
             .tasks
@@ -4900,6 +5363,9 @@ async fn run_passes(
             &proposed,
         );
         picture.plan = plan_result.design.clone();
+        // The reads this plan was refused, not the run's earlier ones: they
+        // choose the account the grant is for.
+        picture.aws_needs = refused;
         let judged = stop_judge::decide(
             state,
             &provider,
@@ -4948,25 +5414,11 @@ async fn run_passes(
                 );
                 return plan_again_or_stop(state, msg, run_id, &mut ps, &why).await;
             }
+        } else {
+            stops = Some(judged);
         }
     }
-    if plan_result.tasks.starts_with("CLARIFICATION_NEEDED:") {
-        let judged = stop_judge::decide(
-            state,
-            &provider,
-            usage,
-            &msg.team_id,
-            &stop_judge::run_subject(run_id),
-            "",
-            stop_judge::ask_picture(
-                "plan",
-                "the planner still asks after an assumption",
-                msg,
-                &[],
-            ),
-        )
-        .await;
-
+    if let Some(judged) = stops {
         let detail = plan_result
             .tasks
             .strip_prefix("CLARIFICATION_NEEDED:")
@@ -4994,12 +5446,12 @@ async fn run_passes(
         let list_plain = stop_judge::stop_text(&judged, &common::run_questions::plain(&questions));
         let raw_github = format!(
             "❓ **Clarification needed**\n\n{list_md}\n\nReply here, or answer on the run page in \
-             CoderHelm, and I'll continue."
+             CoderHelm, and a new run starts with your answer."
         );
         let github_comment =
             formatter::format_with_voice(state, &voice, &raw_github, &provider, usage).await;
         let raw_jira = format!(
-            "{list_plain}\n\nReply here, or answer on the run page in CoderHelm, and I'll continue."
+            "{list_plain}\n\nReply here, or answer on the run page in CoderHelm, and a new run starts with your answer."
         );
         let jira_comment =
             formatter::format_with_voice(state, &voice, &raw_jira, &provider, usage).await;
@@ -5038,6 +5490,13 @@ async fn run_passes(
         close_memory(state, agent_memory.take()).await;
         return Ok(());
     }
+    // The plan goes on, also when nothing was refused while it was made. A
+    // read the coder is refused later is never the plan's: a run across
+    // repositories keeps its planning state while it codes them.
+    if ps.started_ms > 0 && !ps.reads_settled {
+        ps.reads_settled = true;
+        steps::save_plan(state, &msg.team_id, run_id, &ps).await;
+    }
 
     // Given from For you with "Draft a plan first" (`common::foryou`): the
     // plan is shown and the run waits for the person's OK before any code.
@@ -5048,6 +5507,15 @@ async fn run_passes(
     // A voyage item's plan waits the same way when the voyage's plan
     // approval asks for it (`voyage_run::plan_written`): no timer approves
     // it, and the voyage's approve page answers this run's question.
+    // An approval is for the plan the person saw, never for a new one:
+    // that one waits also when the ticket's plan was approved once.
+    let unseen = plan_yes.waits();
+    let because = match plan_yes {
+        PlanYes::Gone => common::foryou::PLAN_GONE,
+        PlanYes::Changed => common::foryou::PLAN_CHANGED,
+        _ => "",
+    };
+    let approved = plan_yes == PlanYes::Given || (ticket_yes && !unseen);
     let given = common::foryou::read_given(
         &state.dynamo,
         &state.config.settings_table_name,
@@ -5055,9 +5523,9 @@ async fn run_passes(
         &msg.ticket_id,
     )
     .await
-    .filter(|g| g.plan_first && g.approved_at == 0);
-    let voyage_owner = if given.is_none() && !common::foryou::plan_approved(&msg.answers) {
-        voyage_run_live::plan_hold(state, msg, run_id, &plan_result).await
+    .filter(|g| g.plan_first && (!approved || g.approved_at == 0));
+    let voyage_owner = if given.is_none() && !approved {
+        voyage_run_live::plan_hold(state, msg, run_id, &plan_result, unseen).await
     } else {
         None
     };
@@ -5065,9 +5533,11 @@ async fn run_passes(
     let hold_for = given
         .as_ref()
         .map(|g| g.owner_name.clone())
-        .or(voyage_owner);
+        .or(voyage_owner)
+        // Nobody left to name: the question is asked all the same.
+        .or(unseen.then(String::new));
     if let Some(owner_name) = hold_for {
-        if common::foryou::plan_approved(&msg.answers) {
+        if approved {
             if let Some(mut given) = given {
                 given.approved_at = chrono::Utc::now().timestamp();
                 if let Err(e) = common::foryou::put_given(
@@ -5117,19 +5587,40 @@ async fn run_passes(
                 picture,
             )
             .await;
-            let questions = stop_judge::questions_for(&judged, &[]);
-            let list_md =
-                stop_judge::stop_text(&judged, &common::run_questions::markdown(&questions));
-            let list_plain =
-                stop_judge::stop_text(&judged, &common::run_questions::plain(&questions));
+            let mut questions = stop_judge::questions_for(&judged, &[]);
+            if let Some(q) = questions.first_mut().filter(|_| !because.is_empty()) {
+                q.why = because.to_string();
+            }
+            // A comment shows a few lines only: the question and where to
+            // answer it. The plan and the rest are on the run's page.
+            let asked = match questions.first() {
+                Some(q) => q.question.clone(),
+                None => stop_judge::stop_text(&judged, common::foryou::PLAN_QUESTION),
+            };
+            let why = match because {
+                "" => String::new(),
+                b => format!("{b}\n\n"),
+            };
+            let page = common::start_work::run_url(run_id);
+            let find = common::start_work::find_the_issues_run();
             let github_comment = format!(
-                "**Plan ready for your OK**\n\n{list_md}\n\nApprove it on the run page in CoderHelm, \
-                 or reply here, and I'll start coding."
+                "**Plan ready for your OK**\n\n{why}{asked}\n\nApprove it on the run's page in \
+                 CoderHelm, and I'll start coding: {find}."
             );
             let jira_comment = format!(
-                "{list_plain}\n\nApprove it on the run page in CoderHelm, or reply here, and I'll start coding."
+                "{why}{asked}\n\nApprove it on the run page, and I'll start coding: {page}"
             );
-            ask_on_ticket(
+            // A Retry of this run takes its plan up, and asks for the yes too.
+            if !unseen {
+                PlanYes::Waits.keep(state, &msg.team_id, run_id).await?;
+            }
+            if !because.is_empty() {
+                add_progress_note(state, &msg.team_id, run_id, because).await;
+            }
+            // Each run's plan is its own question, whatever was asked about
+            // the ticket's earlier plans.
+            let about = format!("plan:{run_id}");
+            let unheard = ask_on_ticket_keyed(
                 state,
                 msg,
                 run_id,
@@ -5138,9 +5629,13 @@ async fn run_passes(
                 &github_comment,
                 &jira_comment,
                 "Plan ready for your OK",
+                &about,
                 &judged,
             )
             .await;
+            if unheard {
+                say_plan_is_ready(state, msg, run_id, &github).await;
+            }
             let wait = WaitingOn::answer_or(
                 &questions,
                 None,
@@ -5207,10 +5702,26 @@ async fn run_passes(
     let own_open = history
         .own_open_pr(&format!("{}/{}", msg.repo_owner, msg.repo_name))
         .map(|p| (p.number, p.branch.clone()));
-    let mut branch_name = if can_skip_implement {
-        checkpoint.as_ref().unwrap().1.clone()
+    // A run goes on where its own work is, also when a person's commits are
+    // there: picking the branch again would take it for a teammate's.
+    let kept_branch = checkpoint
+        .as_ref()
+        .filter(|(pass, branch, _)| {
+            can_skip_implement || (pass == "implement_started" && !branch.is_empty())
+        })
+        .map(|(_, branch, _)| branch.clone())
+        .or_else(|| {
+            let here = kept_work.as_ref();
+            here.filter(|k| k.is_in(&msg.repo_owner, &msg.repo_name))
+                .map(|k| k.branch.clone())
+        });
+    // A Retry still asks about a pull request somebody else opened for the
+    // ticket since; a later step of the same run was told already.
+    let ask_open_pr = kept_branch.is_none() || (!can_skip_implement && !msg.same_run());
+    let own_branch = if let Some(branch) = kept_branch {
+        branch
     } else {
-        let own_branch = match &own_open {
+        match &own_open {
             Some((number, branch)) => {
                 // Said already, with the earlier run, when it was claimed.
                 if claimed_pr != Some(*number) {
@@ -5247,7 +5758,11 @@ async fn run_passes(
                     b
                 }
             },
-        };
+        }
+    };
+    let mut branch_name = if !ask_open_pr {
+        own_branch
+    } else {
         let pair_heads = match msg.attempt.as_ref() {
             Some(_) => two_attempts_heads(&conventions, &tokens, ""),
             None => Vec::new(),
@@ -5306,7 +5821,10 @@ async fn run_passes(
     // Security fixes and dependency bumps go to a machine only when the
     // team routes their kind to one ("Where work runs"); a bump the rules
     // planned stays on the server, as mechanical rounds do.
-    let routable = !can_skip_implement && plan_result.repo_tasks.is_empty();
+    // A machine starts from the base, and this plan rests on code that is on
+    // the run's branch.
+    let on_code = !plan_on.is_empty() && branch_name == plan_on;
+    let routable = !can_skip_implement && plan_result.repo_tasks.is_empty() && !on_code;
     let only = local_run::hand_off::Only {
         team_rows_only: dep_run.is_some() || common::security_fixes::is_ticket(&msg.ticket_id),
         mechanical: dep_run.is_some(),
@@ -5314,7 +5832,7 @@ async fn run_passes(
     };
     // A plan across several repositories goes to the assignee's machine
     // only when it is ready for every one of them (`local_run::multi`).
-    let across = if !can_skip_implement && dep_run.is_none() {
+    let across = if !can_skip_implement && dep_run.is_none() && !on_code {
         repos_with_planned_files(plan_result.repo_tasks.clone()).0
     } else {
         Vec::new()
@@ -5322,18 +5840,27 @@ async fn run_passes(
     if across.len() > 1 {
         let mut parts = Vec::new();
         for rt in &across {
-            let (branch, _) = resolve_run_branch(
-                &github,
-                &rt.owner,
-                &rt.name,
-                &msg.ticket_id,
-                &conventions,
-                &tokens,
-                &rt.name.to_lowercase(),
-                "",
-                msg.attempt.as_ref(),
-            )
-            .await;
+            // The part whose branch holds somebody's commits is offered with
+            // that branch, never beside it.
+            let kept = kept_work.as_ref().filter(|k| k.is_in(&rt.owner, &rt.name));
+            let branch = match kept {
+                Some(k) => k.branch.clone(),
+                None => {
+                    resolve_run_branch(
+                        &github,
+                        &rt.owner,
+                        &rt.name,
+                        &msg.ticket_id,
+                        &conventions,
+                        &tokens,
+                        &rt.name.to_lowercase(),
+                        "",
+                        msg.attempt.as_ref(),
+                    )
+                    .await
+                    .0
+                }
+            };
             parts.push(local_run::multi::Planned {
                 owner: rt.owner.clone(),
                 name: rt.name.clone(),
@@ -5368,6 +5895,17 @@ async fn run_passes(
         // In the cloud: a person may still move it to a machine until the
         // cloud's coder first writes (`local_run::move_run`).
         local_run::hand_off::keep_for_move(state, msg, run_id, &branch_name, only).await;
+    }
+    // A machine planned it and the cloud writes its code: the limit, which
+    // didn't hold the plan, holds the run from here.
+    if !can_skip_implement {
+        if let Some(reason) = limit_after_a_machines_plan(state, &msg.team_id, run_id).await {
+            info!(run_id, team_id = %msg.team_id, %reason, "Run paused before its code: the token limit is reached");
+            close_memory(state, agent_memory.take()).await;
+            let duration = start.elapsed().as_secs();
+            let _ = end_at_usage_limit(state, msg, run_id, &reason, usage, duration).await;
+            return Ok(());
+        }
     }
     record_coder_memory_use(state, msg, run_id, &coder_memory_ids).await;
 
@@ -5840,8 +6378,9 @@ false,
 
                     feedback_parts.push(format!(
                         "CI workflow failed on PR #{pr_number} (branch: {branch_name}). Fix the failures.\n\n\
-                         {rules}Full logs:\n{trimmed_logs}",
-                        rules = resume::CI_FIX_RULES
+                         {rules}{logs}",
+                        rules = resume::CI_FIX_RULES.trim_end(),
+                        logs = common::run_round::logs_part(&trimmed_logs)
                     ));
                 }
 
@@ -5896,6 +6435,8 @@ false,
                 // With nothing else asked (no review comments), that is the
                 // whole fix and CI decides.
                 let mut fixed_by_code = false;
+                // A coder still has to do what was written to the run.
+                let for_a_coder = has_review_feedback || words::unread(&words);
                 if let Some(cause) =
                     common::lockfile_sync::cause(&common::lockfile_sync::mismatches(&feedback))
                 {
@@ -5923,7 +6464,7 @@ false,
                         &resume::lock_repair_note(&cause, &repair),
                     )
                     .await;
-                    fixed_by_code = !repair.written.is_empty() && !has_review_feedback;
+                    fixed_by_code = !repair.written.is_empty() && !for_a_coder;
                 } else if let Some(cause) = format_fix::cause(&feedback) {
                     let done = format_fix::repair(
                         &generators::LockWork {
@@ -5945,14 +6486,20 @@ false,
                         &format_fix::repair_note(&cause, &done),
                     )
                     .await;
-                    fixed_by_code = !done.written.is_empty() && !has_review_feedback;
+                    fixed_by_code = !done.written.is_empty() && !for_a_coder;
                 }
                 let fix_base =
                     round::branch_head(&github, &msg.repo_owner, &msg.repo_name, &branch_name)
                         .await;
-                let fix_wip =
-                    round::open_wip(&github, &msg.repo_owner, &msg.repo_name, &branch_name, "")
-                        .await?;
+                let fix_pr = round::Pr {
+                    state,
+                    run: (&msg.team_id, run_id),
+                    github: &github,
+                    owner: &msg.repo_owner,
+                    repo: &msg.repo_name,
+                    branch: &branch_name,
+                };
+                let fix_wip = round::open_wip(&fix_pr, "").await?;
 
                 let ran = if fixed_by_code {
                     Ok(None)
@@ -6000,12 +6547,7 @@ false,
                 match ran {
                     Ok(result) => {
                         let landed = round::land(
-                            &round::Pr {
-                                github: &github,
-                                owner: &msg.repo_owner,
-                                repo: &msg.repo_name,
-                                branch: &branch_name,
-                            },
+                            &fix_pr,
                             &fix_wip,
                             &fix_base,
                             &conventions.commit_message(
@@ -6027,6 +6569,16 @@ false,
                                 &format!("The fix for PR #{pr_number} didn't land ({why}); its work is kept on `{fix_wip}`"),
                             )
                             .await;
+                        }
+                        // On the pull request, or nothing had to change: only
+                        // now were they followed. A round whose files never
+                        // got there followed nothing.
+                        let followed = result
+                            .as_ref()
+                            .is_some_and(|r| landed.followed(!r.files_modified.is_empty()));
+                        if followed {
+                            words::coded(state, &msg.team_id, run_id).await;
+                            words::done(state, &msg.team_id, run_id, pr_number).await;
                         }
                         write_pass_trace(
                             state,
@@ -6093,8 +6645,11 @@ false,
                             .expression_attribute_values(":d", attr_n(duration))
                             .send()
                             .await;
-                        if usage_res.is_ok() {
-                            usage.mark_recorded(&delta);
+                        match usage_res {
+                            Ok(_) => usage.mark_recorded(&delta),
+                            Err(_) => {
+                                resume::record_usage(state, &msg.team_id, run_id, usage).await
+                            }
                         }
                         run_files::record_for(state, &github, msg, run_id, &branch_name).await;
 
@@ -6186,13 +6741,17 @@ false,
         // A retry that started over here (the earlier run worked in another
         // repo) keeps the ticket's branch already in this repo: commits an
         // earlier attempt made here are picked up, never reset or made twice.
-        let keep_own_branch = (same_run || retry_keeps_branch || retry_started_over)
-            && !skip_branch_reset
-            && ticket_update_pr.is_none()
-            && github
-                .get_ref(&msg.repo_owner, &msg.repo_name, &branch_name)
-                .await
-                .is_ok();
+        let on_kept_work = kept_work
+            .as_ref()
+            .is_some_and(|k| k.is_in(&msg.repo_owner, &msg.repo_name) && k.branch == branch_name);
+        let keep_own_branch =
+            (same_run || retry_keeps_branch || retry_started_over || on_kept_work)
+                && !skip_branch_reset
+                && ticket_update_pr.is_none()
+                && github
+                    .get_ref(&msg.repo_owner, &msg.repo_name, &branch_name)
+                    .await
+                    .is_ok();
         if ticket_update_pr.is_some() {
             // Progress note already posted; the branch keeps the PR's head.
         } else if keep_own_branch {
@@ -6304,6 +6863,10 @@ false,
                     ),
                 )
                 .await;
+                let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
+                let run = (msg.team_id.as_str(), run_id);
+                local_run::theirs::builds_on(&local_run::tables(state), run, (&repo, d.number))
+                    .await?;
                 stacked_on = Some(d);
             }
         }
@@ -6311,7 +6874,18 @@ false,
         // Commit the plan to the repo branch if enabled (default: off), as
         // an OpenSpec change folder (`openspec/changes/<ticket>/`).
         let commit_openspec = load_workflow_setting(state, &msg.team_id, "commit_openspec").await;
-        if commit_openspec {
+        // The files are on GitHub then: no message is passed on in them.
+        let told = match commit_openspec {
+            true => words::told(state, &msg.team_id, run_id).await,
+            false => common::steer::Told::Unread,
+        };
+        let cant_tell = told == common::steer::Told::Unread;
+        if commit_openspec && cant_tell {
+            let note = "The plan's files aren't on the branch: what was written to this run \
+                        couldn't be read, so CoderHelm can't tell whether they repeat it.";
+            add_progress_note(state, &msg.team_id, run_id, note).await;
+        }
+        if commit_openspec && !cant_tell {
             let spec_files: Vec<crate::clients::github::FileOp> =
                 common::openspec_change::change_files(
                     &msg.ticket_id,
@@ -6321,7 +6895,10 @@ false,
                     &plan_result.spec,
                 )
                 .into_iter()
-                .map(|(path, content)| crate::clients::github::FileOp::Write { path, content })
+                .map(|(path, content)| {
+                    let content = told.clean(&content, "");
+                    crate::clients::github::FileOp::Write { path, content }
+                })
                 .collect();
 
             if !spec_files.is_empty() {
@@ -6565,6 +7142,34 @@ false,
                 }
             }
         }
+        // The run recorded more repositories than its plan has now, and the
+        // whole plan couldn't be put back: it names them, and never goes on
+        // as a run of one repository.
+        if plan_result.repo_tasks.is_empty() && plan_was_reused {
+            let recorded = plan_continue::repos_of(state, &msg.team_id, run_id).await;
+            if let Some(left) = recorded.map(|r| r.owed()).filter(|o| !o.is_empty()) {
+                let why = format!(
+                    "The saved plan no longer has the tasks of every repository it was made for. \
+                     Still without a pull request: {}. Start the ticket over to plan them again.",
+                    left.join(" and ")
+                );
+                stop_run(
+                    state,
+                    msg,
+                    run_id,
+                    &why,
+                    common::run_ending::Stopped {
+                        reason: common::run_ending::Stop::Guard { why: why.clone() },
+                        tried: common::run_ending::Tried::default(),
+                    },
+                    usage,
+                    start.elapsed().as_secs(),
+                )
+                .await;
+                close_memory(state, agent_memory.take()).await;
+                return Ok(());
+            }
+        }
         if !plan_result.repo_tasks.is_empty() {
             info!(
                 run_id,
@@ -6611,6 +7216,26 @@ false,
                     repo_branches.push(b);
                     continue;
                 }
+                // The part whose branch holds somebody's commits goes on
+                // from them, as a later step goes on from this run's own.
+                if let Some(k) = kept_work
+                    .as_ref()
+                    .filter(|k| k.is_in(&repo_task.owner, &repo_task.name))
+                {
+                    save_repo_checkpoint(
+                        state,
+                        &msg.team_id,
+                        run_id,
+                        &repo_task.owner,
+                        &repo_task.name,
+                        "implement_started",
+                        &k.branch,
+                        usage,
+                    )
+                    .await;
+                    repo_branches.push(k.branch.clone());
+                    continue;
+                }
                 let (b, left) = resolve_run_branch(
                     &github,
                     &repo_task.owner,
@@ -6640,6 +7265,22 @@ false,
             } else {
                 Vec::new()
             };
+            // A repository whose pull request is merged is done, in this
+            // run or the one a Retry follows. When all of them are, the
+            // person who asked again wants more than what was merged.
+            let before = plan_continue::repos_of(state, &msg.team_id, run_id).await;
+            let before = before.map(|r| r.parts).unwrap_or_default();
+            let merged = plan_continue::merged(&github, &before).await;
+            if merged.len() < plan_repos.parts.len() {
+                for (repo, number) in &merged {
+                    if let Some(part) = plan_repos.part_mut(repo) {
+                        part.pr = *number;
+                        part.done = part.tasks;
+                        let done = format!("{repo} is done: its pull request #{number} is merged.");
+                        add_progress_note(state, &msg.team_id, run_id, &done).await;
+                    }
+                }
+            }
             // A repository an earlier step left out stays out: its tasks
             // carry their reason in the plan.
             for (repo, held) in &held_before {
@@ -6650,6 +7291,10 @@ false,
                 }
             }
             for (repo_task, branch) in plan_result.repo_tasks.iter().zip(&mut repo_branches) {
+                let full = format!("{}/{}", repo_task.owner, repo_task.name);
+                if plan_repos.part_mut(&full).is_some_and(|p| p.pr > 0) {
+                    continue;
+                }
                 let pair_heads = match msg.attempt.as_ref() {
                     Some(_) => {
                         two_attempts_heads(&conventions, &tokens, &repo_task.name.to_lowercase())
@@ -6704,6 +7349,40 @@ false,
                 asked.push(AskedPr { pr: other, judged });
             }
 
+            // Ticks that aren't of the branch a repository is built on (an
+            // earlier attempt's) go before anything counts them: the run
+            // guard's first count is where its progress starts.
+            for (rt, branch) in plan_result.repo_tasks.iter_mut().zip(&repo_branches) {
+                let full = format!("{}/{}", rt.owner, rt.name);
+                let Some(part) = plan_repos.part_mut(&full) else {
+                    continue;
+                };
+                if part.done == 0 || part.pr > 0 || !part.held.is_empty() {
+                    continue;
+                }
+                let does = first_start_does(state, &msg.team_id, run_id, &github, rt, branch);
+                let Some(cov) = does.await else {
+                    continue;
+                };
+                rt.tasks = plan_whole::ticked_as(&rt.tasks, &cov);
+                part.done = common::plan_repos::count_tasks(&rt.tasks).0;
+                plan_result.tasks = plan_whole::with_since(&plan_result.tasks, &full, &rt.tasks);
+                let mut of_repo = msg.clone();
+                of_repo.repo_owner = rt.owner.clone();
+                of_repo.repo_name = rt.name.clone();
+                plan_whole::rewrite_part(state, &of_repo, run_id, |l| {
+                    plan_whole::ticked_as(l, &cov)
+                })
+                .await;
+            }
+
+            // Known before any repository is coded: a step that is cut short
+            // leaves a run that still owes them.
+            let known = plan_repos
+                .clone()
+                .with_prs(before.iter().map(|p| (p.repo.as_str(), p.pr)));
+            plan_continue::record(state, &msg.team_id, run_id, &known).await;
+
             // The first error of a repository that didn't open its pull
             // request: what the run says when none did.
             let mut first_error: Option<Box<dyn std::error::Error + Send + Sync>> = None;
@@ -6719,7 +7398,7 @@ false,
                 let full = format!("{}/{}", repo_task.owner, repo_task.name);
                 if plan_repos
                     .part_mut(&full)
-                    .is_some_and(|p| !p.held.is_empty())
+                    .is_some_and(|p| p.pr > 0 || !p.held.is_empty())
                 {
                     continue;
                 }
@@ -6773,6 +7452,9 @@ false,
                 }
                 // Override msg repo for this iteration
                 let mut repo_msg = msg.clone();
+                repo_msg.retry_of_run |= kept_work
+                    .as_ref()
+                    .is_some_and(|k| k.is_in(&repo_task.owner, &repo_task.name));
                 repo_msg.repo_owner = repo_task.owner.clone();
                 repo_msg.repo_name = repo_task.name.clone();
 
@@ -6855,7 +7537,7 @@ false,
                 // the pipeline ended with: the plan's record and the run
                 // guard read real progress, so a step that built tasks is
                 // never counted as a step that built nothing.
-                if let Some(done) = repo_tasks_done(
+                if let Some(cov) = repo_tasks_done(
                     &github,
                     &repo_task.owner,
                     &repo_task.name,
@@ -6866,7 +7548,16 @@ false,
                 .await
                 {
                     if let Some(part) = plan_repos.part_mut(&full) {
-                        part.done = part.done.max(done);
+                        part.done = part.done.max(cov.done.len() as u32);
+                    }
+                    // The plan's one list says the same of this repository.
+                    // A branch that shows nothing done may not be shown yet:
+                    // it unticks nothing.
+                    if !cov.done.is_empty() {
+                        plan_whole::rewrite_part(state, &repo_msg, run_id, |l| {
+                            plan_coverage::checked_tasks_md(l, &cov)
+                        })
+                        .await;
                     }
                     // The whole plan's count, across its repositories: one
                     // number, so one repository's smaller count never reads
@@ -7064,6 +7755,11 @@ false,
             // request says so at its top and stays a draft.
             infra_repo::write_elsewhere(&github, &siblings, &unnamed_repos).await;
 
+            // Followed once every repository's part is in its pull request.
+            let first = pr_results.first().map_or(0, |p| p.pr_number);
+            let run = (msg.team_id.as_str(), run_id);
+            words::followed_in_all(state, run, &plan_repos, first, &merged).await;
+
             // Save checkpoint + set awaiting_ci with all PRs. The run's own
             // checkpoint names a branch of the run's repository only: the
             // others' are on their own checkpoints.
@@ -7140,6 +7836,7 @@ false,
                         run_id,
                         "Multi-repo run cancelled during orchestration — not setting awaiting_ci"
                     );
+                    resume::record_usage(state, &msg.team_id, run_id, usage).await;
                     return Ok(());
                 }
                 return Err(e.into());
@@ -7445,6 +8142,7 @@ false,
             None,
         )
         .await;
+        words::coded(state, &msg.team_id, run_id).await;
         save_checkpoint(
             state,
             &msg.team_id,
@@ -8705,6 +9403,11 @@ false,
             usage,
         )
         .await?;
+        if let Some(d) = &stacked_on {
+            let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
+            let run = (msg.team_id.as_str(), run_id);
+            local_run::theirs::builds_on(&local_run::tables(state), run, (&repo, d.number)).await?;
+        }
         let pass_start = std::time::Instant::now();
         let usage_before = usage.clone();
         let opening_evidence = impl_result.evidence.clone();
@@ -9121,17 +9824,18 @@ false,
         None
     };
     if let Some(round) = &planned_round {
-        round::record(state, &msg.team_id, run_id, round).await;
-        add_progress_note(
-            state,
-            &msg.team_id,
-            run_id,
-            &format!(
-                "{} planned task(s) are still not done: CoderHelm keeps working them on the pull request in rounds of its own",
-                planned_now
-            ),
-        )
-        .await;
+        if round::record(state, &msg.team_id, run_id, round).await {
+            add_progress_note(
+                state,
+                &msg.team_id,
+                run_id,
+                &format!(
+                    "{} planned task(s) are still not done: CoderHelm keeps working them on the pull request in rounds of its own",
+                    planned_now
+                ),
+            )
+            .await;
+        }
     }
 
     // The security fix there wasn't time for: a round of its own on the PR,
@@ -9174,7 +9878,8 @@ false,
              repo = :repo, team_repo = :tr, mcp_servers = :mcp",
         )
         .expression_attribute_names("#status", "status")
-        // Never flip a cancelled run back to awaiting_ci (would resume it).
+        // Never flip a run that ended meanwhile (cancelled, closed, merged)
+        // back to awaiting_ci: a late check result would resume it.
         .condition_expression(common::run_status::not_ended("#status"))
         .ended_values()
         .expression_attribute_values(":s", attr_s("awaiting_ci"))
@@ -9212,8 +9917,9 @@ false,
         if format!("{e:?}").contains("ConditionalCheckFailed") {
             info!(
                 run_id,
-                "Run cancelled during orchestration — not setting awaiting_ci"
+                "Run cancelled, closed or merged during orchestration — not setting awaiting_ci"
             );
+            resume::record_usage(state, &msg.team_id, run_id, usage).await;
             return Ok(());
         }
         return Err(e.into());
@@ -9323,6 +10029,8 @@ async fn plan_again_or_stop(
     }
     ps.plan_retries = ps.plan_retries.saturating_add(1);
     ps.checked = false;
+    ps.started_ms = 0;
+    ps.reads_settled = false;
     steps::save_plan(state, &msg.team_id, run_id, ps).await;
     plan::unmark_plan_run(state, msg).await;
     // A plan a person's machine wrote is asked of that machine again.
@@ -9730,7 +10438,7 @@ pub(crate) fn repos_with_planned_files(
     (kept, dropped)
 }
 
-/// How many of a repository's planned tasks its branch does, by the plan
+/// Which of a repository's planned tasks its branch does, by the plan
 /// check's measure. `None` when the plan has no file tasks or GitHub
 /// couldn't show the branch.
 async fn repo_tasks_done(
@@ -9740,13 +10448,50 @@ async fn repo_tasks_done(
     base: &str,
     branch: &str,
     tasks_md: &str,
-) -> Option<u32> {
+) -> Option<plan_coverage::Coverage> {
     let tasks = plan_coverage::tasks_for(github, owner, repo, branch, tasks_md).await;
     if tasks.is_empty() {
         return None;
     }
     let changes = plan_coverage::plan_changes(github, owner, repo, base, branch).await?;
-    Some(changes.coverage(&tasks).done.len() as u32)
+    Some(changes.coverage(&tasks))
+}
+
+/// What `branch` does of a repository's tasks when this run starts on it:
+/// nothing on a branch that starts over, and what its commits show on one
+/// kept for its open pull request. `None` for a branch the run works on
+/// already, whose ticks are its own, or when GitHub couldn't say or shows
+/// nothing done on a kept one.
+pub(crate) async fn first_start_does(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+    github: &GitHubClient,
+    rt: &plan::RepoTasks,
+    branch: &str,
+) -> Option<plan_coverage::Coverage> {
+    let (owner, repo) = (rt.owner.as_str(), rt.name.as_str());
+    let own = load_repo_checkpoint(state, team_id, run_id, owner, repo).await;
+    if own.is_some_and(|(_, b, _)| b == branch)
+        && !recover::branch_missing(github, owner, repo, branch).await
+    {
+        return None;
+    }
+    match github.find_open_pr_for_branch(owner, repo, branch).await {
+        Ok(None) => Some(Default::default()),
+        Ok(Some(_)) => {
+            let base = github.get_default_branch(owner, repo).await.ok()?;
+            // A branch that shows nothing done may not be shown yet: it
+            // unticks nothing.
+            repo_tasks_done(github, owner, repo, &base, branch, &rt.tasks)
+                .await
+                .filter(|c| !c.done.is_empty())
+        }
+        Err(e) => {
+            warn!(run_id, owner, repo, branch, error = %e, "Couldn't tell whether the branch starts over");
+            None
+        }
+    }
 }
 
 /// A compare of `<run branch>...<WIP branch>` says the WIP branch has
@@ -10006,6 +10751,17 @@ async fn repo_stall(
     out.rung = a.rung;
     out.nothing_left = a.nothing_left;
     if !a.defer.is_empty() {
+        // The list as saved now: this step's coders ticked it since.
+        let key = openspec_prefix(
+            &msg.team_id,
+            &msg.ticket_id,
+            &msg.repo_owner,
+            &msg.repo_name,
+        );
+        let now = read_s3_text(state, &format!("{key}/tasks.md")).await;
+        if let Some(now) = now.filter(|t| !t.trim().is_empty()) {
+            *plan_tasks = now;
+        }
         *plan_tasks =
             plan_coverage::with_deferred_in(plan_tasks, &format!("{owner}/{repo}"), &a.defer);
         *repo_tasks = plan_coverage::with_deferred(repo_tasks, &a.defer);
@@ -10131,6 +10887,7 @@ async fn run_repo_pipeline(
 ) -> Result<RepoPrResult, Box<dyn std::error::Error + Send + Sync>> {
     let repo_owner = &msg.repo_owner;
     let repo_name = &msg.repo_name;
+    let mut repo_tasks = repo_tasks.to_string();
 
     // This repository's own checkpoint (never the run's: that one is the
     // run repository's). A repository whose pull request is open already is
@@ -10179,11 +10936,13 @@ async fn run_repo_pipeline(
     // an earlier run.
     // Only GitHub saying the branch isn't there counts as gone: a lookup
     // that fails for a while never resets the branch it protects.
-    let branch_there = own.is_some()
-        && msg.same_run()
-        && !recover::branch_missing(github, repo_owner, repo_name, branch_name).await;
+    // In the run's first step only `kept_work` has saved one: somebody's
+    // commits this run goes on from.
+    let later = msg.same_run() || own.is_some();
+    let branch_there =
+        own.is_some() && !recover::branch_missing(github, repo_owner, repo_name, branch_name).await;
     let kept_own = keeps_repo_branch(
-        msg.same_run(),
+        later,
         own.as_ref().map(|(p, _, _)| p.as_str()),
         branch_there,
     );
@@ -10216,6 +10975,12 @@ async fn run_repo_pipeline(
             ),
         )
         .await;
+        // Nothing of an earlier attempt is on it: its ticks go, or the
+        // coder would skip those tasks.
+        if started != crate::clients::github::BranchStart::KeptOpenPr {
+            repo_tasks = plan_whole::unticked(&repo_tasks);
+            plan_whole::rewrite_part(state, msg, run_id, plan_whole::unticked).await;
+        }
         // From here the branch is this run's: a step that runs out of time
         // while building keeps it (see above), never resets it.
         save_repo_checkpoint(
@@ -10247,7 +11012,7 @@ async fn run_repo_pipeline(
     let mut repo_plan = plan::PlanResult {
         proposal: plan_result.proposal.clone(),
         design: plan_result.design.clone(),
-        tasks: repo_tasks.to_string(),
+        tasks: repo_tasks,
         spec: plan_result.spec.clone(),
         repo_tasks: vec![],
         fix: plan_result.fix.clone(),
@@ -10313,7 +11078,7 @@ async fn run_repo_pipeline(
             },
         }
     } else {
-        implement::run(
+        let work = implement::run(
             state,
             msg,
             github,
@@ -10330,7 +11095,10 @@ async fn run_repo_pipeline(
             implement_deadline,
             write_guard::RoundFor::PlanTasks,
         )
-        .await?
+        .await?;
+        let full = format!("{repo_owner}/{repo_name}");
+        words::had_in(state, &msg.team_id, run_id, &full).await;
+        work
     };
     write_pass_trace(
         state,
@@ -11005,7 +11773,12 @@ async fn run_repo_pipeline(
                 (*s, rec)
             }
         };
-        let (gaps, settled) = (s.open.clone(), settle::settled_section(&s, &rec));
+        let (mut gaps, settled) = (s.open.clone(), settle::settled_section(&s, &rec));
+        // Nothing looks at this repository's change again, so its pull
+        // request says that it wasn't judged, beside a list it kept too.
+        if ledger.update(|l| l.proof_unjudged) {
+            gaps.push(proof::not_judged());
+        }
         let items_head = work.head().await;
         pr::apply_checks(
             state,
@@ -11103,9 +11876,11 @@ async fn resume_run_to_running(state: &WorkerState, team_id: &str, run_id: &str)
         .update_expression("SET #s = :r, status_run_id = :sri, updated_at = :t REMOVE github_wait")
         // Nor a run the guard stopped: a step already queued doesn't undo it.
         .condition_expression(format!(
-            "attribute_exists(run_id) AND attribute_not_exists(guard_open) AND {}",
-            common::run_status::not_ended("#s")
+            "attribute_exists(run_id) AND attribute_not_exists(guard_open) AND {} AND {}",
+            common::run_status::not_ended("#s"),
+            common::local_runs::store::NOT_TAKEN
         ))
+        .expression_attribute_values(":taken", attr_s(common::local_runs::store::TAKEN))
         .expression_attribute_names("#s", "status")
         .expression_attribute_values(":r", attr_s("running"))
         .expression_attribute_values(
@@ -11136,10 +11911,58 @@ fn panic_reason(p: &(dyn std::any::Any + Send)) -> String {
 /// How much of the ticket a new run record carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RecordDetail {
+    /// Written only while there is no record, or the one its start left is
+    /// still queued: never over a run that was cancelled or went on.
     Full,
     /// No ticket body or images: written when the full record was refused,
-    /// so a run that can't start still has a record that says why.
+    /// so a run that can't start still has a record that says why. Never
+    /// over a record that is there: that one has the ticket's text.
     Minimal,
+}
+
+/// Whether a run's record wasn't written because one it may not replace is
+/// there ([`RecordDetail`]).
+fn record_is_there(e: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    use aws_sdk_dynamodb::{error::SdkError, operation::put_item::PutItemError};
+    e.downcast_ref::<SdkError<PutItemError>>()
+        .is_some_and(common::run_fail::is_condition_failed)
+}
+
+/// The run's status as it stands now; `""` when it has no record.
+async fn status_of(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: &str,
+) -> Result<String, String> {
+    let read = state
+        .dynamo
+        .get_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(&msg.team_id))
+        .key("run_id", attr_s(run_id))
+        .projection_expression("#s")
+        .expression_attribute_names("#s", "status")
+        .consistent_read(true)
+        .send()
+        .await
+        .map_err(|e| common::run_fail::error_text(&e))?;
+    let status = read
+        .item
+        .and_then(|i| i.get("status")?.as_s().ok().cloned());
+    Ok(status.unwrap_or_default())
+}
+
+/// A run that ended or went on (`status`) while a message to start it
+/// waited: nothing is written on it. An ended one's ticket is free again.
+async fn left_as_it_is(state: &WorkerState, msg: &TicketMessage, run_id: &str, status: &str) {
+    info!(
+        run_id,
+        status, "Not started: its run was ended or went on meanwhile"
+    );
+    use common::run_status::{ended_by_person, FAILED, OVER};
+    if ended_by_person(status) || status == FAILED || OVER.contains(&status) {
+        release_ticket_lock(state, &msg.team_id, &msg.ticket_id).await;
+    }
 }
 
 /// The reason a run that could not start gives, in plain words, with the
@@ -11229,6 +12052,18 @@ async fn create_run_record(
         )
         .item("created_at", attr_s(&now))
         .item("updated_at", attr_s(&now));
+    put = match detail {
+        // Or this very write, sent twice because its answer was lost.
+        RecordDetail::Full => put
+            .condition_expression(
+                "attribute_not_exists(run_id) OR #s = :queued OR (#s = :running AND created_at = :now)",
+            )
+            .expression_attribute_names("#s", "status")
+            .expression_attribute_values(":queued", attr_s(common::run_status::QUEUED))
+            .expression_attribute_values(":running", attr_s(common::run_status::RUNNING))
+            .expression_attribute_values(":now", attr_s(&now)),
+        RecordDetail::Minimal => put.condition_expression("attribute_not_exists(run_id)"),
+    };
     for (k, v) in common::start_work::run_fields(msg) {
         put = put.item(k, attr_s(&v));
     }
@@ -13024,7 +13859,7 @@ pub(crate) async fn add_progress_note_once(
     run_id: &str,
     field: &str,
     message: &str,
-) {
+) -> bool {
     let new = state
         .dynamo
         .update_item()
@@ -13041,6 +13876,7 @@ pub(crate) async fn add_progress_note_once(
     if new {
         add_progress_note(state, team_id, run_id, message).await;
     }
+    new
 }
 
 /// Write a conversation log to S3 for the agent log viewer: a new file per
@@ -13140,12 +13976,27 @@ async fn over_limit(state: &WorkerState, team_id: &str, run_id: &str) -> Option<
     Some(reason)
 }
 
-/// Whether a person's machine is doing the run: it codes there, or it planned
-/// it and the cloud hasn't started its code.
+/// The refusal for a run that a machine planned and the cloud is to code.
+async fn limit_after_a_machines_plan(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+) -> Option<String> {
+    let plan_on = local_run::land::rec_text(state, team_id, run_id, "plan_on").await;
+    if plan_on != common::local_runs::api::plan_here::PlanOn::Mac.as_str() {
+        return None;
+    }
+    check_budget_exceeded(state, team_id).await
+}
+
+/// Whether a person's machine is doing the run: it codes there, or its plan
+/// was the last thing done and the cloud hasn't started its code. A run whose
+/// code round moved, or was given back, is the cloud's.
 fn on_a_machine(r: &common::local_runs::store::RunRecord, plan_on: &str) -> bool {
     use common::local_runs::api::machines::Executor;
     r.executor == Executor::Local
         || (plan_on == common::local_runs::api::plan_here::PlanOn::Mac.as_str()
+            && r.kind == common::local_runs::api::run::RoundKind::Plan
             && r.cloud_code_started_at == 0
             && r.lease.epoch > 0)
 }
@@ -13395,28 +14246,33 @@ async fn end_with(
     // Check token usage against limit and send warning if needed
     check_token_usage_warning(state, &msg.team_id, usage).await;
 
-    notify_ticket_failed(state, msg, run_id, &decided.said).await;
+    notify_ticket_failed(state, msg, run_id, &decided.said, decided.waits.as_deref()).await;
 }
 
 /// Tells the ticket the run failed and why: a GitHub issue comment or a Jira
-/// comment, with a link to the run.
+/// comment, with a link to the run. `waits`: said instead for a run that only
+/// waits and goes on by itself.
 async fn notify_ticket_failed(
     state: &WorkerState,
     msg: &TicketMessage,
     run_id: &str,
     error_msg: &str,
+    waits: Option<&str>,
 ) {
     // One live comment per ticket for the run: the failure rewrites the
     // run's earlier comment (saying what it said before), says what
     // happened in plain words, and gives the one next step for its cause.
-    use common::conversation::{cause_of, failure_comment, Say};
+    use common::conversation::{cause_of, failure_comment, waiting_comment, Say};
     let run_url = format!(
         "{}/runs/detail?id={run_id}",
         common::public_urls::app_url(&state.config.stage)
     );
-    let say = |markdown: bool| {
-        Say::status("run", failure_comment(error_msg, &run_url, markdown))
-            .meaning(format!("failed {:?} {error_msg}", cause_of(error_msg)))
+    let say = |markdown: bool| match waits {
+        // The same wait again changes nothing on the ticket.
+        Some(words) => Say::status("run", waiting_comment(words, &run_url, markdown))
+            .meaning(format!("waits {words}")),
+        None => Say::status("run", failure_comment(error_msg, &run_url, markdown))
+            .meaning(format!("failed {:?} {error_msg}", cause_of(error_msg))),
     };
     // Someone who asked since (a retry, "why did it stop?") is answered
     // with the recorded reason; with nobody asking, the status stands.
@@ -13428,10 +14284,14 @@ async fn notify_ticket_failed(
                 .to_string(),
             common::truncate_str(msg.body.trim(), 1_500).to_string(),
         )
-        .state("the run failed and stopped")
-        .stopped(common::truncate_str(error_msg, 1_200))
-        .decision(common::conversation::next_step(cause_of(error_msg)))
         .link(&run_url);
+    let facts = match waits {
+        Some(words) => facts.state(format!("the run waits and goes on by itself: {words}")),
+        None => facts
+            .state("the run failed and stopped")
+            .stopped(common::truncate_str(error_msg, 1_200))
+            .decision(common::conversation::next_step(cause_of(error_msg))),
+    };
     if matches!(msg.source, TicketSource::Github) && msg.issue_number > 0 {
         if let Ok(gh) = GitHubClient::new(
             &state.secrets.github_app_id,
@@ -13454,13 +14314,17 @@ async fn notify_ticket_failed(
             }
         }
     } else if matches!(msg.source, TicketSource::Jira) && !msg.ticket_id.is_empty() {
+        let (look, title) = match waits {
+            Some(_) => ("status", "Waiting"),
+            None => ("error", "Run failed"),
+        };
         if let Err(e) = Box::pin(conversation::reply_jira(
             &replier,
             &msg.ticket_id,
             say(false),
             &facts,
-            "error",
-            "Run failed",
+            look,
+            title,
         ))
         .await
         {
@@ -13777,6 +14641,54 @@ async fn resolve_run_branch(
     }
 }
 
+/// A branch with nothing on it for a person who takes over a run that is
+/// still planned, and so starts from the base: the one the run would code on,
+/// or the next free name beside it. `None` when the run goes on somewhere
+/// else than on a branch it is given back with ([`kept_work::find`]).
+pub(crate) async fn unused_branch(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: &str,
+    github: &GitHubClient,
+) -> Option<String> {
+    let codes_on = read_checkpoint(state, &msg.team_id, run_id).await.ok()?;
+    if msg.attempt.is_some()
+        || common::security_fixes::is_ticket(&msg.ticket_id)
+        || codes_on.is_some_and(|(_, b, _)| !b.is_empty())
+    {
+        return None;
+    }
+    let conventions = load_git_conventions(state, &msg.team_id, &msg.ticket_id).await;
+    let (owner, name) = (&msg.repo_owner, &msg.repo_name);
+    let (branch, _) = resolve_run_branch(
+        github,
+        owner,
+        name,
+        &msg.ticket_id,
+        &conventions,
+        &ticket_tokens(msg),
+        "",
+        &msg.base_branch,
+        None,
+    )
+    .await;
+    if !github.ref_exists(owner, name, &branch).await.ok()? {
+        return Some(branch);
+    }
+    // An open pull request is where the run goes on.
+    let open = github.find_open_pr_for_branch(owner, name, &branch).await;
+    if open.ok()?.is_some() {
+        return None;
+    }
+    for n in 2..=crate::clients::github::MAX_ALTERNATE_BRANCH {
+        let next = format!("{branch}-{n}");
+        if !github.ref_exists(owner, name, &next).await.ok()? {
+            return Some(next);
+        }
+    }
+    None
+}
+
 /// Says once, on the run page and the ticket, that a teammate's branch was
 /// left as it is and which branch the run works on. Not a hand-off and not
 /// a failure: the run goes on.
@@ -13859,6 +14771,9 @@ pub(crate) async fn may_close_own_pr(
     number: u64,
 ) -> Result<(), String> {
     use common::agent_policy::{Agent, Outcome, Request, Wait};
+    if let Some(why) = pr_holder::person_on(state, &provider.scope.team, repo, number).await {
+        return Err(why);
+    }
     let ctx = provider.scope.ctx(Agent::Coder).repo(repo);
     let gate = crate::agent::policy::gate(state, ctx, None).with_wait(Wait::Return);
     let args = serde_json::json!({ "repo": repo, "number": number });
@@ -14315,12 +15230,50 @@ async fn ask_on_ticket(
         "",
         judged,
     )
-    .await
+    .await;
+}
+
+/// Says in a comment of its own that a plan waits for a yes: a tracker tells
+/// nobody when an earlier comment is rewritten or left as it is. Best effort.
+async fn say_plan_is_ready(
+    state: &WorkerState,
+    msg: &TicketMessage,
+    run_id: &str,
+    github: &GitHubClient,
+) {
+    use crate::passes::conversation;
+    let replier = conversation::Replier::new(state, &msg.team_id);
+    let facts = common::reply_compose::Facts::default().as_written();
+    let on_github = matches!(msg.source, TicketSource::Github);
+    let at = if on_github {
+        common::start_work::find_the_issues_run()
+    } else {
+        common::start_work::run_url(run_id)
+    };
+    let line = format!("The plan is ready for your OK on the run's page: {at}");
+    let say = common::conversation::Say::reply_all(&format!("plan-ready-{run_id}"), line);
+    let said = if on_github {
+        let (owner, name) = (&msg.repo_owner, &msg.repo_name);
+        let number = msg.issue_number;
+        conversation::reply_github(&replier, github, owner, name, number, say, &facts)
+            .await
+            .map(|_| ())
+    } else {
+        let title = "Plan ready for your OK";
+        conversation::reply_jira(&replier, &msg.ticket_id, say, &facts, "info", title)
+            .await
+            .map(|_| ())
+    };
+    if let Err(e) = said {
+        warn!(run_id, error = %e, "Could not say on the ticket that the new plan is ready");
+    }
 }
 
 /// [`ask_on_ticket`], for a notice about `key` (a decision key, or empty):
 /// one already posted with the same text, or about the same key and not
-/// decided since, is linked instead of posted again.
+/// decided since, is linked instead of posted again. `true` when the
+/// ticket got no new comment for it: CoderHelm's earlier one was rewritten, or
+/// already said the same.
 #[allow(clippy::too_many_arguments)]
 async fn ask_on_ticket_keyed(
     state: &WorkerState,
@@ -14333,7 +15286,7 @@ async fn ask_on_ticket_keyed(
     jira_title: &str,
     key: &str,
     judged: &stop_judge::Judged,
-) {
+) -> bool {
     stop_judge::keep_ask_deadline(state, &msg.team_id, run_id, judged).await;
     let text_hash = common::sha256_hex(&[
         &questions
@@ -14368,10 +15321,11 @@ async fn ask_on_ticket_keyed(
         .await;
         let url = (!earlier.url.is_empty()).then(|| earlier.url.clone());
         record_questions(state, &msg.team_id, run_id, questions, url, judged).await;
-        return;
+        return false;
     }
     let mut comment_url = None;
     let mut posted = false;
+    let mut unheard = false;
     if matches!(msg.source, TicketSource::Github) && msg.issue_number > 0 {
         match crate::passes::conversation::github(
             github,
@@ -14384,6 +15338,7 @@ async fn ask_on_ticket_keyed(
         {
             Ok(c) => {
                 posted = true;
+                unheard = c["spoke"] != "posted";
                 comment_url = c["html_url"]
                     .as_str()
                     .filter(|u| !u.is_empty())
@@ -14401,10 +15356,10 @@ async fn ask_on_ticket_keyed(
             jira_title,
         )
         .await
-        .map(|(_, link)| link)
         {
-            Ok(link) => {
+            Ok((spoke, link)) => {
                 posted = true;
+                unheard = !matches!(spoke, common::conversation::Spoke::Posted(_));
                 comment_url = link
             }
             Err(e) => warn!(run_id, error = %e, "Could not post the run's questions on the ticket"),
@@ -14426,6 +15381,7 @@ async fn ask_on_ticket_keyed(
         .await;
     }
     record_questions(state, &msg.team_id, run_id, questions, comment_url, judged).await;
+    unheard
 }
 
 /// What a run asks when it wrote no change and the ticket names no other
@@ -14505,9 +15461,50 @@ async fn record_questions(
     }
 }
 
-/// The questions a plan's `CLARIFICATION_NEEDED:` text asks, less those
-/// people answered already. When it asks only answered ones, one question
-/// says the answers didn't settle it.
+/// Whether the planner itself settled where the fix goes, left nothing open
+/// and wrote code tasks for it. A location CoderHelm worked out from the
+/// tasks, because the plan carried no decision that reads, isn't one.
+fn fix_is_decided(plan: &plan::PlanResult) -> bool {
+    let none = |lines: &[String]| lines.iter().all(|l| l.trim().is_empty());
+    plan.fix.as_ref().is_some_and(|d| {
+        d.planner_failure.trim().is_empty()
+            && none(&d.open_gaps)
+            && none(&d.questions)
+            && d.effective_location() != fix_location::FixLocation::Unknown
+    }) && fix_location::plans_code(&plan.tasks)
+}
+
+/// The plan as the stop judge reads it: where the fix goes and why, what is
+/// still open, the tasks and the design.
+fn plan_in_short(plan: &plan::PlanResult) -> String {
+    let mut s = String::new();
+    if let Some(d) = &plan.fix {
+        s.push_str(&format!(
+            "Where the fix goes: {}\nCause: {}\n",
+            d.effective_location().as_str(),
+            stop_judge::cut(&d.cause, 600)
+        ));
+        for (head, lines) in [
+            ("Looked up", &d.evidence.looked_up),
+            ("Still open", &d.open_gaps),
+            ("Question for a person", &d.questions),
+        ] {
+            for l in lines.iter().take(6) {
+                s.push_str(&format!("{head}: {}\n", stop_judge::cut(l, 200)));
+            }
+            if lines.len() > 6 {
+                s.push_str(&format!("{head}: {} more, not shown\n", lines.len() - 6));
+            }
+        }
+    }
+    s.push_str(&format!(
+        "\nTasks:\n{}\n\nDesign:\n{}",
+        stop_judge::cut(&plan.tasks, 2200),
+        stop_judge::cut(&plan.design, 1200)
+    ));
+    s
+}
+
 /// The plan's `CLARIFICATION_NEEDED:` for the AWS reads it was refused,
 /// unless a person already answered that question (the export instead).
 fn plan_aws_ask(
@@ -14528,6 +15525,9 @@ fn plan_aws_ask(
     ))
 }
 
+/// The questions a plan's `CLARIFICATION_NEEDED:` text asks, less those
+/// people answered already. When it asks only answered ones, one question
+/// says the answers didn't settle it.
 fn clarification_questions(
     detail: &str,
     answers: &[common::run_questions::Answer],
@@ -14562,7 +15562,7 @@ fn clarification_questions(
 /// Uses the ticket-index GSI. The old status-index version applied Limit(1)
 /// before its ticket filter, so any OTHER ticket's running run made this
 /// ticket look idle — the guard silently never worked for busy teams.
-async fn is_ticket_already_running(state: &WorkerState, msg: &TicketMessage, me: &str) -> bool {
+async fn run_already_on(state: &WorkerState, msg: &TicketMessage, me: &str) -> Option<String> {
     let result = state
         .dynamo
         .query()
@@ -14575,7 +15575,8 @@ async fn is_ticket_already_running(state: &WorkerState, msg: &TicketMessage, me:
         .await;
 
     match result {
-        Ok(out) => out.items().iter().any(|item| {
+        Ok(out) => out.items().iter().find_map(|item| {
+            let id = item.get("run_id").and_then(|v| v.as_s().ok())?;
             let status = item
                 .get("status")
                 .and_then(|v| v.as_s().ok())
@@ -14584,31 +15585,28 @@ async fn is_ticket_already_running(state: &WorkerState, msg: &TicketMessage, me:
             // The run's own record, written when the task was queued
             // (`common::start_work`). Past "queued" it was already worked, or
             // cancelled before it began: this message starts nothing.
-            if item
-                .get("run_id")
-                .and_then(|v| v.as_s().ok())
-                .map(String::as_str)
-                == Some(me)
-            {
-                return status != "queued";
+            if id == me {
+                return (status != "queued").then(|| id.clone());
+            }
+            // The same number in another repository is another issue.
+            if !one_run::same_ticket(msg, item) {
+                return None;
             }
             // Same staleness bounds as the gateway trigger gate — a zombie
             // run must not block the ticket forever.
-            let age_hours = item
-                .get("updated_at")
-                .and_then(|v| v.as_s().ok())
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .map(|t| chrono::Utc::now().signed_duration_since(t).num_hours())
-                .unwrap_or(i64::MAX);
-            match status {
-                "running" | "queued" => age_hours < 2,
+            let age_hours = common::local_runs::store::idle_hours(item, chrono::Utc::now());
+            let on = match status {
+                "running" => age_hours < 2,
+                // Of two that haven't started, the later one gives way.
+                "queued" => age_hours < 2 && id.as_str() < me,
                 "awaiting_ci" => age_hours < 26,
                 _ => false,
-            }
+            };
+            on.then(|| id.clone())
         }),
         Err(e) => {
             warn!("Dedup check failed, proceeding: {e}");
-            false
+            None
         }
     }
 }
@@ -15347,17 +16345,20 @@ struct PlanTaskFile {
     path: String,
     /// The task creates the file — it legitimately doesn't exist yet.
     is_new: bool,
+    /// It may come with a change the task waits for.
+    waits: bool,
 }
 
 /// Files the plan's task checklist actually changes, deduped, in order.
 /// Empty when the tasks don't follow the checklist format.
-fn plan_task_files(tasks: &str) -> Vec<PlanTaskFile> {
+fn plan_task_files(tasks: &str, repo: &str) -> Vec<PlanTaskFile> {
     // Each task's tag (`[create]`, `[modify]`, ...) says whether its file is
     // new; an untagged task keeps the old reading of its words.
-    feature::plan_files::planned_files(tasks)
+    feature::plan_files::planned_in(tasks, repo)
         .into_iter()
         .map(|f| PlanTaskFile {
             is_new: f.is_new(),
+            waits: f.waits,
             path: f.path,
         })
         .collect()
@@ -15371,7 +16372,7 @@ pub(crate) async fn plan_file_gaps(
     repo: &str,
     tasks: &str,
 ) -> Vec<String> {
-    let planned = feature::plan_files::planned_files(tasks);
+    let planned = feature::plan_files::planned_in(tasks, &format!("{owner}/{repo}"));
     let (existing, created) = feature::plan_files::paths_to_look_up(&planned, 10);
     let mut exists: HashMap<String, bool> = HashMap::new();
     for path in existing.into_iter().chain(created) {
@@ -15438,13 +16439,14 @@ async fn validate_plan(
     // text merely mentions ("follow the pattern in X", "see Y") aren't
     // changes; the regex mentions remain the fallback for a plan without
     // the checklist format.
-    let task_files = plan_task_files(&plan.tasks);
+    let here = format!("{repo_owner}/{repo_name}");
+    let task_files = plan_task_files(&plan.tasks, &here);
     let new_files: std::collections::HashSet<&str> = task_files
         .iter()
         .filter(|f| f.is_new)
         .map(|f| f.path.as_str())
         .collect();
-    let changed_files: Vec<String> = if task_files.is_empty() {
+    let changed_files: Vec<String> = if feature::plan_files::planned_files(&plan.tasks).is_empty() {
         mentioned_files.clone()
     } else {
         task_files.iter().map(|f| f.path.clone()).collect()
@@ -15459,6 +16461,7 @@ async fn validate_plan(
     let existing_expected: Vec<&String> = changed_files
         .iter()
         .filter(|p| !new_files.contains(p.as_str()))
+        .filter(|p| !task_files.iter().any(|f| f.waits && f.path == **p))
         .collect();
     // The files the plan changes all exist here: that settles the repo. A
     // plan that explains its cause by naming another repo (the API it reads,
@@ -15782,7 +16785,7 @@ Respond with ONLY one line: either "CORRECT" or "SWITCH owner/name"."#,
 
     // A task tagged [create] must not name a file that's already there; one
     // tagged [modify], [delete] or [replace] must name one that is.
-    let planned = feature::plan_files::planned_files(&plan.tasks);
+    let planned = feature::plan_files::planned_in(&plan.tasks, &here);
     let (_, created) = feature::plan_files::paths_to_look_up(&planned, 10);
     for path in created {
         let there = github
@@ -16182,21 +17185,61 @@ async fn save_checkpoint_at(
     }
 }
 
-/// Load an existing checkpoint for a run (if any).
-/// The checkpoint a Retry takes up from the run it retries: one that says
-/// the work was implemented (`implement` or a pass after it), on a branch.
-/// A run stopped before its work finished implements again, as before.
+/// The checkpoint a Retry takes up from the run it retries: one that has
+/// work on a branch. A run stopped before its work finished implements on,
+/// on that branch, also when a person's commits are there.
 pub(crate) fn retry_checkpoint(prev: Option<(String, String, u8)>) -> Option<(String, String, u8)> {
     prev.filter(|(last, branch, _)| {
         !branch.is_empty()
             && matches!(
                 last.as_str(),
-                "implement" | "security" | "pr" | "test" | "review"
+                "implement_started" | "implement" | "security" | "pr" | "test" | "review"
             )
     })
 }
 
-/// A Retry (`resume_from`) of a run whose work was done: that run's
+/// How the pull request with the branch's commits ended, when nothing goes on
+/// from them: merged, or closed when it isn't CoderHelm's own. `head` is the
+/// branch's commit: an older pull request says nothing about newer ones.
+fn branch_is_over(closed: &[serde_json::Value], head: &str) -> Option<&'static str> {
+    let mut of = closed
+        .iter()
+        .filter(|p| !head.is_empty() && p["head"]["sha"] == head);
+    if of.clone().any(|p| p["merged_at"].is_string()) {
+        return Some("merged");
+    }
+    let own = |p: &serde_json::Value| is_own_login(p["user"]["login"].as_str().unwrap_or(""));
+    of.any(|p| !own(p)).then_some("closed")
+}
+
+/// [`branch_is_over`] as GitHub says now. A branch with an open pull request
+/// isn't over, and one GitHub says nothing about is kept.
+async fn how_it_ended(
+    github: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    branch: &str,
+) -> Option<&'static str> {
+    let read = async {
+        if github
+            .find_open_pr_for_branch(owner, repo, branch)
+            .await?
+            .is_some()
+        {
+            return Ok(None);
+        }
+        let head = github.get_ref(owner, repo, branch).await?;
+        let closed = github.closed_pulls_from(owner, repo, branch).await?;
+        Ok(branch_is_over(&closed, &head))
+    };
+    let read: Result<_, Box<dyn std::error::Error + Send + Sync>> = read.await;
+    read.unwrap_or_else(|e| {
+        warn!(branch, error = %e, "Retry: the branch's pull requests couldn't be read; its work is kept");
+        None
+    })
+}
+
+/// A Retry (`resume_from`) of a run that has work on a branch: that run's
 /// checkpoint, saved as this run's (so a continuation of this run keeps
 /// it), when the earlier plan and the branch are still there.
 async fn inherited_checkpoint(
@@ -16213,25 +17256,34 @@ async fn inherited_checkpoint(
     let (last, branch, cycle) = retry_checkpoint(load_checkpoint(state, &msg.team_id, prev).await)?;
     // The plan the work was made against, and the branch holding it.
     load_run_plan(state, msg, prev).await?;
-    github
-        .get_ref(&msg.repo_owner, &msg.repo_name, &branch)
-        .await
-        .ok()
-        .filter(|head| !head.is_empty())?;
+    // Only a branch GitHub says is gone is left: a read that failed is no
+    // reason to leave the work on it.
+    if recover::branch_missing(github, &msg.repo_owner, &msg.repo_name, &branch).await {
+        return None;
+    }
+    // What was coded on it is in the base already, or its owner put it away.
+    if last == "implement_started" {
+        if let Some(how) = how_it_ended(github, &msg.repo_owner, &msg.repo_name, &branch).await {
+            let line = format!(
+                "Retry: the pull request from `{branch}` was {how}, so this run doesn't go on from it."
+            );
+            add_progress_note(state, &msg.team_id, run_id, &line).await;
+            return None;
+        }
+    }
     save_checkpoint(state, &msg.team_id, run_id, &last, &branch, cycle, usage).await;
     info!(run_id, retried = %prev, last_pass = %last, branch = %branch, "Retry: going on from the earlier run's finished work");
-    add_progress_note(
-        state,
-        &msg.team_id,
-        run_id,
-        &format!(
+    let line = match last.as_str() {
+        "implement_started" => format!("Retry: going on from the work on `{branch}`"),
+        _ => format!(
             "Retry: the work on `{branch}` is done; going on from it to the checks and the pull request"
         ),
-    )
-    .await;
+    };
+    add_progress_note(state, &msg.team_id, run_id, &line).await;
     Some((last, branch, cycle))
 }
 
+/// Load an existing checkpoint for a run (if any).
 pub(crate) async fn load_checkpoint(
     state: &WorkerState,
     team_id: &str,
@@ -16245,10 +17297,27 @@ async fn load_checkpoint_at(
     team_id: &str,
     sk: &str,
 ) -> Option<(String, String, u8)> {
+    read_checkpoint_at(state, team_id, sk).await.ok().flatten()
+}
+
+/// A run's checkpoint, told apart from one that couldn't be read.
+pub(crate) async fn read_checkpoint(
+    state: &WorkerState,
+    team_id: &str,
+    run_id: &str,
+) -> Result<Option<(String, String, u8)>, String> {
+    read_checkpoint_at(state, team_id, &run_checkpoint_key(run_id)).await
+}
+
+async fn read_checkpoint_at(
+    state: &WorkerState,
+    team_id: &str,
+    sk: &str,
+) -> Result<Option<(String, String, u8)>, String> {
     if state.config.checkpoints_table_name.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let result = state
+    let read = state
         .dynamo
         .get_item()
         .table_name(&state.config.checkpoints_table_name)
@@ -16256,16 +17325,21 @@ async fn load_checkpoint_at(
         .key("sk", AttributeValue::S(sk.to_string()))
         .send()
         .await
-        .ok()?;
-    let item = result.item()?;
-    let last_pass = item.get("last_pass")?.as_s().ok()?.clone();
-    let branch = item.get("branch")?.as_s().ok()?.clone();
-    let review_cycle = item
-        .get("review_cycle")
+        .map_err(|e| aws_sdk_dynamodb::error::DisplayErrorContext(&e).to_string())?;
+    let text = |k: &str| {
+        let v = read.item().and_then(|i| i.get(k));
+        v.and_then(|v| v.as_s().ok()).cloned()
+    };
+    let (Some(last_pass), Some(branch)) = (text("last_pass"), text("branch")) else {
+        return Ok(None);
+    };
+    let review_cycle = read
+        .item()
+        .and_then(|i| i.get("review_cycle"))
         .and_then(|v| v.as_n().ok())
         .and_then(|n| n.parse::<u8>().ok())
         .unwrap_or(0);
-    Some((last_pass, branch, review_cycle))
+    Ok(Some((last_pass, branch, review_cycle)))
 }
 
 /// Build the progress comment body for the GitHub issue.
@@ -16683,17 +17757,40 @@ struct PlanLookup {
     previous_ticket_text: Option<String>,
 }
 
+/// The text kept at `key`. A read that fails is tried again: what is there
+/// isn't taken for gone.
 async fn read_s3_text(state: &WorkerState, key: &str) -> Option<String> {
-    let output = state
-        .s3
-        .get_object()
-        .bucket(&state.config.bucket_name)
-        .key(key)
-        .send()
-        .await
-        .ok()?;
-    let bytes = output.body.collect().await.ok()?;
-    String::from_utf8(bytes.to_vec()).ok()
+    read_saved(state, key).await.ok().flatten()
+}
+
+/// A saved file: `None` when there is none, an error when it couldn't be
+/// read, tried three times.
+async fn read_saved(state: &WorkerState, key: &str) -> Result<Option<String>, ()> {
+    for tries_left in (0..3).rev() {
+        let read = state.s3.get_object();
+        let read = read.bucket(&state.config.bucket_name).key(key).send().await;
+        let failed = match read {
+            Ok(there) => match there.body.collect().await {
+                Ok(bytes) => return Ok(String::from_utf8(bytes.to_vec()).ok()),
+                Err(e) => e.to_string(),
+            },
+            Err(e) => {
+                let status = e.raw_response().map(|r| r.status().as_u16());
+                if status == Some(403) {
+                    warn!(key, "A saved file is missing or not allowed");
+                }
+                if matches!(status, Some(403 | 404)) {
+                    return Ok(None);
+                }
+                aws_sdk_s3::error::DisplayErrorContext(&e).to_string()
+            }
+        };
+        warn!(key, tries_left, error = %failed, "A saved file couldn't be read");
+        if tries_left > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    }
+    Err(())
 }
 
 /// Load an existing plan from S3 if one was already generated for this ticket.
@@ -16731,15 +17828,19 @@ async fn load_existing_plan(
     // fix belongs that plans must now have.
     let stored_key = read_s3_text(state, &format!("{prefix}/{}", plan::PLAN_KEY_FILE)).await;
     let plan = match stored_key {
-        Some(k) if k.trim() == plan_key => {
-            load_cached_plan_files(state, &prefix).await.filter(|p| {
+        Some(_) if saved_plan_dropped(state, team_id, &prefix).await => {
+            info!("Cached plan was dropped — re-planning");
+            None
+        }
+        Some(k) if k.trim() == plan_key => load_cached_plan_files(state, &prefix, None)
+            .await
+            .filter(|p| {
                 let decided = p.fix.is_some();
                 if !decided {
                     info!("Cached plan has no decision on where the fix belongs — re-planning");
                 }
                 decided
-            })
-        }
+            }),
         Some(_) => {
             info!("Cached plan was made under a different key (lessons, history or planner changed) — re-planning");
             None
@@ -16750,6 +17851,15 @@ async fn load_existing_plan(
         plan,
         hash_changed: false,
         previous_ticket_text: None,
+    }
+}
+
+/// Whether the plan saved under `prefix` is not to be taken up again
+/// (`plan::is_dropped`). One from before the run file existed is.
+async fn saved_plan_dropped(state: &WorkerState, team_id: &str, prefix: &str) -> bool {
+    match read_s3_text(state, &format!("{prefix}/{}", plan::PLAN_RUN_FILE)).await {
+        Some(owner) => plan::is_dropped(state, team_id, &owner).await,
+        None => false,
     }
 }
 
@@ -16850,7 +17960,12 @@ pub(crate) async fn load_run_plan(
         info!(run_id, plan_run = %owner.trim(), "Cached plan belongs to another run — planning again");
         return None;
     }
-    let plan = load_cached_plan_files(state, &prefix).await?;
+    if plan::is_dropped(state, &msg.team_id, run_id).await {
+        info!(run_id, "The run dropped its plan — planning again");
+        return None;
+    }
+    let had = plan_continue::repos_of(state, &msg.team_id, run_id).await;
+    let plan = load_cached_plan_files(state, &prefix, had.as_ref()).await?;
     if plan.tasks.trim().is_empty() {
         return None;
     }
@@ -17009,7 +18124,7 @@ pub(crate) async fn plan_files_of(
         return None;
     }
     let prefix = openspec_prefix(team_id, ticket_id, owner, repo);
-    load_cached_plan_files(state, &prefix)
+    load_cached_plan_files(state, &prefix, None)
         .await
         .filter(|p| !p.tasks.trim().is_empty())
 }
@@ -17024,33 +18139,29 @@ fn may_be_empty(name: &str) -> bool {
     matches!(name, "spec.md" | "design.md")
 }
 
-async fn load_cached_plan_files(state: &WorkerState, prefix: &str) -> Option<plan::PlanResult> {
+/// `had`: the repositories the plan's run recorded, for a saved list that
+/// lost them (`plan_whole`).
+async fn load_cached_plan_files(
+    state: &WorkerState,
+    prefix: &str,
+    had: Option<&common::plan_repos::PlanRepos>,
+) -> Option<plan::PlanResult> {
     let mut files = std::collections::HashMap::new();
     for name in &["proposal.md", "design.md", "tasks.md", "spec.md"] {
-        let key = format!("{prefix}/{name}");
-        match state
-            .s3
-            .get_object()
-            .bucket(&state.config.bucket_name)
-            .key(&key)
-            .send()
-            .await
-        {
-            Ok(output) => {
-                let bytes = output.body.collect().await.ok()?;
-                let text = String::from_utf8(bytes.to_vec()).ok()?;
-                if text.trim().is_empty() && !may_be_empty(name) {
-                    return None;
-                }
-                files.insert(*name, text);
-            }
-            Err(_) => return None,
+        let text = read_s3_text(state, &format!("{prefix}/{name}")).await?;
+        if text.trim().is_empty() && !may_be_empty(name) {
+            return None;
         }
+        files.insert(*name, text);
     }
 
-    let tasks = files.remove("tasks.md").unwrap_or_default();
+    let mut tasks = files.remove("tasks.md").unwrap_or_default();
+    let proposal = files.remove("proposal.md").unwrap_or_default();
+    if let Some(whole) = plan_whole::whole_again(state, prefix, &proposal, &tasks, had).await {
+        tasks = whole;
+    }
     Some(plan::PlanResult {
-        proposal: files.remove("proposal.md").unwrap_or_default(),
+        proposal,
         design: files.remove("design.md").unwrap_or_default(),
         // A plan across repositories is one after it is read back too: a
         // later step that lost them worked in one repository only.
@@ -17384,7 +18495,7 @@ mod plan_cap_tests {
                      - [ ] src/a.ts: Also add the export\n\
                      Some prose mentioning docs/guide.md\n\
                      - [ ] Verify: nothing";
-        let files = plan_task_files(tasks);
+        let files = plan_task_files(tasks, "acme/web");
         let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(paths, vec!["src/a.ts", "src/b.ts"]);
     }
@@ -17394,7 +18505,7 @@ mod plan_cap_tests {
         let tasks = "- [ ] src/new_widget.tsx: Create the widget component\n\
                      - [ ] src/index.ts: Export the widget\n\
                      - [ ] test/widget.test.tsx: New test for the widget";
-        let files = plan_task_files(tasks);
+        let files = plan_task_files(tasks, "acme/web");
         assert!(files[0].is_new);
         assert!(!files[1].is_new);
         assert!(files[2].is_new);
@@ -17402,8 +18513,10 @@ mod plan_cap_tests {
 
     #[test]
     fn plans_without_a_checklist_fall_back() {
-        assert!(plan_task_files("Update the handler in src/a.ts and src/b.ts").is_empty());
-        assert!(plan_task_files("NO_CHANGES_NEEDED: already done").is_empty());
+        assert!(
+            plan_task_files("Update the handler in src/a.ts and src/b.ts", "acme/web").is_empty()
+        );
+        assert!(plan_task_files("NO_CHANGES_NEEDED: already done", "acme/web").is_empty());
     }
 
     #[test]
@@ -17413,7 +18526,7 @@ mod plan_cap_tests {
         let tasks: String = (0..40)
             .map(|i| format!("- [ ] src/blocks/block_{i:02}.ts: [modify] Add the new field\n"))
             .collect();
-        let files = plan_task_files(&tasks);
+        let files = plan_task_files(&tasks, "acme/web");
         assert_eq!(files.len(), 40);
         assert!(files.iter().all(|f| !f.is_new));
     }
@@ -17844,6 +18957,26 @@ mod retry_resume_tests {
         assert!(!back.retry_of_run);
     }
 
+    #[test]
+    fn a_branch_is_over_when_merged_or_when_its_owner_closed_it() {
+        use super::branch_is_over;
+        use serde_json::json;
+        let pull = |login: &str, merged: Option<&str>, head: &str| json!({"user": {"login": login}, "merged_at": merged, "head": {"sha": head}});
+        let at = Some("2030-01-02T00:00:00Z");
+        assert_eq!(branch_is_over(&[], "a1"), None);
+        let own = "coderhelm[bot]";
+        assert_eq!(branch_is_over(&[pull(own, None, "a1")], "a1"), None);
+        assert_eq!(branch_is_over(&[pull(own, at, "a1")], "a1"), Some("merged"));
+        let theirs = pull("bo-lindqvist", None, "a1");
+        assert_eq!(
+            branch_is_over(std::slice::from_ref(&theirs), "a1"),
+            Some("closed")
+        );
+        // Commits that came after them aren't in either.
+        assert_eq!(branch_is_over(&[pull(own, at, "a1"), theirs], "b2"), None);
+        assert_eq!(branch_is_over(&[pull(own, at, "")], ""), None);
+    }
+
     /// The run that did all 24 tasks and stopped when GitHub refused its
     /// pull request: Retry goes on from its checkpoint (the work, the
     /// branch) to the checks and the pull request, never implementing
@@ -17856,14 +18989,21 @@ mod retry_resume_tests {
         let error = "HTTP status client error (422 Unprocessable Entity) for url \
                      (https://api.github.com/repos/acme/api/pulls): body is too long";
         assert!(common::run_status::retry_resumes("done", error));
-        for last in ["implement", "security", "pr", "test", "review"] {
+        for last in [
+            "implement_started",
+            "implement",
+            "security",
+            "pr",
+            "test",
+            "review",
+        ] {
             assert_eq!(
                 retry_checkpoint(Some((last.into(), branch.clone(), 0))),
                 Some((last.into(), branch.clone(), 0)),
                 "{last}"
             );
         }
-        for last in ["implement_started", "plan", "triage", ""] {
+        for last in ["plan", "triage", ""] {
             assert_eq!(
                 retry_checkpoint(Some((last.into(), branch.clone(), 0))),
                 None,

@@ -20,6 +20,7 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     ("claude.rs", "login", 1, "the person's home folder"),
     ("again.rs", "take_over", 1, "NO_REPO, in the sandbox"),
     ("claude.rs", "behind", 1, "the person's home folder"),
+    ("my_mcp.rs", "claude_mcp", 1, "the person's home folder"),
     (
         "own_mcp.rs",
         "list_connectors",
@@ -86,6 +87,26 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         "fetch_extras",
         2,
         "person_git: submodules and LFS, from where the default branch says (mainline.rs)",
+    ),
+    // The copy of a run its person took over, and their clone. No session
+    // could write git's folders there, and its `.git` file was put back at
+    // the hand over (`handover::keep`), so a filter, a merge driver or a
+    // credential helper comes from the person's own settings, as when they
+    // type `git push` in their clone. A repository inside the copy, which
+    // could bring settings of its own, is left out (`drop_nested`). Hooks,
+    // fsmonitor and submodules are off.
+    (
+        "give.rs",
+        "theirs",
+        1,
+        "the person's own git, in their copy: asked for by them, without hooks",
+    ),
+    // Claude Code itself asks before it trusts a folder's settings and hooks.
+    (
+        "take_session.rs",
+        "attend",
+        1,
+        "the person's own Claude Code, in the copy they took over, on their terminal",
     ),
     (
         "plan_space.rs",

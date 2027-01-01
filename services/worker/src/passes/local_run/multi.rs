@@ -25,7 +25,8 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use super::hand_off::{
-    limits, plan_scope, plan_tasks, record_cloud_only, record_why, HandOff, Only, FIRST_ROUND,
+    limits, numbered_after, plan_scope, plan_tasks, record_cloud_only, record_why, HandOff, Only,
+    FIRST_ROUND,
 };
 use super::{s, tables};
 use crate::clients::github::GitHubClient;
@@ -110,7 +111,7 @@ pub(crate) async fn at_plan(
     only: Only,
 ) -> HandOff {
     let t = tables(state);
-    let rec = match t.run_local(&msg.team_id, run_id).await {
+    let rec = match super::read_again!(t.run_local(&msg.team_id, run_id)) {
         Ok(Some(r)) if r.route_reason.is_some() && !only.moving => return HandOff::Cloud,
         Ok(r) => r.unwrap_or_default(),
         Err(e) => {
@@ -286,7 +287,8 @@ async fn offer(
             .own_head(&p.owner, &p.name, &p.branch, &base_sha)
             .await
             .map_err(|e| format!("In {}, {e}", p.full()))?;
-        let tasks = plan_tasks(&p.tasks);
+        let before: usize = made.iter().map(|p| p.plan.len()).sum();
+        let tasks = numbered_after(plan_tasks(&p.tasks), before);
         let repo_msg = for_repo(msg, &p.owner, &p.name, &base_branch);
         let probe =
             crate::passes::dep_fix::probe_steps(github, &repo_msg, &base_sha, plan_scope(&tasks))
@@ -325,7 +327,10 @@ async fn offer(
         repo: own.repo.clone(),
         base_branch: own.base_branch.clone(),
         base_sha: own.base_sha.clone(),
-        plan_summary: common::truncate_str(&plan.proposal, 4000).to_string(),
+        plan_summary: common::steer::plan_summary(
+            &msg.answers,
+            common::truncate_str(&plan.proposal, 4000),
+        ),
         plan: own.plan.clone(),
         fix: None,
         answers: msg
@@ -371,6 +376,7 @@ async fn offer(
             &[
                 ("local_branch", s(&landings[0].branch)),
                 (super::hand_off::OFFERED_HEAD, s(&landings[0].head)),
+                (common::run_state::TASKS_FIELD, s("")),
                 (super::land::LEFT_ALONE, s("")),
                 ("assignee_id", s(&person.user_id)),
                 ("run_repos", s(&repos.join(","))),

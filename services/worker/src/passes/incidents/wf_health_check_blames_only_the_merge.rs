@@ -135,8 +135,7 @@ fn only_a_new_attributable_confirmed_failure_is_red_with_a_revert() {
     // The revert cites the confirmed failures only, and only on a red.
     let run = body(HEALTH, "\npub async fn run(");
     assert!(run.contains("if let (Verdict::Failed(_), false) = (&verdict, confirmed.is_empty())"));
-    assert!(run.contains("let jobs = &confirmed;"));
-    assert!(run.contains("propose_revert(state, &github, &msg, jobs)"));
+    assert!(run.contains("propose_revert(state, &github, &msg, &confirmed, &runs, last)"));
     let judged = run.find("settle(verdict, old, blames)").unwrap();
     let revert = run.find("propose_revert(").unwrap();
     assert!(judged < revert, "every failure is judged before a revert");

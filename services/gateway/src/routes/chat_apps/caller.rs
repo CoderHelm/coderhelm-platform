@@ -40,6 +40,9 @@ pub struct ChatCaller {
     pub source: Source,
     /// The work to start, for [`start`].
     pub ask: Option<Arc<Ask>>,
+    /// What a message to a run is known by there, so that one sent again is
+    /// the one it has. Empty for anything else.
+    pub key: String,
 }
 
 impl ChatCaller {
@@ -86,9 +89,12 @@ pub async fn linked(
     let Some(link) = store::person(&kv, team, platform, workspace, user).await? else {
         return Ok(None);
     };
-    let claims =
-        crate::mcp_server::member_claims(state, team, &link.member, &link.email, link.linked_at)
-            .await?;
+    let (who, mail, at) = (&link.member, &link.email, link.linked_at);
+    let mut claims = crate::mcp_server::member_claims(state, team, who, mail, at).await?;
+    // That read can be a moment old: a link goes only on one that isn't.
+    if claims.is_none() {
+        claims = crate::mcp_server::member_claims_now(state, team, who, mail, at).await?;
+    }
     let Some(claims) = claims else {
         store::unlink(&kv, team, platform, &link.member).await?;
         return Ok(None);
@@ -101,6 +107,7 @@ pub async fn linked(
             Platform::Teams => Source::Teams,
         },
         ask: None,
+        key: String::new(),
     }))
 }
 

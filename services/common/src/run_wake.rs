@@ -322,6 +322,33 @@ fn text<'a>(item: &'a HashMap<String, AttributeValue>, k: &str) -> &'a str {
         .unwrap_or("")
 }
 
+/// Whether a comment on the ticket of the run `item` resumes it, and what
+/// the run waits for (its wait's action), for the worker's reading of the
+/// comment.
+pub fn comment_wakes(item: &HashMap<String, AttributeValue>) -> (bool, String) {
+    if crate::local_runs::store::person_of(item).is_some() {
+        return (false, String::new());
+    }
+    let wait = crate::run_wait::WaitingOn::of_item(item).unwrap_or_default();
+    let resumes = wakes_run(text(item, "status"), &wait.handback, Wake::Comment);
+    (resumes, if resumes { wait.action } else { String::new() })
+}
+
+/// The run a ticket run started for a waiting run takes up (its plan and
+/// branch), as Retry does: unless the plan was what stopped it
+/// (`run_status::retry_resumes_stop`).
+pub fn resumed_from(item: &HashMap<String, AttributeValue>) -> Option<String> {
+    let run_id = text(item, "run_id");
+    let error = format!("{} {}", text(item, "error_message"), text(item, "error"));
+    (!run_id.is_empty()
+        && crate::run_status::retry_resumes_stop(
+            text(item, "current_pass"),
+            text(item, crate::run_recovery::FIELD_ERROR_KIND),
+            &error,
+        ))
+    .then(|| run_id.to_string())
+}
+
 /// The newest run of `ticket_id` for the team.
 pub async fn newest_of_ticket(
     dynamo: &aws_sdk_dynamodb::Client,
@@ -329,20 +356,51 @@ pub async fn newest_of_ticket(
     team_id: &str,
     ticket_id: &str,
 ) -> Option<HashMap<String, AttributeValue>> {
-    let out = dynamo
+    let newest = newest_in(dynamo, runs_table, (team_id, ticket_id), "").await;
+    newest.ok().flatten()
+}
+
+/// The newest run of the team's ticket, as its own record says now; in
+/// `repo` only, when it names one (an issue's number is one per repository).
+pub async fn newest_in(
+    dynamo: &aws_sdk_dynamodb::Client,
+    runs_table: &str,
+    (team_id, ticket_id): (&str, &str),
+    repo: &str,
+) -> Result<Option<HashMap<String, AttributeValue>>, String> {
+    let said =
+        |e: &dyn std::error::Error| aws_sdk_dynamodb::error::DisplayErrorContext(e).to_string();
+    let runs = dynamo
         .query()
         .table_name(runs_table)
         .index_name("ticket-index")
         .key_condition_expression("team_id = :tid AND ticket_id = :ticket")
         .expression_attribute_values(":tid", AttributeValue::S(team_id.to_string()))
         .expression_attribute_values(":ticket", AttributeValue::S(ticket_id.to_string()))
+        .into_paginator()
+        .items()
+        .send()
+        .try_collect()
+        .await
+        .map_err(|e| said(&e))?;
+    let there = |i: &&HashMap<String, AttributeValue>| {
+        repo.is_empty() || text(i, "repo").eq_ignore_ascii_case(repo)
+    };
+    let newest = runs.iter().filter(there).map(|i| text(i, "run_id")).max();
+    let Some(newest) = newest else {
+        return Ok(None);
+    };
+    // The index follows a little later.
+    let read = dynamo
+        .get_item()
+        .table_name(runs_table)
+        .key("team_id", AttributeValue::S(team_id.to_string()))
+        .key("run_id", AttributeValue::S(newest.to_string()))
+        .consistent_read(true)
         .send()
         .await
-        .ok()?;
-    out.items()
-        .iter()
-        .max_by(|a, b| text(a, "run_id").cmp(text(b, "run_id")))
-        .cloned()
+        .map_err(|e| said(&e))?;
+    Ok(read.item)
 }
 
 /// Why a waiting alert run closes when its alert cleared.

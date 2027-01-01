@@ -954,6 +954,7 @@ pub fn ticket_of_run(
         first_attempt_ms: 0,
         resume_from: None,
         retry_of_run: false,
+        plan_yes: None,
         model_retries: 0,
         ticket_type: None,
         ticket_update_note: None,
@@ -962,6 +963,7 @@ pub fn ticket_of_run(
         team_instructions: String::new(),
         coder_learning: String::new(),
         person_direction: None,
+        words: Vec::new(),
         answers: Vec::new(),
         related: Vec::new(),
         new_run_id: Some(run_id.to_string()),
@@ -978,6 +980,7 @@ pub fn ticket_of_run(
         // A new run: the one step settles who it is for.
         route_from: None,
         started_by: None,
+        recorded: false,
         origin: common::start_work::origin_of(item),
     })
 }

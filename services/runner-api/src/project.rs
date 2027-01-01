@@ -283,6 +283,24 @@ pub fn github_repo(url: &str) -> Option<String> {
     (ok(o) && ok(n)).then(|| format!("{o}/{n}").to_ascii_lowercase())
 }
 
+/// Whether a file's name says that it holds environment values. An example of
+/// one (`.env.example` and friends) doesn't.
+pub fn env_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    let example = [".example", ".sample", ".template"];
+    (name.starts_with(".env") || name.ends_with(".env"))
+        && !example.iter().any(|e| name.ends_with(e))
+}
+
+/// Whether a file with environment values stays on the machine when nothing
+/// says that it is ignored: its name is one that people keep to themselves, not
+/// one that projects share (`.env.development`, `.env.test`, `.env.defaults`).
+pub fn own_env_file(path: &str) -> bool {
+    let name = path.to_ascii_lowercase();
+    let shared = [".development", ".test", ".defaults", ".dist", ".schema"];
+    env_file(&name) && !shared.iter().any(|e| name.ends_with(e))
+}
+
 /// What kind of local file a gitignored path is, when it is one a run
 /// may want; `None` for build output, caches and the like.
 pub fn local_file_kind(path: &str) -> Option<FileKind> {
@@ -329,14 +347,10 @@ pub fn local_file_kind(path: &str) -> Option<FileKind> {
     if lower == ".npmrc" || lower == ".yarnrc.yml" || lower == ".pypirc" || lower == "pip.conf" {
         return Some(FileKind::Registry);
     }
-    if lower.starts_with(".env") || lower.ends_with(".env") || lower == ".envrc" {
+    if lower.starts_with(".env") || lower.ends_with(".env") {
         // `.env.example` and friends are tracked as a rule; if one is
         // ignored it is still not worth bringing.
-        if lower.ends_with(".example") || lower.ends_with(".sample") || lower.ends_with(".template")
-        {
-            return None;
-        }
-        return Some(FileKind::Env);
+        return env_file(&lower).then_some(FileKind::Env);
     }
     if [".pem", ".key", ".crt", ".p12", ".cert"]
         .iter()
@@ -736,6 +750,24 @@ mod tests {
     fn local_files_are_sorted_from_build_output() {
         assert_eq!(local_file_kind(".env"), Some(FileKind::Env));
         assert_eq!(local_file_kind(".env.local"), Some(FileKind::Env));
+        for own in [
+            ".env",
+            "web/.env.local",
+            ".env.production",
+            ".env.test.local",
+            "a.env",
+        ] {
+            assert!(own_env_file(own), "{own}");
+        }
+        for shared in [
+            ".env.example",
+            ".env.development",
+            "web/.env.test",
+            ".env.defaults",
+            "env.ts",
+        ] {
+            assert!(!own_env_file(shared), "{shared}");
+        }
         assert_eq!(
             local_file_kind("apps/web/.env.development.local"),
             Some(FileKind::Env)

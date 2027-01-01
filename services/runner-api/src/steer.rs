@@ -51,6 +51,10 @@ pub struct Taken {
     /// Ids now in the session's input.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub taken: Vec<String>,
+    /// Ids Claude read: it had them in its session, and then answered or
+    /// used a tool.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read: Vec<String>,
     /// Ids the reply answers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub replied: Vec<String>,
@@ -64,6 +68,10 @@ pub struct Taken {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct SayPost {
     pub text: String,
+    /// The sender's own name for the message, at most 64 characters: sent
+    /// again with the same one, it is kept once.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key: String,
 }
 
 /// `POST /api/runner/runs/{run_id}/retry`.
@@ -101,6 +109,53 @@ pub struct RetryAnswer {
     pub status: String,
 }
 
+/// A question a run waits on (`coderhelm show`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct RunQuestion {
+    /// Stable within the run: `q1`, `q2`, ...
+    pub id: String,
+    pub question: String,
+    /// Why it matters: what it blocks. Empty when the run didn't say.
+    #[serde(default)]
+    pub why: String,
+    /// Answers the run found in the code or the data.
+    #[serde(default)]
+    pub suggestions: Vec<String>,
+    /// How the work differs with the answer.
+    #[serde(default)]
+    pub changes: String,
+    /// What the run looked at before it asked.
+    #[serde(default)]
+    pub checked: Vec<String>,
+}
+
+/// `POST /api/runner/runs/{run_id}/answer`: answers to a run's questions.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct AnswerPost {
+    /// One for each question answered; one left out or blank stays open.
+    pub answers: Vec<GivenAnswer>,
+}
+
+/// The answer to one [`RunQuestion`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct GivenAnswer {
+    pub question_id: String,
+    pub answer: String,
+}
+
+/// The answer to [`AnswerPost`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct AnswerDone {
+    /// `continuing`.
+    pub status: String,
+    /// The run that goes on with the answers.
+    pub run_id: String,
+}
+
 /// The answer to [`SayPost`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -117,6 +172,15 @@ pub struct SayAnswer {
     /// it works on may read it before the server hands it over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<Steer>,
+    /// The message's id. Empty from an older server.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    /// The run's agent is known to have read it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read: bool,
+    /// When (RFC 3339), if that is known.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub read_at: String,
 }
 
 /// One message as the conversation shows it.
@@ -140,6 +204,34 @@ pub struct Said {
     pub reply: String,
     #[serde(default)]
     pub followup_run: String,
+    /// The run's agent is known to have read it. An older server doesn't
+    /// say.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read: bool,
+    /// When (RFC 3339), if that is known.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub read_at: String,
+    /// The person who asks wrote it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mine: bool,
+}
+
+/// A question the run asked, an answer it got in CoderHelm, or why it
+/// stopped.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Told {
+    /// Stable within the run.
+    pub id: String,
+    /// RFC 3339, empty when it isn't known.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub at: String,
+    /// `question`, `answer` or `error`.
+    pub kind: String,
+    /// Who answered.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub by_name: String,
+    pub text: String,
 }
 
 /// One progress line.
@@ -174,6 +266,9 @@ pub struct Conversation {
     pub messages: Vec<Said>,
     #[serde(default)]
     pub notes: Vec<Note>,
+    /// What it asked, what it was answered and why it stopped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub told: Vec<Told>,
     /// The next `after`.
     #[serde(default)]
     pub cursor: String,
@@ -228,9 +323,37 @@ pub struct RunRow {
     /// Nothing works on it yet: it waits for its turn.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub queued: bool,
+    /// It is being planned, and changes made after a takeover can't be given
+    /// back: why, to say before the takeover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_push: Option<crate::handed::NoPush>,
+    /// It is being planned, and changes made after a takeover can be given
+    /// back. Said, never left to guess: a row without it (from a server that
+    /// can't take them) means that they may not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub takes_back: bool,
+    /// What it waits for a person to answer, empty when nothing can be
+    /// answered now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<RunQuestion>,
+    /// Since when its round waits for one of the person's machines (RFC
+    /// 3339). Empty when none waits; an older server never says it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub waits_since: String,
+    /// Its place among the rounds the machine that asks takes next: 1 is the
+    /// next one. 0 when it has none there, or an older server doesn't say.
+    #[serde(default, skip_serializing_if = "is_none_there")]
+    pub place: u32,
+    /// What it does now, when `?now=1` asked for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<Box<crate::run_now::RunNow>>,
 }
 
 fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+fn is_none_there(n: &u32) -> bool {
     *n == 0
 }
 

@@ -24,7 +24,7 @@
 //! - The person is told what CoderHelm is doing ([`Outstanding::pickup_line`]),
 //!   through whatever channel the requester allowed.
 
-use crate::run_round::{Incomplete, Kind};
+use crate::run_round::{Incomplete, Kind, TookUp};
 
 /// A round's work on CoderHelm's own pull request that hasn't landed.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -44,6 +44,10 @@ pub struct Outstanding {
     /// The work is done and only held by the checks (false: the round ran
     /// out of time or hit an error part way).
     pub held: bool,
+    /// The requests on the run the round was to answer.
+    pub asked: Vec<String>,
+    /// What the round that takes the work up has to see to.
+    pub took_up: TookUp,
 }
 
 impl Outstanding {
@@ -61,6 +65,8 @@ impl Outstanding {
             requests: inc.feedback.clone(),
             kind: inc.kind,
             held: inc.held,
+            asked: inc.asked.clone(),
+            took_up: inc.hands_on(),
         })
     }
 

@@ -25,7 +25,10 @@ pub(crate) mod multi;
 pub(crate) mod own_setup;
 pub(crate) mod pick_here;
 pub(crate) mod plan_here;
+pub(crate) mod rounds_over;
+pub(crate) mod sent_work;
 pub(crate) mod team;
+pub(crate) mod theirs;
 pub(crate) mod tick;
 
 use aws_sdk_dynamodb::types::AttributeValue;
@@ -75,10 +78,36 @@ pub(crate) struct Member {
     pub github_login: String,
 }
 
+/// A read, tried three times in all, about two seconds apart from first to
+/// last: one that fails once says nothing about the person's machine.
+macro_rules! read_again {
+    ($read:expr) => {{
+        let mut out = $read.await;
+        for wait_ms in [500u64, 1500] {
+            if out.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+            out = $read.await;
+        }
+        out
+    }};
+}
+pub(crate) use read_again;
+
 /// The member `user` of `team`; `None` when not an active member.
 pub(crate) async fn member(state: &WorkerState, team: &str, user: &str) -> Option<Member> {
+    read_again!(find_member(state, team, user)).ok().flatten()
+}
+
+/// [`member`], which says when the team couldn't be read.
+pub(crate) async fn find_member(
+    state: &WorkerState,
+    team: &str,
+    user: &str,
+) -> Result<Option<Member>, String> {
     if user.trim().is_empty() {
-        return None;
+        return Ok(None);
     }
     let r = state
         .dynamo
@@ -88,8 +117,10 @@ pub(crate) async fn member(state: &WorkerState, team: &str, user: &str) -> Optio
         .key("sk", s(user))
         .send()
         .await
-        .ok()?;
-    let item = r.item()?;
+        .map_err(|e| format!("the team's members weren't read ({e})"))?;
+    let Some(item) = r.item() else {
+        return Ok(None);
+    };
     let get = |k: &str| {
         item.get(k)
             .and_then(|v| v.as_s().ok())
@@ -97,14 +128,14 @@ pub(crate) async fn member(state: &WorkerState, team: &str, user: &str) -> Optio
             .unwrap_or_default()
     };
     if get("status") == "invited" {
-        return None;
+        return Ok(None);
     }
     let email = get("email");
     let name = [get("name"), get("display_name")]
         .into_iter()
         .find(|v| !v.trim().is_empty())
         .unwrap_or_else(|| email.split('@').next().unwrap_or("").to_string());
-    Some(Member {
+    Ok(Some(Member {
         user_id: user.to_string(),
         name,
         email,
@@ -117,7 +148,7 @@ pub(crate) async fn member(state: &WorkerState, team: &str, user: &str) -> Optio
             }
         },
         github_login: get("github_login"),
-    })
+    }))
 }
 
 /// What a GitHub login may do in the repository now: `admin`, `maintain`,
@@ -129,9 +160,7 @@ pub(crate) async fn github_permission(
     repo: &str,
     login: &str,
 ) -> String {
-    let valid = !login.is_empty()
-        && login.len() <= 39
-        && login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    let valid = !login.is_empty() && login.len() <= 39 && login.chars().all(is_login_char);
     if !valid {
         return "none".into();
     }
@@ -154,19 +183,24 @@ pub(crate) async fn github_permission(
 /// GitHub didn't answer the access check (an outage, a rate limit).
 pub(crate) const UNCHECKED: &str = "unchecked";
 
-/// The permission in GitHub's answer; `None` when it failed for any reason
+/// What a GitHub login is made of; an organization's own accounts have an
+/// underscore.
+pub(crate) fn is_login_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_')
+}
+
+/// The permission in GitHub's answer: the role, or for an organization's own
+/// role the one it is based on. `None` when it failed for any reason
 /// but "not a collaborator" (404), so it is asked again.
 pub(crate) fn permission_of(
     r: Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>>,
 ) -> Option<String> {
     match r {
-        Ok(v) => Some(
-            v["role_name"]
-                .as_str()
-                .or(v["permission"].as_str())
-                .unwrap_or("none")
-                .to_string(),
-        ),
+        Ok(v) => {
+            let role = v["role_name"].as_str().filter(|r| can_read(r));
+            let based_on = v["permission"].as_str();
+            Some(role.or(based_on).unwrap_or("none").to_string())
+        }
         Err(e) if crate::clients::github::is_not_found(e.as_ref()) => Some("none".into()),
         Err(_) => None,
     }
@@ -199,13 +233,11 @@ pub(crate) async fn team_policy(
     team: &str,
 ) -> Option<common::agent_policy::TeamPolicy> {
     use common::agent_policy::store::PolicyStore;
-    match common::agent_policy::store::DynamoStore::new(
+    let store = common::agent_policy::store::DynamoStore::new(
         state.dynamo.clone(),
         state.config.settings_table_name.clone(),
-    )
-    .load(team)
-    .await
-    {
+    );
+    match read_again!(store.load(team)) {
         Ok(p) => Some(p),
         Err(e) => {
             warn!(team, error = %e, "Local runs: the team's policy wasn't read");
@@ -221,21 +253,12 @@ pub(crate) fn paused(p: &common::agent_policy::TeamPolicy) -> bool {
 }
 
 /// The person's machines as the router sees them, each with the rounds it
-/// holds or was offered now.
+/// is about to hold.
 pub(crate) fn machines_of(devices: &[Device], works: &[Work], person: &str) -> Vec<route::Machine> {
     devices
         .iter()
         .filter(|d| d.person_id == person)
-        .map(|d| {
-            let busy = works
-                .iter()
-                .filter(|w| {
-                    (w.state == "claimed" && w.device == d.device_id)
-                        || (w.state == "offered" && w.offer_device == d.device_id)
-                })
-                .count() as u32;
-            d.for_route(busy)
-        })
+        .map(|d| d.for_route(d.to_come(works, now())))
         .collect()
 }
 
@@ -280,11 +303,11 @@ pub(crate) async fn assign(
         id => member(state, team, id).await,
     };
     let settings = match &member {
-        Some(m) => t.settings_of(team, &m.user_id).await.unwrap_or_default(),
+        Some(m) => read_again!(t.settings_of(team, &m.user_id)).unwrap_or_default(),
         None => Default::default(),
     };
-    let devices = t.devices(team).await.unwrap_or_default();
-    let works = t.team_works(team).await.unwrap_or_default();
+    let devices = read_again!(t.devices(team)).unwrap_or_default();
+    let works = read_again!(t.team_works(team)).unwrap_or_default();
     let full = format!("{owner}/{repo}");
     let who = match &member {
         Some(m) => {
@@ -351,11 +374,11 @@ pub(crate) async fn assign_parts(
         id => member(state, team, id).await,
     };
     let settings = match &member {
-        Some(m) => t.settings_of(team, &m.user_id).await.unwrap_or_default(),
+        Some(m) => read_again!(t.settings_of(team, &m.user_id)).unwrap_or_default(),
         None => Default::default(),
     };
-    let devices = t.devices(team).await.unwrap_or_default();
-    let works = t.team_works(team).await.unwrap_or_default();
+    let devices = read_again!(t.devices(team)).unwrap_or_default();
+    let works = read_again!(t.team_works(team)).unwrap_or_default();
     // What the assignee's GitHub access reads, repository by repository.
     let mut readable: Vec<String> = Vec::new();
     if let Some(m) = &member {
@@ -598,6 +621,14 @@ mod tests {
             permission_of(Ok(serde_json::json!({"role_name": "write"}))).as_deref(),
             Some("write")
         );
+        let own = |based_on: &str| {
+            let v = serde_json::json!({"role_name": "release-captain", "permission": based_on});
+            permission_of(Ok(v)).unwrap()
+        };
+        assert!(can_write(&own("write")) && can_write(&own("admin")));
+        assert!(!can_write(&own("read")) && can_read(&own("read")));
+        assert!("ana-moreau_fernway".chars().all(is_login_char));
+        assert!(!"ana/moreau".chars().all(is_login_char));
         assert!(may_route_local("read"));
         assert!(may_route_local(UNCHECKED));
         assert!(!may_route_local("none"));
@@ -637,8 +668,9 @@ mod tests {
     }
 
     #[test]
-    fn busy_counts_held_and_offered_rounds_per_machine() {
-        let d = Device {
+    fn busy_counts_what_the_machines_beat_doesnt() {
+        use common::local_runs::api::poll::{HeldRun, PollRequest};
+        let mut d = Device {
             device_id: "desk".into(),
             person_id: "USER#priya".into(),
             state: "active".into(),
@@ -648,15 +680,42 @@ mod tests {
             state: st.into(),
             device: dev.into(),
             offer_device: offer.into(),
+            offer_until: now() + 60,
+            run_id: "RUN1".into(),
+            round: 2,
             ..Default::default()
         };
-        let works = vec![
+        let mut works = vec![
             w("claimed", "desk", ""),
             w("offered", "", "desk"),
             w("queued", "", ""),
         ];
         let m = machines_of(std::slice::from_ref(&d), &works, "USER#priya");
-        assert_eq!(m[0].busy, 2);
+        assert_eq!((m[0].busy, m[0].working), (2, 0));
+        // It says it holds that round: its free places are without it.
+        let held = HeldRun {
+            run_id: "RUN1".into(),
+            round: 2,
+            epoch: 1,
+            acked_seq: 0,
+            alive: true,
+            interrupted: false,
+        };
+        d.beat = Some(PollRequest {
+            free_slots: 2,
+            held: vec![held],
+            ..Default::default()
+        });
+        let m = machines_of(std::slice::from_ref(&d), &works, "USER#priya");
+        assert_eq!((m[0].busy, m[0].working), (1, 1));
+        // An offer nobody took in time holds no place.
+        works[1].offer_until = now() - 1;
+        let m = machines_of(std::slice::from_ref(&d), &works, "USER#priya");
+        assert_eq!(m[0].busy, 0);
+        // One its person interrupted waits for them.
+        d.beat.as_mut().unwrap().held[0].interrupted = true;
+        let m = machines_of(std::slice::from_ref(&d), &works, "USER#priya");
+        assert_eq!((m[0].busy, m[0].working), (0, 0));
         assert!(machines_of(&[d], &works, "USER#other").is_empty());
     }
 }

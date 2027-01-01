@@ -5,8 +5,8 @@
 //! starts: the runner's git in a copy ([`command`]) is told both folders
 //! from this record and runs in the checks' sandbox, and the run itself
 //! can't write git's own files ([`guarded`], for Claude's profile and the
-//! checks). A repository a run put inside its copy is left out of its work
-//! ([`nested`]).
+//! checks). Of the repositories inside a copy ([`nested`]) `crate::nested`
+//! says what becomes of them.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -38,6 +38,27 @@ pub struct Copy {
     /// Git's folders as they were made: device and inode ([`Copy::moved`]).
     #[serde(default)]
     pub folders: Vec<(PathBuf, u64, u64)>,
+    /// The round's work that is in it, from when Claude starts there: it goes
+    /// only by [`crate::kept::let_go`].
+    #[serde(default)]
+    pub work: Option<Work>,
+    /// What a repository made in it left out of the change; a folder ends in a
+    /// slash. It stays out when that repository's git folder is gone.
+    #[serde(default)]
+    pub left_out: Vec<String>,
+}
+
+/// Whose work a copy has.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Work {
+    pub run: String,
+    pub ticket: String,
+    pub repo: String,
+    /// The commit the round started from.
+    pub base: String,
+    /// Why the copy stays, as it was said last; empty when nothing holds it.
+    #[serde(default)]
+    pub stays: String,
 }
 
 /// A folder's device and inode; nothing for a symlink.
@@ -110,6 +131,8 @@ fn read(worktree: &Path) -> Option<Copy> {
         on_branch: head.starts_with("ref: refs/heads/coderhelm/"),
         links: Vec::new(),
         folders: Vec::new(),
+        work: None,
+        left_out: Vec::new(),
     })
 }
 
@@ -140,6 +163,46 @@ fn save(c: &Copy) -> Option<()> {
     home::write_private(&f, &serde_json::to_vec(c).ok()?).ok()
 }
 
+/// Writes down whose work is in the copy at `worktree` from now on, or that
+/// none is any more: whether that could be written.
+pub fn set_work(worktree: &Path, work: Option<Work>) -> bool {
+    let known = of(worktree).filter(|c| c.worktree == worktree);
+    // One git doesn't know any more has files all the same.
+    let mut c = known.unwrap_or_else(|| Copy {
+        worktree: worktree.to_path_buf(),
+        own: PathBuf::new(),
+        common: PathBuf::new(),
+        base: String::new(),
+        on_branch: false,
+        links: Vec::new(),
+        folders: Vec::new(),
+        work: None,
+        left_out: Vec::new(),
+    });
+    c.work = work;
+    let saved = save(&c).is_some();
+    if !saved {
+        crate::log::event("copy_not_written_down", &[]);
+    }
+    saved
+}
+
+/// Writes down what is left out of the copy's change; whether that is so.
+#[must_use]
+pub fn set_left_out(worktree: &Path, left_out: Vec<String>) -> bool {
+    match of(worktree) {
+        Some(c) if c.left_out == left_out => true,
+        Some(c) => save(&Copy { left_out, ..c }).is_some(),
+        None => left_out.is_empty(),
+    }
+}
+
+/// The copies in `root`, or that one itself, that have a round's work in them.
+pub fn with_work(root: &Path) -> Vec<(PathBuf, Work)> {
+    let inside = all().into_iter().filter(|c| c.worktree.starts_with(root));
+    inside.filter_map(|c| Some((c.worktree, c.work?))).collect()
+}
+
 /// Writes down the submodules just fetched into a new copy.
 pub fn note_submodules(worktree: &Path) {
     if let Some(mut c) = of(worktree) {
@@ -159,7 +222,7 @@ fn link(p: &Path) -> Option<String> {
 }
 
 /// Every `.git` in the copy but its own, in any case it is written.
-fn gits(worktree: &Path) -> Vec<PathBuf> {
+pub fn gits(worktree: &Path) -> Vec<PathBuf> {
     let (mut out, mut dirs) = (Vec::new(), vec![worktree.to_path_buf()]);
     while let Some(d) = dirs.pop() {
         for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
@@ -179,6 +242,41 @@ pub fn forget(worktree: &Path) {
     home::remove(&file(worktree));
 }
 
+/// Takes what is left of a removed copy out of its clone's list of
+/// worktrees: that one entry, in the git folder `common`. Never `git
+/// worktree prune`: in the person's own clone it also forgets worktrees of
+/// theirs on a disk that isn't connected now.
+pub fn drop_entry(common: &Path, worktree: &Path) {
+    if std::fs::symlink_metadata(worktree).is_ok() {
+        return;
+    }
+    let link = real(&worktree.join(".git"));
+    let list = common.join("worktrees");
+    for e in std::fs::read_dir(&list).into_iter().flatten().flatten() {
+        let own = e.path();
+        let Ok(said) = std::fs::read_to_string(own.join("gitdir")) else {
+            continue;
+        };
+        // Written from the entry's folder when it isn't a whole path.
+        if e.file_type().is_ok_and(|t| t.is_dir()) && real(&own.join(said.trim())) == link {
+            home::remove_now(&own);
+        }
+    }
+    // As git leaves it: gone when it is empty.
+    let _ = std::fs::remove_dir(&list);
+}
+
+/// A path by the real name of the part of it that is there.
+fn real(p: &Path) -> PathBuf {
+    let there = p
+        .ancestors()
+        .find_map(|a| Some((a, a.canonicalize().ok()?)));
+    match there {
+        Some((a, r)) => p.strip_prefix(a).map_or(r.clone(), |rest| r.join(rest)),
+        None => p.to_path_buf(),
+    }
+}
+
 /// The copies written down in any of `roots`, each with the file that says
 /// it.
 pub fn under(roots: &[PathBuf]) -> Vec<(PathBuf, Copy)> {
@@ -188,6 +286,18 @@ pub fn under(roots: &[PathBuf]) -> Vec<(PathBuf, Copy)> {
         .filter(inside)
         .map(|c| (file(&c.worktree), c))
         .collect()
+}
+
+/// Removes CoderHelm's clone of `repo`, unless another run's copy here was
+/// made from it: that copy's commits are in it.
+pub fn drop_clone(repo: &str) {
+    let clone = home::clone_dir(repo);
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let git = real(&clone.join(".git"));
+    let used = |c: Copy| c.worktree.is_dir() && real(&c.common) == git;
+    if !all().into_iter().any(used) {
+        home::remove(&clone);
+    }
 }
 
 /// Whether `dir` is where runs' copies are.
@@ -397,6 +507,30 @@ pub fn drop_nested(worktree: &Path) {
 
 /// Says once per copy and folder that a nested repository was left out.
 pub fn say_left_out(worktree: &Path, nested: &[String]) {
+    for n in nested {
+        say(worktree, n, &left_out(n));
+    }
+}
+
+/// Says once per copy and folder that its files are part of the change.
+pub fn say_taken_in(worktree: &Path, n: &str) {
+    let line = format!("{n} was made as a git repository of its own. Its files are part of the change, without its history.");
+    say(worktree, n, &line);
+}
+
+/// Says once per copy and file that git can't read it.
+pub fn say_unreadable(worktree: &Path, file: &str) {
+    let line = format!("{file} can't be read. It was left out of the change.");
+    say(worktree, file, &line);
+}
+
+/// Says once per copy and file that a file with environment values stays here.
+pub fn say_env_file(worktree: &Path, file: &str) {
+    let line = format!("{file} holds environment values. It was left out of the change.");
+    say(worktree, file, &line);
+}
+
+fn say(worktree: &Path, n: &str, line: &str) {
     static SAID: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
     let run = worktree
         .strip_prefix(home::work_dir())
@@ -404,16 +538,14 @@ pub fn say_left_out(worktree: &Path, nested: &[String]) {
         .and_then(|r| r.components().next())
         .map(|c| crate::handover::run_in(&c.as_os_str().to_string_lossy()).to_string());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    for n in nested {
-        let key = (worktree.to_path_buf(), n.clone());
-        if said.contains(&key) {
-            continue;
-        }
-        if let Some(run) = &run {
-            crate::runlog::write(run, "git", &left_out(n));
-        }
-        said.push(key);
+    let key = (worktree.to_path_buf(), n.to_string());
+    if said.contains(&key) {
+        return;
     }
+    if let Some(run) = &run {
+        crate::runlog::write(run, "git", line);
+    }
+    said.push(key);
 }
 
 /// Why a folder isn't in the run's change.
@@ -422,12 +554,12 @@ pub fn left_out(folder: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
     /// A clone and a run's copy of it.
-    fn copy(name: &str) -> (home::testenv::Home, PathBuf, PathBuf, String) {
+    pub(crate) fn copy(name: &str) -> (home::testenv::Home, PathBuf, PathBuf, String) {
         let h = home::testenv::home(name);
         home::ensure().unwrap();
         let clone = home::clone_dir("larkspur/checkout");
@@ -440,7 +572,46 @@ mod tests {
         (h, clone, wt, base)
     }
 
-    fn repo(at: &Path) {
+    /// The person's other worktree is on a disk that isn't connected: it is
+    /// still their clone's when a copy goes, however it goes.
+    #[test]
+    fn removing_a_copy_forgets_no_other_worktree() {
+        let (_h, clone, wt, base) = copy("copies-entry");
+        let disk = home::state_dir().join("disk");
+        let path = disk.join("review").to_string_lossy().to_string();
+        git::out(&clone, &["worktree", "add", "--detach", &path, &base]).unwrap();
+        let away = home::state_dir().join("disk-away");
+        std::fs::rename(&disk, &away).unwrap();
+        let listed = |what: &str| {
+            let l = git::out(&clone, &["worktree", "list", "--porcelain"]).unwrap();
+            assert!(l.contains("/disk/review"), "{what}: {l}");
+            assert!(!l.contains("/run_"), "{what}: {l}");
+        };
+        crate::project::remove_worktree_of(&clone, &wt);
+        listed("a round's copy");
+        let again = |n: &str| {
+            let at = home::work_dir().join(n);
+            git::add_worktree(&clone, &at, &format!("coderhelm/{n}"), &base).unwrap();
+            at
+        };
+        git::remove_worktree(&clone, &again("run_2")).unwrap();
+        listed("a round's copy in CoderHelm's clone");
+        // Its folder went by hand before: its entry goes all the same.
+        let gone = again("run_3");
+        std::fs::remove_dir_all(&gone).unwrap();
+        crate::project::remove_worktree_of(&clone, &gone);
+        listed("a copy whose folder was gone");
+        let given = again("run_4");
+        let repo = "larkspur/checkout";
+        let h = crate::handover::keep("run_4", "SHOP-4", repo, 1, &base, &given, "", false);
+        crate::handover::drop_copy(&h);
+        assert!(!given.exists());
+        listed("a copy that was given back");
+        std::fs::rename(&away, &disk).unwrap();
+        assert!(git::out(&disk.join("review"), &["status"]).is_ok());
+    }
+
+    pub(crate) fn repo(at: &Path) {
         std::fs::create_dir_all(at).unwrap();
         git::out(at, &["init", "-q", "-b", "main"]).unwrap();
         git::out(at, &["config", "user.email", "priya@larkspur.example"]).unwrap();
@@ -451,7 +622,7 @@ mod tests {
     }
 
     /// A repository with a filter of its own; `ran` says it was used.
-    fn with_a_filter(git_dir: &Path, wt: &Path) -> PathBuf {
+    pub(crate) fn with_a_filter(git_dir: &Path, wt: &Path) -> PathBuf {
         let mark = wt.join("mark.sh");
         let ran = wt.join("ran");
         std::fs::write(&mark, format!("#!/bin/sh\ntouch {}\ncat\n", ran.display())).unwrap();
@@ -468,17 +639,26 @@ mod tests {
         ran
     }
 
-    fn put_in(wt: &Path, name: &str) -> PathBuf {
+    pub(crate) fn put_in(wt: &Path, name: &str) -> PathBuf {
         // Made elsewhere: git in a copy only knows the copy.
         let made = home::root().join("elsewhere").join(name);
         repo(&made);
         let ran = with_a_filter(&made.join(".git"), wt);
+        std::fs::create_dir_all(wt.join(name).parent().unwrap()).unwrap();
         std::fs::rename(&made, wt.join(name)).unwrap();
         std::fs::write(wt.join(name).join("a.txt"), "b\n").unwrap();
         ran
     }
 
-    fn files(wt: &Path) -> Vec<String> {
+    /// The repository at `at` was cloned.
+    pub(crate) fn comes_from_elsewhere(at: &Path) {
+        let config = at.join(".git/config");
+        let mut says = std::fs::read_to_string(&config).unwrap();
+        says.push_str("[remote \"origin\"]\n\turl = https://github.com/larkspur/tool\n");
+        std::fs::write(config, says).unwrap();
+    }
+
+    pub(crate) fn files(wt: &Path) -> Vec<String> {
         list(wt, &["ls-tree", "-r", "-z", "--name-only", "HEAD"]).unwrap()
     }
 
@@ -543,6 +723,7 @@ mod tests {
     fn a_repository_put_in_the_copy_is_left_out() {
         let (_h, _clone, wt, base) = copy("copies-nested");
         let ran = put_in(&wt, "nest");
+        comes_from_elsewhere(&wt.join("nest"));
         std::fs::write(wt.join("mine.txt"), "x\n").unwrap();
         assert_eq!(nested(&wt).unwrap(), ["nest"]);
         let snap = git::snapshot(&wt, &home::run_dir().join("run_1"), "checkpoint").unwrap();
@@ -573,6 +754,23 @@ mod tests {
         );
         assert!(!ran.exists());
         assert!(left_out("nest").contains("left out"));
+    }
+
+    /// Two runs on one repository share its clone: it goes with the last of
+    /// their copies.
+    #[test]
+    fn a_clone_another_copy_is_made_from_stays() {
+        let (_h, clone, wt, base) = copy("copies-shared");
+        let other = home::work_dir().join("run_2");
+        git::add_worktree(&clone, &other, "coderhelm/run_2", &base).unwrap();
+        assert!(crate::project::remove_worktree_of(&clone, &wt));
+        drop_clone("larkspur/checkout");
+        assert!(clone.exists(), "the other copy needs it");
+        std::fs::write(other.join("mine.txt"), "x\n").unwrap();
+        assert!(git::commit_all(&other, "work").unwrap());
+        assert!(crate::project::remove_worktree_of(&clone, &other));
+        drop_clone("larkspur/checkout");
+        assert!(!clone.exists());
     }
 
     #[test]

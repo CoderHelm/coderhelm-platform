@@ -43,8 +43,17 @@ jobs:
           shared-key: rust-gateway
           save-if: false
       - name: Replay the question shapes
+        # Every group must still find its tests: a renamed one would pass here
+        # with nothing replayed.
         run: |
-          cargo test -p gateway --lib -- chat_eval chat_log chat_docs chat_web chat_work_pr_read chat_understand chat_hints 2>&1 | tee replay.log
+          groups=(chat_eval chat_log chat_docs chat_web chat_work_pr_read chat_understand chat_hints)
+          cargo test -p gateway --bin gateway -- "${groups[@]}" 2>&1 | tee replay.log || exit 1
+          for group in "${groups[@]}"; do
+            if ! grep -Eq "^test .*${group}.* \.\.\. ok$" replay.log; then
+              echo "No test of $group ran." | tee -a replay.log
+              exit 1
+            fi
+          done
         shell: bash -o pipefail {0}
       - name: Open an issue on a regression
         if: failure()
@@ -63,7 +72,9 @@ jobs:
             echo
             echo '```'
             if [ -f replay.log ]; then
-              grep -E "^test .*FAILED|panicked|assertion" replay.log | head -40 || tail -40 replay.log
+              found=$(grep -E "^test .*FAILED|panicked|assertion" replay.log | head -40)
+              # No test failed: the build did, and its last lines say why.
+              echo "${found:-$(tail -40 replay.log | sed 's/\x1b\[[0-9;]*m//g')}"
             else
               echo "The replays did not run (setup failed before them)."
             fi

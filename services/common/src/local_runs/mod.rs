@@ -11,6 +11,7 @@
 //! - [`notify`], [`send`], [`links`]: telling the person, once per change;
 //!   [`inbox`]: every moment told, for the dashboard's bell; [`cloud`]: the
 //!   same for runs in the cloud; [`seen`]: who has the run's page open.
+//! - [`given`]: a run given back with its person's work on the branch.
 //! - [`trust`]: how far landed work was checked.
 //! - [`repro`]: the repro brief a CI fix round reproduces the check from.
 //! - [`evidence`]: typed evidence a machine sent back: where it is kept and
@@ -20,12 +21,15 @@
 //! `runner-api` crate, re-exported here as [`api`].
 
 pub mod assignee;
+pub mod check_again;
 pub mod cloud;
 pub mod evidence;
 pub mod fix_router;
 pub mod follow;
 pub mod gate;
+pub mod given;
 pub mod inbox;
+pub mod landing;
 pub mod learning;
 pub mod lease;
 pub mod links;
@@ -36,12 +40,16 @@ pub mod place;
 pub mod proposals;
 pub mod push;
 pub mod repro;
+pub mod rounds;
 pub mod route;
 pub mod seen;
 pub mod send;
+pub mod sent;
 pub mod store;
 pub mod team_route;
 pub mod trust;
+pub mod wrote;
+pub mod wrote_runs;
 
 pub use runner_api as api;
 
@@ -70,6 +78,13 @@ pub struct LandMessage {
     /// in the cloud. Empty while it still may.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cloud: String,
+    /// How often in a row it couldn't even start.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub tries: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// Something about a local run that the worker acts on.
@@ -77,8 +92,17 @@ pub struct LandMessage {
 #[serde(tag = "what", rename_all = "snake_case")]
 pub enum Tick {
     /// Move the run to the cloud now (from its last checkpoint), for
-    /// `reason` (a route reason's string).
-    ToCloud { reason: String },
+    /// `reason` (a route reason's string). With `epoch`, only the run as it
+    /// was read then: once a machine took it, or another move did, this one
+    /// does nothing.
+    ToCloud {
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        epoch: Option<u64>,
+    },
+    /// The person who took the run over gave it back with their work on its
+    /// branch, which the run keeps ([`given`]): the run goes on from there.
+    GivenBack,
     /// The round's wait for a machine may be over: if it is still not
     /// claimed (or its lease lapsed), move it to the cloud; otherwise check
     /// again later. Self-scheduled.
@@ -87,6 +111,9 @@ pub enum Tick {
     /// coding starts (the run's `move_ask`): route it again and offer the
     /// round, or say why it stays in the cloud (`move_run`).
     Move,
+    /// The run's pull request was merged or closed while work of its machine
+    /// was kept: no round goes on from it any more.
+    PullClosed,
 }
 
 /// `WorkerMessage::LocalTick`.

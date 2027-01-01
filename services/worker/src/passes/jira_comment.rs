@@ -21,11 +21,17 @@
 //! (`common::run_wake`): it resumes the run, whatever words it uses, unless
 //! it only reports status or says the work is done elsewhere. A question
 //! back is read by the resumed run, which asks again only if it must.
+//!
+//! A run that waits for a yes to its plan gets it on the run page only: a
+//! comment that asks for a change to the plan starts the ticket again with
+//! it, and any other is told where to approve ([`where_to_approve`]).
 
 use crate::agent::provider::ModelProvider;
 use crate::models::{JiraCommentMessage, TokenUsage, WorkerMessage};
 use crate::passes::attr_s;
+use crate::passes::comes_back::NotKept;
 use crate::WorkerState;
+use common::ticket_comments as tc;
 use common::ticket_state::{self, Intent, Note};
 use serde_json::json;
 use tracing::{info, warn};
@@ -334,6 +340,32 @@ fn with_direction(
     }
 }
 
+/// What the run a comment starts brings along: what the run before it left
+/// undone, and the comment itself when it is `direction`.
+async fn words_of(
+    state: &WorkerState,
+    msg: &JiraCommentMessage,
+    direction: bool,
+) -> Result<Vec<common::steer::Message>, NotKept> {
+    use common::steer::{self, Message, Route, Source};
+    let table = &state.config.runs_table_name;
+    let mut words = match msg.run_id.as_str() {
+        "" => Vec::new(),
+        run => {
+            let left = steer::left_over_of(&state.dynamo, table, (&msg.team_id, run), false).await;
+            left.map_err(comes_again)?
+        }
+    };
+    if direction {
+        let text = common::truncate_str(msg.comment.trim(), tc::MAX_TEXT_CHARS);
+        let mut word = Message::new("", msg.author.trim(), Source::Ticket, text, Route::Carried);
+        // The same comment twice is one message.
+        word.id = tc::comment_id(&msg.comment_id, &msg.author, &msg.comment);
+        words.push(word);
+    }
+    Ok(words)
+}
+
 async fn dispatch(state: &WorkerState, msg: &JiraCommentMessage, action: &WorkerMessage) -> bool {
     let queue = match action {
         WorkerMessage::Feedback(_) => &state.config.feedback_queue_url,
@@ -372,10 +404,285 @@ async fn dispatch(state: &WorkerState, msg: &JiraCommentMessage, action: &Worker
     }
 }
 
+/// What the model is told of a run that waits for a yes to its plan.
+const PLAN_WAITS: &str = "a yes to the plan it wrote, which can only be given on the run page. \
+     A comment that approves the plan or tells CoderHelm to go ahead with it is `other`; one that \
+     asks for something else in the plan is `new_requirement`.";
+
+/// Whether the ticket's run waits for a yes to its plan.
+async fn waits_for_plan_yes(state: &WorkerState, msg: &JiraCommentMessage) -> Result<bool, String> {
+    if msg.run_id.is_empty() {
+        return Ok(false);
+    }
+    let (table, run) = (
+        &state.config.runs_table_name,
+        (msg.team_id.as_str(), msg.run_id.as_str()),
+    );
+    common::foryou::run_waits_for_plan_yes(&state.dynamo, table, run, &msg.run_status).await
+}
+
+/// Whether a comment on such a run is told where to approve: it isn't work
+/// for the plan, nor only a word on how things stand. One the model couldn't
+/// read is told too.
+fn told_where(intent: Option<Intent>, act: Act) -> bool {
+    act == Act::Nothing && matches!(intent, None | Some(Intent::Other | Intent::Question))
+}
+
+/// When a run's ticket was last told where its plan is approved.
+const TOLD_WHERE_AT: &str = "told_where_at";
+/// How long that answer stands for the comments that follow it.
+const TOLD_FOR_SECS: i64 = 3600;
+
+/// Takes the answer for this comment: `None` when the ticket was told a
+/// short while ago. The time it is kept under names the answer.
+async fn take_the_answer(state: &WorkerState, msg: &JiraCommentMessage) -> Option<i64> {
+    use aws_sdk_dynamodb::types::AttributeValue::N;
+    let now = chrono::Utc::now().timestamp();
+    let took = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(&msg.team_id))
+        .key("run_id", attr_s(&msg.run_id))
+        .update_expression("SET #at = :now")
+        .condition_expression(
+            "attribute_exists(run_id) AND (attribute_not_exists(#at) OR #at < :old)",
+        )
+        .expression_attribute_names("#at", TOLD_WHERE_AT)
+        .expression_attribute_values(":now", N(now.to_string()))
+        .expression_attribute_values(":old", N((now - TOLD_FOR_SECS).to_string()))
+        .send()
+        .await;
+    match took {
+        Ok(_) => Some(now),
+        Err(e) => {
+            info!(ticket_id = %msg.ticket_id, error = %aws_sdk_dynamodb::error::DisplayErrorContext(&e), "Not told again where the plan is approved");
+            None
+        }
+    }
+}
+
+/// The answer wasn't written: the next comment gets it.
+async fn give_the_answer_back(state: &WorkerState, msg: &JiraCommentMessage, at: i64) {
+    use aws_sdk_dynamodb::types::AttributeValue::N;
+    let _ = state
+        .dynamo
+        .update_item()
+        .table_name(&state.config.runs_table_name)
+        .key("team_id", attr_s(&msg.team_id))
+        .key("run_id", attr_s(&msg.run_id))
+        .update_expression("REMOVE #at")
+        .condition_expression("#at = :at")
+        .expression_attribute_names("#at", TOLD_WHERE_AT)
+        .expression_attribute_values(":at", N(at.to_string()))
+        .send()
+        .await;
+}
+
+/// Answers a comment on the ticket with where the plan is approved, in a
+/// comment of its own. Comments in the hour after it get no second one,
+/// except one nobody could read (`unread`): it may ask for a change.
+async fn where_to_approve(state: &WorkerState, msg: &JiraCommentMessage, unread: bool) {
+    let Some(WorkerMessage::Ticket(t)) = msg.action.as_deref() else {
+        return;
+    };
+    let at = if unread {
+        None
+    } else {
+        match take_the_answer(state, msg).await {
+            Some(at) => Some(at),
+            None => return,
+        }
+    };
+    let replier = super::conversation::Replier::new(state, &msg.team_id);
+    let facts = common::reply_compose::Facts::default().as_written();
+    let on_github = matches!(t.source, crate::models::TicketSource::Github);
+    let page = if on_github {
+        common::start_work::find_the_issues_run()
+    } else {
+        common::start_work::run_url(&msg.run_id)
+    };
+    let line = format!(
+        "The plan is approved on the run's page in CoderHelm, and coding starts from there. To \
+         change it, say here what should be different. To approve it: {page}"
+    );
+    let named = at.unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+    let slot = format!("approve-plan-{}-{named}", msg.run_id);
+    let say = common::conversation::Say::reply_all(&slot, line);
+    let said = if on_github {
+        let secrets = &state.secrets;
+        let (id, key) = (&secrets.github_app_id, &secrets.github_private_key);
+        match crate::clients::github::GitHubClient::new(id, key, msg.installation_id, &state.http) {
+            Ok(gh) => {
+                let (owner, name, number) = (&t.repo_owner, &t.repo_name, t.issue_number);
+                super::conversation::reply_github(&replier, &gh, owner, name, number, say, &facts)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    } else {
+        let title = "Approve the plan on the run page";
+        super::conversation::reply_jira(&replier, &msg.ticket_id, say, &facts, "info", title)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    };
+    if let Err(e) = said {
+        warn!(ticket_id = %msg.ticket_id, error = %e, "Could not say where the plan is approved");
+        if let Some(at) = at {
+            give_the_answer_back(state, msg, at).await;
+        }
+    }
+}
+
+/// The model couldn't read the comment: sends it again after a while, as
+/// often as the one policy for model errors says (`model_retry`). `again`: the
+/// message as it came. Whether it comes again.
+async fn read_again_later(
+    state: &WorkerState,
+    msg: &JiraCommentMessage,
+    mut again: serde_json::Value,
+) -> bool {
+    let Some(delay) = common::model_retry::requeue_delay(msg.model_retries) else {
+        return false;
+    };
+    again["type"] = "jira_comment".into();
+    again["model_retries"] = (msg.model_retries + 1).into();
+    let sent = state
+        .sqs
+        .send_message()
+        .queue_url(&state.config.ticket_queue_url)
+        .message_body(again.to_string())
+        .delay_seconds(delay as i32)
+        .send()
+        .await;
+    match sent {
+        Ok(_) => {
+            info!(ticket_id = %msg.ticket_id, delay, "The comment is read again later");
+            true
+        }
+        Err(e) => {
+            warn!(ticket_id = %msg.ticket_id, error = %aws_sdk_sqs::error::DisplayErrorContext(&e), "The comment couldn't be sent again");
+            false
+        }
+    }
+}
+
+/// What the comment is for couldn't be read, or it couldn't be kept: the
+/// queue delivers it again.
+fn comes_again(why: String) -> NotKept {
+    NotKept::new(format!("a ticket comment wasn't handled ({why})"))
+}
+
+/// A comment that is sent again is read minutes later: it is for the
+/// ticket's newest run as that one is now, as a comment written now would
+/// be. `false` when that run reads it by itself.
+async fn as_written_now(
+    state: &WorkerState,
+    msg: &mut JiraCommentMessage,
+) -> Result<bool, NotKept> {
+    let Some(WorkerMessage::Ticket(start)) = msg.action.as_deref_mut() else {
+        return Ok(true);
+    };
+    let source = if matches!(start.source, crate::models::TicketSource::Github) {
+        tc::Source::Github
+    } else {
+        tc::Source::Jira
+    };
+    let repo = match source {
+        tc::Source::Github => format!("{}/{}", start.repo_owner, start.repo_name),
+        tc::Source::Jira => String::new(),
+    };
+    let ticket = (msg.team_id.as_str(), msg.ticket_id.as_str());
+    let table = &state.config.runs_table_name;
+    let newest = common::run_wake::newest_in(&state.dynamo, table, ticket, &repo).await;
+    let newest = newest.map_err(comes_again)?;
+    let Some(run) = newest else {
+        return Ok(true);
+    };
+    let field = |k: &str| {
+        let v = run.get(k).and_then(|v| v.as_s().ok());
+        v.cloned().unwrap_or_default()
+    };
+    msg.run_id = field("run_id");
+    msg.run_status = field("status");
+    let pr = run.get("pr_number").and_then(|v| v.as_n().ok());
+    msg.pr_number = pr.and_then(|n| n.parse().ok()).unwrap_or(0);
+    if let Some((owner, name)) = field("repo").split_once('/') {
+        (msg.repo_owner, msg.repo_name) = (owner.into(), name.into());
+    }
+    let status = msg.run_status.as_str();
+    let working = tc::run_working(status);
+    // One that was started again has a newer run on its way.
+    if working || status == common::run_status::RETRIED {
+        let comment = tc::Comment {
+            ticket_id: msg.ticket_id.clone(),
+            source,
+            comment_id: tc::comment_id(&msg.comment_id, &msg.author, &msg.comment),
+            author: msg.author.trim().to_string(),
+            text: common::truncate_str(msg.comment.trim(), tc::MAX_TEXT_CHARS).to_string(),
+            at: chrono::Utc::now().to_rfc3339(),
+            run_id: if working {
+                msg.run_id.clone()
+            } else {
+                String::new()
+            },
+            ..Default::default()
+        };
+        let store = tc::Dynamo {
+            client: &state.dynamo,
+            table: &state.config.settings_table_name,
+        };
+        let new = tc::Store::record(&store, &msg.team_id, &comment).await;
+        let new = new.map_err(comes_again)?;
+        if working && new {
+            let note = tc::received_note(&comment, tc::Ack::None);
+            super::add_progress_note(state, &msg.team_id, &msg.run_id, &note).await;
+        }
+        if working {
+            super::ticket_comments::on_comment(state, msg).await;
+        }
+        info!(ticket_id = %msg.ticket_id, run_id = %msg.run_id, "The comment is kept for the run that goes on");
+        return Ok(false);
+    }
+    let pr_open = msg.pr_number > 0
+        && matches!(status, "completed" | "success")
+        && !matches!(field("pr_outcome").as_str(), "closed" | "merged");
+    if pr_open {
+        let round = crate::models::FeedbackMessage {
+            team_id: msg.team_id.clone(),
+            installation_id: msg.installation_id,
+            run_id: msg.run_id.clone(),
+            repo_owner: msg.repo_owner.clone(),
+            repo_name: msg.repo_name.clone(),
+            pr_number: msg.pr_number,
+            review_body: format!("Comment on the ticket by {}: {}", msg.author, msg.comment),
+            said: vec![common::messages::Said::comment(&msg.author, &msg.comment)],
+            ..Default::default()
+        };
+        msg.action = Some(Box::new(WorkerMessage::Feedback(round)));
+        return Ok(true);
+    }
+    let (resumes, waiting_for) = common::run_wake::comment_wakes(&run);
+    start.resume_from = if resumes {
+        common::run_wake::resumed_from(&run)
+    } else {
+        None
+    };
+    (msg.resumes, msg.waiting_for) = (Some(resumes), waiting_for);
+    Ok(true)
+}
+
 pub async fn run(
     state: &WorkerState,
-    msg: JiraCommentMessage,
+    mut msg: JiraCommentMessage,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let as_it_came = serde_json::to_value(&msg)?;
+    if msg.model_retries > 0 && !as_written_now(state, &mut msg).await? {
+        return Ok(());
+    }
     // Comments kept while a run worked on the ticket (see
     // `ticket_comments`) are read first: a request to stop ends the run
     // now, and what a run that has ended never read is acted on here.
@@ -391,8 +698,26 @@ pub async fn run(
     )
     .await?;
     let mut usage = TokenUsage::default();
-    let intent = classify(state, &provider, &msg, &mut usage).await;
     let kind = action_kind(msg.action.as_deref());
+    let plan_waits = match kind {
+        ActionKind::Run => match waits_for_plan_yes(state, &msg).await {
+            Ok(waits) => waits,
+            // Sent again rather than left to the queue: a message sent again
+            // is read for the run as it is then.
+            Err(why) => {
+                if read_again_later(state, &msg, as_it_came).await {
+                    return Ok(());
+                }
+                return Err(comes_again(why).into());
+            }
+        },
+        _ => false,
+    };
+    if plan_waits {
+        msg.waiting_for = PLAN_WAITS.to_string();
+        msg.resumes = Some(false);
+    }
+    let intent = classify(state, &provider, &msg, &mut usage).await;
     let waiting = waits_for_answer(msg.resumes, &msg.run_status);
     let act = decide_waiting(intent, waiting, kind);
     info!(
@@ -410,6 +735,14 @@ pub async fn run(
     };
     let direction = is_direction(intent, waiting, &msg.run_status)
         .then(|| format!("{}: {}", note.author, common::truncate_str(&note.text, 600)));
+    if plan_waits && told_where(intent, act) {
+        // It may ask for a change: read again later, told only when that
+        // keeps failing.
+        if intent.is_none() && read_again_later(state, &msg, as_it_came).await {
+            return Ok(());
+        }
+        where_to_approve(state, &msg, intent.is_none()).await;
+    }
     match act {
         Act::Dispatch => {
             record(state, &msg, note, None).await;
@@ -419,7 +752,10 @@ pub async fn run(
                 } else {
                     Default::default()
                 };
-                let directed = with_direction(a, direction, &carried);
+                let mut directed = with_direction(a, direction, &carried);
+                if let Some(WorkerMessage::Ticket(t)) = directed.as_mut() {
+                    t.words = words_of(state, &msg, t.person_direction.is_some()).await?;
+                }
                 dispatch(state, &msg, directed.as_ref().unwrap_or(a)).await;
             }
         }
@@ -632,5 +968,15 @@ mod direction_tests {
             decide_waiting(Some(Intent::Other), false, ActionKind::Run),
             Act::Nothing
         );
+    }
+
+    /// A comment on a plan that waits for a yes is answered also when the
+    /// model couldn't read it, never one that only reports status.
+    #[test]
+    fn a_comment_nobody_could_read_is_told_where_to_approve() {
+        let told = |i| told_where(i, decide_waiting(i, false, ActionKind::Run));
+        assert!(told(None));
+        assert!(told(Some(Intent::Question)) && told(Some(Intent::Other)));
+        assert!(!told(Some(Intent::StatusOnly)) && !told(Some(Intent::NewRequirement)));
     }
 }

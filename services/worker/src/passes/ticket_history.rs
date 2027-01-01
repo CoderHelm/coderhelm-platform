@@ -46,6 +46,14 @@ pub struct PriorRun {
     /// A person asked for the run after the ticket's pull request merged
     /// (`common::merged_ticket`).
     pub after_merge: bool,
+    /// The branches its work may be on, as its record names them: the one it
+    /// worked on, the one a person gave it back with, and, once a person had
+    /// it, the one its plan named for them.
+    pub branches: Vec<String>,
+    /// A person has the run now: they took it over.
+    pub with_person: bool,
+    /// A person had the run at some time: they took it over.
+    pub had_person: bool,
 }
 
 impl PriorRun {
@@ -84,6 +92,8 @@ pub struct TicketHistory {
     /// Earlier attempts at the same feature in the run's repository, found
     /// before planning (see `feature::prior`).
     pub prior: crate::passes::feature::prior::Found,
+    /// Not every earlier run could be read: `runs` may lack some.
+    pub incomplete: bool,
 }
 
 /// An earlier pull request for the ticket, read from GitHub: what it said,
@@ -753,6 +763,23 @@ fn prior_run(item: &Item) -> PriorRun {
             .and_then(|v| v.as_bool().ok())
             .copied()
             .unwrap_or(false),
+        branches: {
+            use common::local_runs::given;
+            let kept = super::kept_work::FIELD;
+            let mut fields = vec![kept, "local_branch", given::BRANCH];
+            // Every plan a machine is offered names one. When nobody took it
+            // over that is a free name, and work there is somebody else's.
+            if !s(item, "local_taken_over_by").is_empty() {
+                fields.push(given::PLAN_BRANCH);
+            }
+            fields
+                .iter()
+                .map(|k| s(item, k))
+                .filter(|b| !b.is_empty() && b != super::kept_work::NOTHING)
+                .collect()
+        },
+        with_person: common::local_runs::store::person_of(item).is_some(),
+        had_person: !s(item, "local_taken_over_by").is_empty(),
     }
 }
 
@@ -1214,6 +1241,7 @@ pub async fn load(
             }
             Err(e) => {
                 warn!(ticket_id, error = %aws_sdk_dynamodb::error::DisplayErrorContext(&e), "Could not read the ticket's earlier runs");
+                history.incomplete = true;
                 break;
             }
         }
@@ -1865,6 +1893,7 @@ mod tests {
             prs: vec![],
             decisions: vec![],
             prior: Default::default(),
+            incomplete: false,
         }
     }
 
@@ -1944,6 +1973,7 @@ mod tests {
             prs: vec![],
             decisions: vec![],
             prior: Default::default(),
+            incomplete: false,
         };
         match h.guard(Some(&override_plan("")), "h1") {
             Guard::Stop {
@@ -2057,6 +2087,7 @@ mod traced_guard_tests {
             prs: vec![],
             decisions: vec![],
             prior: Default::default(),
+            incomplete: false,
         }
     }
 

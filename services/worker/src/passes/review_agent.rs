@@ -3916,6 +3916,7 @@ mod evidence_tests {
             kind,
             memory_type: mentedb_core::memory::MemoryType::Semantic,
             score: 0.05,
+            learned: String::new(),
         };
         recall::block(
             recall::Agent::Reviewer,

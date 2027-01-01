@@ -3,6 +3,8 @@
 /// What an AWS SDK error was, as a log field (its code, never "service error").
 /// How risky a pull request is, and what the team lets it be approved for.
 pub mod approval_risk;
+/// What a person asked to have in a pull request's description.
+pub mod asked_words;
 /// One row of the team's audit log.
 pub mod audit_row;
 pub mod aws_error;
@@ -152,6 +154,7 @@ pub mod base_images;
 /// Billing on the hosted deployment: plans, the Stripe state machine, the
 /// reconciler and its outbox, entitlements. Never limits a self-hosted install.
 pub mod billing;
+pub mod branch_commits;
 pub mod browser_suite;
 pub mod connected_access;
 pub mod data_writer;
@@ -189,6 +192,7 @@ pub mod log_incident;
 /// One ticket, one run: the canonical ticket key and the claim every run
 /// start takes on it.
 pub mod one_run;
+pub mod one_run_store;
 /// The plan CoderHelm commits to a branch, as an OpenSpec change folder.
 pub mod openspec_change;
 /// Reachability read from the code: imports, calls, lockfile parents.
@@ -205,6 +209,8 @@ pub mod security_release;
 pub mod settings_index;
 /// Setup: the settings registry, the repo analysis, runs, apply and undo.
 pub mod setup;
+pub mod shared_names;
+pub mod team_installations;
 pub mod team_models;
 pub mod team_rules;
 /// Two attempts at one ticket: the link between the runs, the guards, the
@@ -228,6 +234,7 @@ pub mod mcp_credentials;
 /// Remote MCP servers over HTTP: OAuth sign-in, tokens, allowed tools.
 pub mod mcp_remote;
 pub mod memory_meta;
+pub mod memory_move;
 /// The auto-merge gate's per-PR record: keys and states (the worker runs the
 /// gate, the gateway re-arms it on GitHub events).
 pub mod merge_gate;
@@ -433,6 +440,7 @@ pub mod held_work;
 /// and one capability catalogue for every reader.
 pub mod host_steps;
 pub mod jira_text;
+pub mod left_out;
 /// A lockfile out of sync with its manifest: read from a log, repaired by
 /// code with the package manager's own command, never written by a model.
 /// Local runs: tickets that run on their assignee's own machine.
@@ -513,6 +521,7 @@ pub mod run_questions;
 /// classified, retried, repaired, or handed to a person in plain words.
 pub mod run_recovery;
 pub mod run_round;
+pub mod run_state;
 pub mod run_status;
 pub mod run_stop;
 /// What a run waiting on a person is waiting for: never nothing.

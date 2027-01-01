@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use runner_api::asks::{Ask, AskAnswer, AskAnswerBody, AskList};
+use runner_api::run_now::CANCEL;
 use runner_api::steer::{Conversation, RunRow, RunRows, SayAnswer, SayPost};
 
 use crate::api::{Api, ApiError};
@@ -40,9 +41,20 @@ pub struct Remote {
     /// The person typed since the server was last told. A screen left open
     /// goes on reading; that isn't the person being there.
     pub typed: Arc<AtomicBool>,
+    /// A program asks ([`for_a_program`]).
+    pub program: bool,
 }
 
-fn words(e: ApiError) -> String {
+static PROGRAM: AtomicBool = AtomicBool::new(false);
+
+/// What this command reads from here on is for a program that follows runs:
+/// each run comes with what it does now, and asking never counts as the
+/// person being there.
+pub(crate) fn for_a_program() {
+    PROGRAM.store(true, Ordering::Relaxed);
+}
+
+pub(crate) fn words(e: ApiError) -> String {
     match e {
         ApiError::Refused { body, .. } => body.message,
         other => format!(
@@ -52,14 +64,27 @@ fn words(e: ApiError) -> String {
     }
 }
 
-fn clean(id: &str) -> String {
+pub(crate) fn clean(id: &str) -> String {
     id.chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
         .take(64)
         .collect()
 }
 
-fn q(s: &str) -> String {
+/// Why CoderHelm didn't do `what`, and the exit code: 5 when it refused, 6
+/// when it isn't known whether it did it. `look` shows that.
+pub(crate) fn refusal(e: ApiError, what: &str, look: &str) -> (String, i32) {
+    match e {
+        // It may have arrived before the connection or the server went.
+        ApiError::Net(_) | ApiError::Bad(500..) | ApiError::Refused { status: 500.., .. } => (
+            format!("CoderHelm was asked to {what} and didn't say whether it did. Look before you ask again: {look}"),
+            6,
+        ),
+        e => (words(e), 5),
+    }
+}
+
+pub(crate) fn q(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
@@ -79,8 +104,12 @@ fn told(typed: &AtomicBool) -> &'static str {
 
 impl Talk for Remote {
     fn runs(&self) -> Result<Vec<RunRow>, String> {
+        let path = match self.program {
+            true => "/api/runner/team-runs?now=1",
+            false => "/api/runner/team-runs",
+        };
         self.api
-            .get::<RunRows>(&self.dev, "/api/runner/team-runs")
+            .get::<RunRows>(&self.dev, path)
             .map(|r| r.runs)
             .map_err(words)
     }
@@ -91,6 +120,7 @@ impl Talk for Remote {
                 &format!("/api/runner/runs/{}/say", clean(run)),
                 &SayPost {
                     text: text.to_string(),
+                    ..Default::default()
                 },
             )
             .map_err(words)
@@ -103,6 +133,25 @@ impl Talk for Remote {
 }
 
 impl Remote {
+    fn with_now(&self) -> &'static str {
+        if self.program {
+            "&now=1"
+        } else {
+            ""
+        }
+    }
+
+    /// One run in full. `None` when the server has no such answer, as an
+    /// older one.
+    pub fn view(&self, run: &str) -> Result<Option<runner_api::run_now::RunView>, String> {
+        let path = format!("/api/runner/runs/{}/now", clean(run));
+        match self.api.get(&self.dev, &path) {
+            Ok(v) => Ok(Some(v)),
+            Err(ApiError::Refused { status: 404, .. } | ApiError::Bad(404)) => Ok(None),
+            Err(e) => Err(words(e)),
+        }
+    }
+
     /// The person's own newest runs and these, as the server has them now.
     /// An older server answers the team's newest runs, none marked `mine`.
     pub fn runs_of(&self, ids: &[String]) -> Result<Vec<RunRow>, String> {
@@ -115,9 +164,10 @@ impl Remote {
             .get::<RunRows>(
                 &self.dev,
                 &format!(
-                    "/api/runner/team-runs?mine=1&ids={}{}",
+                    "/api/runner/team-runs?mine=1&ids={}{}{}",
                     ids.join(","),
-                    told(&self.typed)
+                    told(&self.typed),
+                    self.with_now()
                 ),
             )
             .map(|r| r.runs)
@@ -130,14 +180,19 @@ impl Remote {
         self.api
             .get::<RunRows>(
                 &self.dev,
-                &format!("/api/runner/team-runs?q={}", q(word.trim())),
+                &format!(
+                    "/api/runner/team-runs?q={}{}",
+                    q(word.trim()),
+                    self.with_now()
+                ),
             )
             .map(|r| r.runs)
             .map_err(words)
     }
 
-    /// Tries a run again, as the button on its page does.
-    pub fn retry(&self, run: &str, place: &str) -> Result<(), String> {
+    /// Tries a run again, as the button on its page does: what CoderHelm says
+    /// it does now, or why not, with the exit code ([`refusal`]).
+    pub fn retry(&self, run: &str, place: &str) -> Result<String, (String, i32)> {
         let post = runner_api::steer::RetryPost {
             place: place.to_string(),
         };
@@ -146,13 +201,38 @@ impl Remote {
             &format!("/api/runner/runs/{}/retry", clean(run)),
             &post,
         ) {
-            Ok(_) => Ok(()),
+            Ok(a) => Ok(a.status),
             // A server from before this command has no such route.
-            Err(ApiError::Refused { status: 404, .. } | ApiError::Bad(404)) => Err(
+            Err(ApiError::Refused { status: 404, .. } | ApiError::Bad(404)) => Err((
                 "This CoderHelm can't try a run again from here yet. Open the run's page and retry it there."
                     .into(),
-            ),
-            Err(e) => Err(words(e)),
+                5,
+            )),
+            Err(e) => Err(refusal(e, "try the run again", &format!("coderhelm show {run}"))),
+        }
+    }
+
+    /// Answers a run's questions, as its page does. A refusal comes with
+    /// the exit code: 6 when it isn't known whether the answer arrived.
+    pub fn answer_questions(
+        &self,
+        run: &str,
+        post: &runner_api::steer::AnswerPost,
+    ) -> Result<runner_api::steer::AnswerDone, (String, i32)> {
+        let path = format!("/api/runner/runs/{}/answer", clean(run));
+        match self.api.call(&self.dev, &path, post) {
+            // A server from before this command has no such route.
+            Err(ApiError::Refused { status: 404, .. } | ApiError::Bad(404)) => Err((
+                "This CoderHelm can't take answers from here yet. Open the run's page and answer it there."
+                    .into(),
+                5,
+            )),
+            // It may have arrived before the connection or the server went.
+            Err(ApiError::Net(_) | ApiError::Bad(500..) | ApiError::Refused { status: 500.., .. }) => Err((
+                format!("CoderHelm didn't say whether it got the answer. Look before you send it again: coderhelm show {run}"),
+                6,
+            )),
+            r => r.map_err(|e| (words(e), 5)),
         }
     }
 
@@ -172,19 +252,21 @@ impl Remote {
         }
     }
 
-    pub fn cancel(&self, run: &str) -> Result<(), String> {
+    /// Ends a run; answers as [`Remote::retry`] does.
+    pub fn cancel(&self, run: &str) -> Result<String, (String, i32)> {
         match self.api.call::<_, runner_api::steer::CancelAnswer>(
             &self.dev,
             &format!("/api/runner/runs/{}/cancel", clean(run)),
             &serde_json::json!({}),
         ) {
-            Ok(_) => Ok(()),
+            Ok(a) => Ok(a.status),
             // A server from before this key has no such route.
-            Err(ApiError::Refused { status: 404, .. } | ApiError::Bad(404)) => Err(
+            Err(ApiError::Refused { status: 404, .. } | ApiError::Bad(404)) => Err((
                 "This CoderHelm can't cancel a run from here yet. Open the run's page and cancel it there."
                     .into(),
-            ),
-            Err(e) => Err(words(e)),
+                5,
+            )),
+            Err(e) => Err(refusal(e, "cancel the run", &format!("coderhelm show {run}"))),
         }
     }
 
@@ -226,7 +308,8 @@ pub fn remote_of(cfg: &home::Config) -> Option<Remote> {
     Some(Remote {
         api: Arc::new(Api::new(cfg).ok()?),
         dev: cfg.device_id.clone(),
-        typed: Arc::new(AtomicBool::new(true)),
+        typed: Arc::new(AtomicBool::new(!PROGRAM.load(Ordering::Relaxed))),
+        program: PROGRAM.load(Ordering::Relaxed),
     })
 }
 
@@ -243,7 +326,8 @@ fn remote() -> Result<Remote, i32> {
         Ok(a) => Ok(Remote {
             api: Arc::new(a),
             dev: cfg.device_id.clone(),
-            typed: Arc::new(AtomicBool::new(true)),
+            typed: Arc::new(AtomicBool::new(!PROGRAM.load(Ordering::Relaxed))),
+            program: PROGRAM.load(Ordering::Relaxed),
         }),
         Err(e) => {
             eprintln!("{e}");
@@ -334,7 +418,13 @@ impl Follow {
         let mut out: Vec<(String, String)> = Vec::new();
         for n in &c.notes {
             if n.at.as_str() > self.cursor.as_str() {
-                out.push((n.at.clone(), format!("{}  {}", hhmm(&n.at), n.text)));
+                let text = match crate::work::elsewhere(&n.text, &n.at, 0).map(|i| i.what) {
+                    // A command in words needs none before them.
+                    Some(crate::work::What::Tool { on, full, .. }) if !full.is_empty() => on,
+                    Some(crate::work::What::Tool { verb, on, .. }) => format!("{verb} {on}"),
+                    _ => n.text.clone(),
+                };
+                out.push((n.at.clone(), format!("{}  {text}", hhmm(&n.at))));
             }
         }
         for m in &c.messages {
@@ -389,15 +479,25 @@ impl Follow {
 /// What `coderhelm runs --json` prints. Without the team's runs, `team` is
 /// null and `team_error` says why, so a script never takes that for "none".
 /// The command then ends with 1. A machine that isn't set up says so on stderr.
+/// `all` has both lists as one, each run once, with what it does now. When
+/// the person's own runs weren't read (`own`), `team_error` says that too.
 fn runs_json<L: serde::Serialize>(
     local: &L,
     team: Option<Result<Vec<RunRow>, String>>,
+    own: Option<String>,
+    all: Vec<serde_json::Value>,
 ) -> serde_json::Value {
-    let mut v = serde_json::json!({ "runs": local, "team": null });
+    let mut v = serde_json::json!({ "version": 1, "runs": local, "team": null, "all": all });
     match team {
-        Some(Ok(rows)) => v["team"] = serde_json::to_value(rows).unwrap_or_default(),
+        Some(Ok(mut rows)) => {
+            rows.iter_mut().for_each(|r| r.live = None);
+            v["team"] = serde_json::to_value(rows).unwrap_or_default()
+        }
         Some(Err(why)) => v["team_error"] = why.into(),
         None => {}
+    }
+    if let (Some(why), None) = (own, v.get("team_error")) {
+        v["team_error"] = why.into();
     }
     v
 }
@@ -408,11 +508,27 @@ pub fn cmd_runs(args: &[String]) -> i32 {
         return crate::runs::cmd_runs(args);
     }
     let json = args.iter().any(|a| a == "--json");
-    let local = crate::runs::current_rows();
-    let team = remote().ok().map(|r| r.runs());
     if json {
-        let answered = matches!(team, Some(Ok(_)));
-        println!("{}", runs_json(&local, team));
+        for_a_program();
+    }
+    let local = crate::runs::current_rows();
+    let remote = remote().ok();
+    let team = remote.as_ref().map(|r| r.runs());
+    if json {
+        let mut answered = matches!(team, Some(Ok(_)));
+        // The team's newest may leave out the person's own and this
+        // machine's: those are asked for by name.
+        let here: Vec<String> = crate::runs::list().into_iter().map(|e| e.run_id).collect();
+        let own = remote.filter(|_| answered).map(|r| r.runs_of(&here));
+        let (own, unread) = match own {
+            Some(Ok(rows)) => (rows, None),
+            Some(Err(why)) => (Vec::new(), Some(why)),
+            None => (Vec::new(), None),
+        };
+        answered &= unread.is_none();
+        let newest = team.iter().flatten().flatten().cloned().collect();
+        let all = crate::now::all(own, newest);
+        println!("{}", runs_json(&local, team, unread, all));
         return i32::from(!answered);
     }
     let trouble = match &team {
@@ -459,8 +575,30 @@ pub fn cmd_cancel(args: &[String]) -> i32 {
         Ok(r) => r,
         Err(c) => return c,
     };
-    let team = r.runs().unwrap_or_default();
-    let run = resolve(&team, key);
+    let asked = found(&r, key);
+    let trouble = asked.as_ref().err().cloned();
+    let team = asked.unwrap_or_default();
+    let works = |x: &RunRow| {
+        let can = x.live.as_ref().map(|l| l.can.iter().any(|c| c == CANCEL));
+        can.unwrap_or(x.status == "running") || crate::handover::mine(&x.run_id).is_some()
+    };
+    let run = match of_ticket(&team, key, works)[..] {
+        [] => resolve(&team, key),
+        [one] => one.run_id.clone(),
+        ref more => return which(key, "can be cancelled", ids_of(more)),
+    };
+    let found = team.iter().any(|x| x.run_id == run)
+        || crate::runs::list().iter().any(|e| e.run_id == run)
+        || crate::handover::mine(&run).is_some();
+    if !found {
+        return crate::talk::failed(match trouble {
+            Some(why) => (why, 3),
+            None => (
+                format!("No run {key}. coderhelm runs lists them. An older one goes by the id at the end of its page's address."),
+                4,
+            ),
+        });
+    }
     if !has("--yes") && !has("-y") {
         let now = chrono::Utc::now().timestamp();
         let row = crate::runs::rows_with(&crate::runs::learn(&team, false))
@@ -491,23 +629,16 @@ pub fn cmd_cancel(args: &[String]) -> i32 {
             return 1;
         }
     }
-    let done = r.cancel(&run);
-    if json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "run_id": run,
-                "cancelled": done.is_ok(),
-                "error": done.as_ref().err(),
-            })
-        );
+    // One the person has: their copy is said, and stays.
+    let theirs = crate::handover::mine(&run).is_some();
+    let done = if theirs {
+        crate::own_tickets::let_go(&r, key, &run)
     } else {
-        match &done {
-            Ok(()) => println!("Cancelling {key}."),
-            Err(e) => eprintln!("{e}"),
-        }
-    }
-    i32::from(done.is_err())
+        r.cancel(&run).map(|_| format!("Cancelling {key}."))
+    };
+    let more = serde_json::json!({"cancelled": done.is_ok()});
+    let done = done.map(|said| ("cancelled".to_string(), said));
+    went(&run, "", json, more, done)
 }
 
 /// The newest run `key` names: a run id, its start, or a ticket.
@@ -516,11 +647,38 @@ fn newest_of(rows: &[RunRow], key: &str) -> Option<RunRow> {
     rows.iter()
         .filter(|r| {
             r.ticket.to_lowercase() == k
+                || r.run_id.to_lowercase() == k
                 || (k.len() >= 6 && r.run_id.to_lowercase().starts_with(&k))
         })
         // Run ids sort by when they were made.
         .max_by(|a, b| a.run_id.cmp(&b.run_id))
         .cloned()
+}
+
+/// The runs of the ticket `key` that `fits` holds for, the newest first.
+fn of_ticket<'a>(rows: &'a [RunRow], key: &str, fits: impl Fn(&RunRow) -> bool) -> Vec<&'a RunRow> {
+    let named = |r: &&RunRow| r.ticket.eq_ignore_ascii_case(key.trim()) && fits(r);
+    let mut v: Vec<&RunRow> = rows.iter().filter(named).collect();
+    v.sort_by(|a, b| b.run_id.cmp(&a.run_id));
+    v.dedup_by(|a, b| a.run_id == b.run_id);
+    v
+}
+
+fn ids_of<'a>(rows: &[&'a RunRow]) -> Vec<(&'a str, &'a str)> {
+    let one = |r: &&'a RunRow| (r.run_id.as_str(), r.repo.as_str());
+    rows.iter().map(one).collect()
+}
+
+/// That a ticket's name isn't enough: its runs that `what`, by id and
+/// repository.
+pub(crate) fn name_one(key: &str, what: &str, runs: &[(&str, &str)]) -> String {
+    let each = runs.iter().map(|(id, repo)| format!("\n  {id}  {repo}"));
+    let why = format!("{key} has {} runs that {what}. Name one:", runs.len());
+    why + &each.collect::<String>()
+}
+
+fn which(key: &str, what: &str, runs: Vec<(&str, &str)>) -> i32 {
+    crate::talk::failed((name_one(key, what, &runs), 2))
 }
 
 /// `coderhelm retry <run> [--here|--cloud] [--json]`.
@@ -543,7 +701,7 @@ pub fn cmd_retry(args: &[String]) -> i32 {
         Ok(r) => r,
         Err(c) => return c,
     };
-    let rows = r.matching(key).map(|mut rows| {
+    let rows = found(&r, key).map(|mut rows| {
         // The runs this machine worked on, whatever the search answers.
         rows.extend(crate::runs::list().into_iter().map(|e| RunRow {
             run_id: e.run_id,
@@ -552,10 +710,16 @@ pub fn cmd_retry(args: &[String]) -> i32 {
         }));
         rows
     });
+    if let Ok(rows) = &rows {
+        // The newest one goes, unless an older one could go as well.
+        let can = of_ticket(rows, key, |x| x.can_retry);
+        let newest = newest_of(rows, key).is_some_and(|x| can.iter().any(|c| c.run_id == x.run_id));
+        if newest && can.len() > 1 {
+            return which(key, "can be tried again", ids_of(&can));
+        }
+    }
     let (run, ticket) = match rows.as_ref().map(|rows| newest_of(rows, key)) {
         Ok(Some(x)) => (x.run_id, x.ticket),
-        // An older run, by its whole id.
-        Ok(None) if key.len() == 26 => (key.clone(), key.clone()),
         Ok(None) => {
             eprintln!("No run of {key} found. An older one goes by the id at the end of its page's address.");
             return 4;
@@ -566,30 +730,54 @@ pub fn cmd_retry(args: &[String]) -> i32 {
         }
     };
     let done = r.retry(&run, place);
-    if has("--json") {
-        println!(
-            "{}",
-            serde_json::json!({
-                "version": 1,
-                "run_id": run,
-                "ticket": ticket,
-                "retried": done.is_ok(),
-                "error": done.as_ref().err(),
-            })
-        );
-    } else {
-        match &done {
-            Ok(()) => {
-                println!("Trying {ticket} again. The new run shows in a moment: coderhelm runs")
-            }
-            Err(e) => eprintln!("{ticket}: {e}"),
+    let more = serde_json::json!({"retried": done.is_ok()});
+    let said = format!("Trying {ticket} again. The new run shows in a moment: coderhelm runs");
+    let done = done.map(|status| (status, said));
+    went(&run, &ticket, has("--json"), more, done)
+}
+
+/// Prints how what was asked of one run went: its state now and the words
+/// for a person; or why it didn't, on standard error too, and the exit code.
+/// The JSON has `more` beside those.
+fn went(
+    run: &str,
+    ticket: &str,
+    json: bool,
+    more: serde_json::Value,
+    done: Result<(String, String), (String, i32)>,
+) -> i32 {
+    if json {
+        let mut v = more;
+        v["version"] = 1.into();
+        v["run_id"] = run.into();
+        crate::talk::put(&mut v, "ticket", ticket);
+        v["error"] = done.as_ref().err().map(|(why, _)| why.as_str()).into();
+        if let Ok((status, _)) = &done {
+            v["status"] = status.as_str().into();
         }
+        println!("{v}");
     }
-    if done.is_ok() {
-        0
-    } else {
-        5
+    match done {
+        Ok((_, said)) => {
+            if !json {
+                println!("{said}");
+            }
+            0
+        }
+        Err(why) => crate::talk::failed(why),
     }
+}
+
+/// [`went`] for a command on a run of this machine.
+fn went_here(
+    row: &crate::runs::Row,
+    json: bool,
+    done: Result<(&str, String), (String, i32)>,
+) -> i32 {
+    let said = done.as_ref().ok().map(|(_, said)| said.clone());
+    let more = serde_json::json!({"done": done.is_ok(), "said": said});
+    let done = done.map(|(status, said)| (status.to_string(), said));
+    went(&row.run_id, &row.ticket, json, more, done)
 }
 
 const NO_START: &str =
@@ -631,7 +819,41 @@ pub fn changed_files(run: &str) -> Result<String, String> {
     changes(run, false, false)
 }
 
+/// How long a program that asks again gets the same [`changed_files`], in
+/// seconds: git looks through the whole copy for them.
+const SAME_FILES: i64 = 10;
+
+/// [`changed_files`] for a program that follows the run.
+pub fn changed_files_lately(run: &str) -> Option<String> {
+    let kept = home::runs_state_dir().join(run).join("changed.json");
+    let now = chrono::Utc::now().timestamp();
+    let files = lately(&kept, now).or_else(|| {
+        let files = differs(run, false, false).ok()?;
+        if let Ok(b) = serde_json::to_vec(&(now, &files)) {
+            let _ = home::write_private(&kept, &b);
+        }
+        Some(files)
+    })?;
+    (!files.trim().is_empty()).then_some(files)
+}
+
+fn lately(kept: &std::path::Path, now: i64) -> Option<String> {
+    let b = std::fs::read(kept).ok()?;
+    let (at, files): (i64, String) = serde_json::from_slice(&b).ok()?;
+    (0..SAME_FILES).contains(&(now - at)).then_some(files)
+}
+
 fn changes(run: &str, colour: bool, patch: bool) -> Result<String, String> {
+    let text = differs(run, colour, patch)?;
+    if text.trim().is_empty() {
+        return Err("It hasn't changed any file yet.".into());
+    }
+    Ok(text)
+}
+
+/// What git says of the copy against where it started, empty when nothing
+/// changed.
+fn differs(run: &str, colour: bool, patch: bool) -> Result<String, String> {
     let none = || "This machine has no copy of that run to read.".to_string();
     let j: crate::run::Journal = std::fs::read(crate::run::journal_path(run))
         .ok()
@@ -665,47 +887,145 @@ fn changes(run: &str, colour: bool, patch: bool) -> Result<String, String> {
         args.push(format!(":(exclude,literal){f}"));
     }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let text = crate::git::out(&copy, &args).map_err(unread)?;
-    if text.trim().is_empty() {
-        return Err("It hasn't changed any file yet.".into());
-    }
-    Ok(text)
+    crate::git::out(&copy, &args).map_err(unread)
 }
 
-/// The run a command names: its row here or from CoderHelm. Says why not
-/// otherwise, with the exit code.
+/// The team's runs `key` may name: its newest ones, and older ones by their
+/// whole id or their ticket.
+fn found(r: &Remote, key: &str) -> Result<Vec<RunRow>, String> {
+    let mut rows = r.runs()?;
+    let by_id = |rows: &[RunRow], id: &str| rows.iter().any(|x| x.run_id == id);
+    let add = |rows: &mut Vec<RunRow>, more: Vec<RunRow>| {
+        for x in more {
+            if !by_id(rows, &x.run_id) {
+                rows.push(x);
+            }
+        }
+    };
+    if key.len() == 26 && !by_id(&rows, key) {
+        add(&mut rows, r.runs_of(&[key.to_string()])?);
+    }
+    if !by_id(&rows, key) {
+        add(&mut rows, r.matching(key)?);
+    }
+    Ok(rows)
+}
+
+/// The run that stands for its ticket: one that works or waits before one
+/// that ended, then the newest. Run ids sort by when they were made.
+fn standing(rows: impl Iterator<Item = crate::runs::Row>) -> Option<crate::runs::Row> {
+    rows.max_by_key(|r| (r.group != crate::runs::Group::Recent, r.run_id.clone()))
+}
+
+fn is_named(r: &crate::runs::Row, key: &str) -> bool {
+    r.run_id == key || r.ticket.eq_ignore_ascii_case(key)
+}
+
+/// Every run `key` names as CoderHelm has it now, or the words and the exit
+/// code: 3 when it couldn't be asked.
+pub(crate) fn all_named(key: &str) -> Result<Vec<crate::runs::Row>, (String, i32)> {
+    let cfg = home::Config::load();
+    let Some(r) = remote_of(&cfg) else {
+        let set_up = "This machine isn't set up for CoderHelm. Run: coderhelm setup";
+        return Err((cfg.not_connected(set_up).to_string(), 1));
+    };
+    let team = found(&r, key).map_err(|e| (e, 3))?;
+    let run = resolve(&team, key);
+    let now = chrono::Utc::now().timestamp();
+    let rows: Vec<_> = (team.iter())
+        .map(|x| crate::runs::elsewhere(x, &cfg.server(), now))
+        .filter(|x| is_named(x, key) || x.run_id == run)
+        .collect();
+    match rows.is_empty() {
+        true => Err((format!("No run {key}. coderhelm runs lists them."), 4)),
+        false => Ok(rows),
+    }
+}
+
+/// The run a command on this machine's work names: its row here first, else
+/// CoderHelm's. Says why not otherwise, with the exit code.
 pub(crate) fn named(key: Option<&String>, usage: &str) -> Result<crate::runs::Row, i32> {
-    let Some(key) = key else {
+    one_named(key, usage, true)
+}
+
+/// The run a command that only looks names: a ticket stands for its run
+/// wherever that is.
+pub(crate) fn anywhere(key: Option<&String>, usage: &str) -> Result<crate::runs::Row, i32> {
+    one_named(key, usage, false)
+}
+
+/// Of the runs this machine knows, the one `key` names without a question
+/// to CoderHelm: by its id, else the one it `worked` on. It also knows the
+/// person's runs in the cloud; a ticket doesn't mean those here.
+fn on_this_machine(
+    here: &[crate::runs::Row],
+    worked: &[String],
+    key: &str,
+) -> Option<crate::runs::Row> {
+    let by_id = here.iter().find(|r| r.run_id == key).cloned();
+    by_id.or_else(|| standing(here.iter().filter(|r| worked.contains(&r.run_id)).cloned()))
+}
+
+/// [`named`] for a command that does something with a run on this machine:
+/// the one of a ticket's runs here that `fits`, which it `what`.
+fn one_that(
+    key: Option<&String>,
+    usage: &str,
+    what: &str,
+    fits: fn(&crate::runs::Row) -> bool,
+) -> Result<crate::runs::Row, i32> {
+    let ticket = key.map(|k| k.trim()).unwrap_or_default();
+    let mut here = crate::runs::rows_with(&crate::runs::known());
+    here.retain(|r| !ticket.is_empty() && r.ticket.eq_ignore_ascii_case(ticket) && fits(r));
+    match &here[..] {
+        [] => named(key, usage),
+        [one] => Ok(one.clone()),
+        more => {
+            let ids = more.iter().map(|r| (r.run_id.as_str(), r.repo.as_str()));
+            Err(which(ticket, what, ids.collect()))
+        }
+    }
+}
+
+/// Claude codes on it here, so it can be interrupted.
+fn codes(r: &crate::runs::Row) -> bool {
+    r.since > 0 && r.state == "running"
+}
+
+/// It waits here for the person's word to begin or go on, as `can` has it.
+fn may_go_on(r: &crate::runs::Row) -> bool {
+    r.group == crate::runs::Group::NeedsYou
+        && matches!(r.state.as_str(), "awaiting_start" | "interrupted")
+}
+
+fn one_named(key: Option<&String>, usage: &str, here_first: bool) -> Result<crate::runs::Row, i32> {
+    let Some(key) = key.map(|k| k.trim()) else {
         eprintln!("Which run? {usage} (coderhelm runs lists them)");
         return Err(2);
     };
-    let here = crate::runs::rows_with(&crate::runs::known());
-    let team = if here
-        .iter()
-        .any(|r| r.run_id == *key || r.ticket.eq_ignore_ascii_case(key))
-    {
-        Vec::new()
-    } else {
-        remote_of(&home::Config::load())
-            .and_then(|r| r.runs().ok())
-            .unwrap_or_default()
+    let mut here = crate::runs::rows_with(&crate::runs::known());
+    here.retain(|r| is_named(r, key));
+    let worked: Vec<String> = match here_first {
+        true => crate::runs::list().into_iter().map(|e| e.run_id).collect(),
+        false => Vec::new(),
     };
-    let run = resolve(&team, key);
-    let now = chrono::Utc::now().timestamp();
-    here.into_iter()
-        .find(|r| r.run_id == run)
-        .or_else(|| {
-            let x = team.iter().find(|x| x.run_id == run)?;
-            Some(crate::runs::elsewhere(
-                x,
-                &home::Config::load().server(),
-                now,
-            ))
-        })
-        .ok_or_else(|| {
-            eprintln!("No run {key}. coderhelm runs lists them.");
-            4
-        })
+    if let Some(r) = on_this_machine(&here, &worked, key) {
+        return Ok(r);
+    }
+    match all_named(key) {
+        Ok(rows) => {
+            // What this machine knows of its own runs says more.
+            let rows = rows.into_iter().map(|r| {
+                let own = here.iter().find(|h| h.run_id == r.run_id);
+                own.cloned().unwrap_or(r)
+            });
+            standing(rows).ok_or(4)
+        }
+        Err((why, code)) => standing(here.into_iter()).ok_or_else(|| {
+            eprintln!("{why}");
+            code
+        }),
+    }
 }
 
 /// Prints how a command on one run went.
@@ -760,59 +1080,78 @@ fn reaches(run: &str, state: &str, most: std::time::Duration) -> bool {
 /// `coderhelm interrupt <run>`: its turn ends, its work is kept, it waits.
 pub fn cmd_interrupt(args: &[String]) -> i32 {
     let (key, json) = split(args);
-    let row = match named(key, "coderhelm interrupt FERN-12") {
+    let usage = "coderhelm interrupt FERN-12";
+    let row = match one_that(key, usage, "can be interrupted", codes) {
         Ok(r) => r,
         Err(c) => return c,
     };
-    if row.since == 0 || row.state != "running" {
+    if !codes(&row) {
         let why = if row.state == "interrupted" {
             format!("{} is interrupted already.", row.ticket)
+        } else if row.since > 0 {
+            format!(
+                "Claude isn't coding on {} right now ({}), so there is nothing to interrupt.",
+                row.ticket, row.said.words
+            )
         } else {
             format!(
                 "{} isn't working on this machine, so there is nothing to interrupt.",
                 row.ticket
             )
         };
-        return answer(&row, json, &Err(why), 5);
+        return went_here(&row, json, Err((why, 5)));
     }
     let done = match crate::orders::give(&row.run_id, &crate::orders::Order::Interrupt) {
-        Err(e) => Err(format!("It couldn't be interrupted: {e}")),
-        Ok(()) if reaches(&row.run_id, "interrupted", std::time::Duration::from_secs(25)) => {
-            Ok(format!(
+        Err(e) => Err((format!("It couldn't be interrupted: {e}"), 1)),
+        Ok(())
+            if reaches(
+                &row.run_id,
+                "interrupted",
+                std::time::Duration::from_secs(25),
+            ) =>
+        {
+            let said = format!(
                 "{0} is interrupted. Its work is kept.\nTell it something: coderhelm say {0} \"...\"\nLet it go on:      coderhelm continue {0}",
                 row.ticket
-            ))
+            );
+            Ok(("interrupted", said))
         }
-        Ok(()) => Err(format!(
-            "{0} hasn't stopped yet. See it: coderhelm watch {0}",
-            row.ticket
+        Ok(()) => Err((
+            format!(
+                "{0} hasn't stopped yet. It was told to. See it: coderhelm watch {0}",
+                row.ticket
+            ),
+            6,
         )),
     };
-    answer(&row, json, &done, 1)
+    went_here(&row, json, done)
 }
 
 /// `coderhelm continue <run>`: an interrupted run goes on.
 pub fn cmd_continue(args: &[String]) -> i32 {
     let (key, json) = split(args);
-    let row = match named(key, "coderhelm continue FERN-12") {
+    let usage = "coderhelm continue FERN-12";
+    let row = match one_that(key, usage, "can go on", may_go_on) {
         Ok(r) => r,
         Err(c) => return c,
     };
-    if row.state == "awaiting_start" {
-        return answer(&row, json, &Ok(crate::cli::say_yes(&row.ticket)), 1);
+    if !may_go_on(&row) {
+        let why = match row.state.as_str() {
+            // It is over, or CoderHelm took it elsewhere.
+            "awaiting_start" => format!("{} doesn't wait for your yes any more.", row.ticket),
+            _ => format!("{} isn't interrupted.", row.ticket),
+        };
+        return went_here(&row, json, Err((why, 5)));
     }
-    if row.state != "interrupted" {
-        return answer(
-            &row,
-            json,
-            &Err(format!("{} isn't interrupted.", row.ticket)),
-            5,
-        );
+    if row.state == "awaiting_start" {
+        let done = crate::cli::keep_yes(&row.ticket);
+        let done = done.map(|said| ("starting", said));
+        return went_here(&row, json, done.map_err(|why| (why, 1)));
     }
     let done = crate::orders::give(&row.run_id, &crate::orders::Order::GoOn)
-        .map(|_| format!("{} goes on.", row.ticket))
-        .map_err(|e| format!("It couldn't go on: {e}"));
-    answer(&row, json, &done, 1)
+        .map(|_| ("continuing", format!("{} goes on.", row.ticket)))
+        .map_err(|e| (format!("It couldn't go on: {e}"), 1));
+    went_here(&row, json, done)
 }
 
 /// `coderhelm diff <run>`.
@@ -838,6 +1177,12 @@ pub fn cmd_stop(args: &[String]) -> i32 {
 
 /// `coderhelm say <run> "message"`.
 pub fn cmd_say(args: &[String]) -> i32 {
+    // After `--` everything is the message.
+    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let (all, args) = (args, &args[..end]);
+    if args.iter().any(|a| a == "--json") {
+        return crate::talk::cmd_say_json(all);
+    }
     let Some(key) = args.first().filter(|a| !a.starts_with('-')) else {
         eprintln!("Which run? coderhelm say <run> \"Use the existing helper\"");
         return 2;
@@ -849,13 +1194,14 @@ pub fn cmd_say(args: &[String]) -> i32 {
     let text: Vec<&str> = args[1..]
         .iter()
         .filter(|a| !a.starts_with("--"))
+        .chain(all.iter().skip(end + 1))
         .map(String::as_str)
         .collect();
     let mut out = std::io::stdout();
     let rows = r.runs().unwrap_or_default();
     let run = resolve(&rows, key);
     let has = |f: &str| args.iter().any(|a| a == f);
-    if !text.is_empty() && (has("--now") || has("--json")) {
+    if !text.is_empty() && has("--now") {
         let text = text.join(" ");
         if let Err(e) = runner_api::steer::check(&text) {
             eprintln!("{e}");
@@ -865,15 +1211,15 @@ pub fn cmd_say(args: &[String]) -> i32 {
             Ok(r) => r,
             Err(c) => return c,
         };
-        if has("--now") && row.since == 0 {
+        if row.since == 0 {
             let why = format!(
                 "{} doesn't work on this machine, so it reads a message at its next step. Send it without --now.",
                 row.ticket
             );
-            return answer(&row, has("--json"), &Err(why), 5);
+            return answer(&row, false, &Err(why), 5);
         }
-        let done = tell(&r, &row.run_id, &text, has("--now"), row.since > 0);
-        return answer(&row, has("--json"), &done, 1);
+        let done = tell(&r, &row.run_id, &text, true, true);
+        return answer(&row, false, &done, 1);
     }
     if text.is_empty() {
         let Some(mut tty) = crate::form::Tty::open() else {
@@ -1199,6 +1545,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_ticket_stands_for_the_runs_that_fit() {
+        let mut rows = vec![
+            row("01JRUNAAAAAA", "SHOP-411", "running"),
+            row("01JRUNBBBBBB", "SHOP-411", "running"),
+            row("01JRUNBBBBBB", "shop-411", "running"),
+            row("01JRUNCCCCCC", "SHOP-411", "completed"),
+            row("01JRUNDDDDDD", "SHOP-412", "running"),
+        ];
+        rows[0].repo = "larkspur/web".into();
+        let works = |r: &RunRow| r.status == "running";
+        let two = of_ticket(&rows, " shop-411", works);
+        let ids = ids_of(&two);
+        assert_eq!(ids[0].0, "01JRUNBBBBBB");
+        assert_eq!(ids[1], ("01JRUNAAAAAA", "larkspur/web"));
+        assert_eq!(ids.len(), 2);
+        let why = name_one("SHOP-411", "can be cancelled", &ids);
+        assert!(why.starts_with("SHOP-411 has 2 runs that can be cancelled. Name one:"));
+        assert!(why.ends_with("\n  01JRUNAAAAAA  larkspur/web"));
+        assert!(of_ticket(&rows, "01JRUNAAAAAA", works).is_empty());
+        let one = newest_of(&rows, "01jrunaaaaaa").unwrap();
+        assert_eq!(one.run_id, "01JRUNAAAAAA");
+    }
+
+    /// The person's newer run in the cloud is known here too: interrupt
+    /// means the one this machine works on.
+    #[test]
+    fn a_ticket_means_the_run_worked_on_here() {
+        let known = |id: &str| crate::runs::Row {
+            run_id: id.into(),
+            ticket: "SHOP-411".into(),
+            group: crate::runs::Group::Working,
+            ..Default::default()
+        };
+        let here = [known("01JRUNHERE"), known("01JRUNZCLOUD")];
+        let worked = ["01JRUNHERE".to_string()];
+        let of =
+            |worked: &[String], key: &str| on_this_machine(&here, worked, key).map(|r| r.run_id);
+        assert_eq!(of(&worked, "SHOP-411").as_deref(), Some("01JRUNHERE"));
+        assert_eq!(of(&worked, "01JRUNZCLOUD").as_deref(), Some("01JRUNZCLOUD"));
+        assert_eq!(of(&[], "SHOP-411"), None);
+    }
+
     impl Talk for Fake {
         fn runs(&self) -> Result<Vec<RunRow>, String> {
             Ok(vec![
@@ -1390,6 +1779,18 @@ mod tests {
     }
 
     #[test]
+    fn a_program_gets_the_same_files_for_some_seconds() {
+        let p = std::env::temp_dir().join(format!("chr-files-{:08x}", rand::random::<u32>()));
+        std::fs::write(&p, r#"[1000,"4\t2\tsrc/cart.ts"]"#).unwrap();
+        assert_eq!(lately(&p, 1009).as_deref(), Some("4\t2\tsrc/cart.ts"));
+        for now in [1010, 999] {
+            assert!(lately(&p, now).is_none(), "{now}");
+        }
+        let _ = std::fs::remove_file(&p);
+        assert!(lately(&p, 1001).is_none());
+    }
+
+    #[test]
     fn without_a_terminal_attach_is_a_plain_stream() {
         let fake = Fake::default();
         fake.said
@@ -1506,10 +1907,51 @@ mod tests {
     #[test]
     fn a_script_sees_why_the_teams_runs_are_missing() {
         let none: Vec<String> = vec![];
-        let v = runs_json(&none, Some(Err("Try again in a minute.".into())));
+        let v = runs_json(
+            &none,
+            Some(Err("Try again in a minute.".into())),
+            None,
+            vec![],
+        );
         assert!(v["team"].is_null());
         assert_eq!(v["team_error"], "Try again in a minute.");
-        let v = runs_json(&none, Some(Ok(vec![])));
-        assert!(v["team"].is_array() && v.get("team_error").is_none());
+        // The team's list stays as it was: what runs do now is in `all`.
+        let row = RunRow {
+            live: Some(Box::default()),
+            ..Default::default()
+        };
+        let v = runs_json(
+            &none,
+            Some(Ok(vec![row])),
+            None,
+            vec![serde_json::json!({})],
+        );
+        assert!(v.get("team_error").is_none() && v["team"][0].get("live").is_none());
+        assert_eq!(v["all"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_followed_run_tells_its_cloud_steps_in_words() {
+        let note = |s: u32, t: &str| Note {
+            at: format!("2026-12-18T15:00:{s:02}.000Z"),
+            text: t.into(),
+        };
+        let c = Conversation {
+            notes: vec![
+                note(1, "Tool: read_file — path: src/cart.ts"),
+                note(2, "Tool: bash — command: cd shop && git status"),
+                note(3, "Plan check: 3 of 3 planned tasks done"),
+            ],
+            ..Default::default()
+        };
+        let got: Vec<String> = Follow::default()
+            .lines(&c)
+            .iter()
+            .map(|l| l.split_once("  ").unwrap().1.to_string())
+            .collect();
+        let status = crate::plain::command("git status").unwrap().does;
+        assert_eq!(got[0], "Read src/cart.ts");
+        assert_eq!(got[1], status);
+        assert_eq!(got[2], "Plan check: 3 of 3 planned tasks done");
     }
 }

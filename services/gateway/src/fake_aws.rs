@@ -1,12 +1,12 @@
 //! A small in-process stand-in for the AWS services sign-in calls (DynamoDB,
 //! Cognito and KMS) and the App map's (SQS messages it records, and S3
-//! objects kept in memory: put, get, head and delete by key, with their content type,
-//! encoding and time; SES emails, kept as a mail sink), so tests run the real handlers end to end against
+//! objects kept in memory: put, get, head, delete and list by key, with their content type,
+//! encoding, time and a new ETag for each put, and puts that name one; SES emails, kept as a mail sink), so tests run the real handlers end to end against
 //! records they set up. It speaks the services' JSON protocols on a local
 //! port; the SDK clients are pointed at it with an endpoint override.
 //!
 //! What it understands is what the sign-in code sends: items by key,
-//! queries on a key (and `begins_with` on the sort key), the update and
+//! queries on a key (and `begins_with` on the sort key), scans of a whole table, the update and
 //! condition expressions those paths write (`SET`, `REMOVE`, `ADD`,
 //! `if_not_exists`, `list_append`, `attribute_exists`, `attribute_not_exists`,
 //! `size`, `=`, `<>`, `<`, `>`, `<=`, `>=`, `AND`, `OR`, brackets) and transactions that write nothing when any
@@ -41,6 +41,130 @@ pub struct User {
     pub mfa: bool,
 }
 
+/// What the worker does when it is asked to put kept work on a branch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Puts {
+    #[default]
+    No,
+    Yes,
+    /// It is busy, and answers when nobody waits any more.
+    Late,
+    /// It ends before it is done.
+    Dies,
+}
+
+/// What the command of a sandbox build ends with and prints.
+type Runs = dyn Fn(&str) -> (i32, String) + Send + Sync;
+
+/// The log group of the builds a test runs.
+const BUILD_LOGS: &str = "/aws/codebuild/sandbox";
+
+/// CBOR as far as the calls to CodeBuild need it.
+mod cbor {
+    use serde_json::{Map, Value};
+
+    fn head(major: u8, n: u64, out: &mut Vec<u8>) {
+        let m = major << 5;
+        match n {
+            0..=23 => out.push(m | n as u8),
+            24..=0xff => out.extend([m | 24, n as u8]),
+            0x100..=0xffff => {
+                out.push(m | 25);
+                out.extend((n as u16).to_be_bytes());
+            }
+            _ => {
+                out.push(m | 26);
+                out.extend((n as u32).to_be_bytes());
+            }
+        }
+    }
+
+    pub fn write(v: &Value, out: &mut Vec<u8>) {
+        match v {
+            Value::Null => out.push(0xf6),
+            Value::Bool(b) => out.push(0xf4 + u8::from(*b)),
+            Value::Number(n) => head(0, n.as_u64().unwrap_or_default(), out),
+            Value::String(s) => {
+                head(3, s.len() as u64, out);
+                out.extend(s.as_bytes());
+            }
+            Value::Array(a) => {
+                head(4, a.len() as u64, out);
+                a.iter().for_each(|v| write(v, out));
+            }
+            Value::Object(o) => {
+                head(5, o.len() as u64, out);
+                for (k, v) in o {
+                    write(&Value::String(k.clone()), out);
+                    write(v, out);
+                }
+            }
+        }
+    }
+
+    /// The next value of `b`; `None` when it isn't one this knows.
+    pub fn read(b: &mut &[u8]) -> Option<Value> {
+        let first = take(b, 1)?[0];
+        let (major, short) = (first >> 5, first & 31);
+        // No length: the parts go on until a break.
+        let open = short == 31;
+        let n = match short {
+            0..=23 => u64::from(short),
+            24..=27 => take(b, 1 << (short - 24))?
+                .iter()
+                .fold(0, |n, x| (n << 8) | u64::from(*x)),
+            31 => u64::MAX,
+            _ => return None,
+        };
+        let mut left = n;
+        let mut more = |b: &mut &[u8]| {
+            if open && b.first() == Some(&0xff) {
+                *b = &b[1..];
+                return false;
+            }
+            let more = left > 0;
+            left = left.saturating_sub(1);
+            more && !b.is_empty()
+        };
+        Some(match major {
+            0 => n.into(),
+            2 | 3 if open => {
+                let mut s = String::new();
+                while more(b) {
+                    s.push_str(read(b)?.as_str()?);
+                }
+                s.into()
+            }
+            2 | 3 => String::from_utf8_lossy(take(b, n as usize)?).into(),
+            4 => {
+                let mut a = Vec::new();
+                while more(b) {
+                    a.push(read(b)?);
+                }
+                a.into()
+            }
+            5 => {
+                let mut o = Map::new();
+                while more(b) {
+                    let key = read(b)?.as_str()?.to_string();
+                    o.insert(key, read(b)?);
+                }
+                o.into()
+            }
+            6 => read(b)?,
+            7 if short == 20 || short == 21 => (short == 21).into(),
+            7 => Value::Null,
+            _ => return None,
+        })
+    }
+
+    fn take<'a>(b: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+        let (one, rest) = (b.get(..n)?, b.get(n..)?);
+        *b = rest;
+        Some(one)
+    }
+}
+
 #[derive(Default)]
 pub struct Store {
     tables: Mutex<HashMap<String, Vec<Obj>>>,
@@ -58,12 +182,22 @@ pub struct Store {
     emails: Mutex<Vec<Value>>,
     /// S3 objects by path (`/bucket/key`).
     objects: Mutex<HashMap<String, S3Object>>,
+    /// What a put replaced, oldest first (the bucket keeps versions).
+    replaced: Mutex<Vec<(String, S3Object)>>,
+    /// Puts so far: each object's ETag is the number of its put.
+    puts: std::sync::atomic::AtomicUsize,
+    /// Keys whose puts fail (a server error).
+    failing_puts: Mutex<Vec<(String, StatusCode)>>,
     /// Every DynamoDB call as IAM authorizes it: `(action, resource)`, the
     /// resource being the table's name, or `table/index/name` for a query of
     /// an index (a transaction is one action per item it writes).
     dynamo_calls: Mutex<Vec<(String, String)>>,
     /// Sandbox builds asked for (CodeBuild `StartBuild` requests).
     builds: Mutex<Vec<Value>>,
+    /// What a sandbox build's command prints, once a test runs builds
+    /// (`run_builds`), and each build's log in the order they started.
+    runs_builds: Mutex<Option<Arc<Runs>>>,
+    build_logs: Mutex<Vec<String>>,
     /// Milliseconds every AWS call is held before it is answered (0: none),
     /// and how many calls were waiting at once at most: lets a test pin that
     /// reads which don't depend on each other are made together.
@@ -73,8 +207,24 @@ pub struct Store {
     rows_read: std::sync::atomic::AtomicUsize,
     waiting: std::sync::atomic::AtomicUsize,
     most_waiting: std::sync::atomic::AtomicUsize,
+    /// What the worker's health answer says it takes (`set_worker_takes`).
+    worker_takes: Mutex<Vec<String>>,
+    /// Whether the worker puts kept work on a branch, and what it was asked
+    /// to put (`set_puts_kept`, `asked_to_put`).
+    puts_kept: Mutex<(Puts, Vec<Value>)>,
     /// The next update that writes this string waits here (`stop_update`).
     stopped: Mutex<Option<(String, Arc<Stopped>)>>,
+    /// The next `PutItem` that writes this string waits here (`stop_put`).
+    stopped_put: Mutex<Option<(String, Arc<Stopped>)>>,
+    /// The next read of an object to hold, by the end of its key.
+    stopped_read: Mutex<Option<(String, Arc<Stopped>)>>,
+    /// The same for a write of an object.
+    stopped_write: Mutex<Option<(String, Arc<Stopped>)>>,
+    /// The next update that writes this string is done, and answered with an
+    /// error (`lose_answer`).
+    unanswered: Mutex<Option<String>>,
+    /// Messages with one of these in them are refused (`refuse_sends`).
+    refused_sends: Mutex<Vec<String>>,
 }
 
 /// An update held between what its caller read and what it writes.
@@ -110,6 +260,9 @@ pub struct S3Object {
     pub body: Vec<u8>,
     pub content_type: String,
     pub content_encoding: String,
+    pub etag: String,
+    /// The version the bucket gave this put.
+    pub version: String,
     /// When it was written (unix seconds).
     pub at: i64,
 }
@@ -120,12 +273,65 @@ impl Store {
         self.hold_ms.store(ms, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// What the worker does with kept work, from now on.
+    pub fn set_puts_kept(&self, puts: Puts) {
+        self.puts_kept.lock().unwrap().0 = puts;
+    }
+
+    pub fn asked_to_put(&self) -> Vec<Value> {
+        self.puts_kept.lock().unwrap().1.clone()
+    }
+
+    /// What the worker says it takes, from now on.
+    #[allow(dead_code)] // the worker's replays don't ask
+    pub fn set_worker_takes(&self, words: &[&str]) {
+        *self.worker_takes.lock().unwrap() = words.iter().map(|w| w.to_string()).collect();
+    }
+
     /// Holds the next `UpdateItem` that writes the string `value`, until the
     /// test lets it go: another call can come in between.
     pub fn stop_update(&self, value: &str) -> Arc<Stopped> {
         let s = Arc::new(Stopped::default());
         *self.stopped.lock().unwrap() = Some((value.to_string(), s.clone()));
         s
+    }
+
+    /// The same for the next `PutItem`.
+    #[allow(dead_code)] // the worker's replays ask
+    pub fn stop_put(&self, value: &str) -> Arc<Stopped> {
+        let s = Arc::new(Stopped::default());
+        *self.stopped_put.lock().unwrap() = Some((value.to_string(), s.clone()));
+        s
+    }
+
+    /// The same for the next write of an object whose key ends with `key`.
+    #[allow(dead_code)] // the worker shares this file
+    pub fn stop_object_write(&self, key: &str) -> Arc<Stopped> {
+        let s = Arc::new(Stopped::default());
+        *self.stopped_write.lock().unwrap() = Some((key.to_string(), s.clone()));
+        s
+    }
+
+    /// The same for the next read of an object whose key ends with `key`.
+    #[allow(dead_code)] // the worker shares this file
+    pub fn stop_object_read(&self, key: &str) -> Arc<Stopped> {
+        let s = Arc::new(Stopped::default());
+        *self.stopped_read.lock().unwrap() = Some((key.to_string(), s.clone()));
+        s
+    }
+
+    /// The next `UpdateItem` that writes the string `value` is done, but its
+    /// caller hears of an error. A `PutItem`'s caller hears of a server
+    /// error, so its client sends it again.
+    #[allow(dead_code)]
+    pub fn lose_answer(&self, value: &str) {
+        *self.unanswered.lock().unwrap() = Some(value.to_string());
+    }
+
+    /// The queue refuses every message with `text` in it, from now on.
+    #[allow(dead_code)]
+    pub fn refuse_sends(&self, text: &str) {
+        self.refused_sends.lock().unwrap().push(text.to_string());
     }
 
     /// Items DynamoDB read so far.
@@ -140,14 +346,128 @@ impl Store {
 
     /// Keeps an object in the S3 stand-in, as a put would.
     pub fn put_object(&self, bucket: &str, key: &str, body: Vec<u8>) {
-        self.objects.lock().unwrap().insert(
-            format!("/{bucket}/{key}"),
+        let (etag, version) = self.next_put();
+        let path = format!("/{bucket}/{key}");
+        let was = self.objects.lock().unwrap().insert(
+            path.clone(),
             S3Object {
                 body,
+                etag,
+                version,
                 at: chrono::Utc::now().timestamp(),
                 ..Default::default()
             },
         );
+        self.keep(path, was);
+    }
+
+    fn keep(&self, path: String, was: Option<S3Object>) {
+        let was = was.map(|o| (path, o));
+        self.replaced.lock().unwrap().extend(was);
+    }
+
+    /// The bucket no longer has what puts replaced.
+    #[allow(dead_code)]
+    pub fn drop_versions(&self) {
+        self.replaced.lock().unwrap().clear();
+    }
+
+    /// `GET /bucket?versions&prefix=...`: each key's versions, newest first.
+    fn list_versions(&self, bucket: &str, prefix: &str) -> Response {
+        let at = format!("{bucket}/");
+        let now = self.objects.lock().unwrap();
+        let old = self.replaced.lock().unwrap();
+        let all = now.iter().map(|(k, o)| (k, o, true));
+        let all = all.chain(old.iter().rev().map(|(k, o)| (k, o, false)));
+        let mut found: Vec<_> = all
+            .filter_map(|(k, o, latest)| Some((k.strip_prefix(&at)?, o, latest)))
+            .filter(|(k, _, _)| k.starts_with(prefix))
+            .collect();
+        found.sort_by_key(|(k, _, _)| *k);
+        let rows: String = found
+            .iter()
+            .map(|(k, o, latest)| {
+                let at = chrono::DateTime::from_timestamp(o.at, 0).unwrap_or_default();
+                format!(
+                    "<Version><Key>{k}</Key><VersionId>{}</VersionId><IsLatest>{latest}</IsLatest><LastModified>{}</LastModified></Version>",
+                    o.version,
+                    at.format("%Y-%m-%dT%H:%M:%SZ")
+                )
+            })
+            .collect();
+        let body = format!(
+            "<ListVersionsResult><IsTruncated>false</IsTruncated>{rows}</ListVersionsResult>"
+        );
+        (StatusCode::OK, [("content-type", "application/xml")], body).into_response()
+    }
+
+    /// The ETag and the version of the next put.
+    fn next_put(&self) -> (String, String) {
+        let n = self.puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        (format!("\"{n}\""), format!("v{n}"))
+    }
+
+    /// Makes an object as old as if it was written at `at` (unix seconds).
+    #[allow(dead_code)]
+    pub fn date_object(&self, bucket: &str, key: &str, at: i64) {
+        if let Some(o) = self
+            .objects
+            .lock()
+            .unwrap()
+            .get_mut(&format!("/{bucket}/{key}"))
+        {
+            o.at = at;
+        }
+    }
+
+    /// Makes every put of an object whose key ends with `key` fail (a server
+    /// error), or none again.
+    #[allow(dead_code)]
+    pub fn fail_puts(&self, key: Option<&str>) {
+        let k = key.map(|k| (k.to_string(), StatusCode::NOT_IMPLEMENTED));
+        *self.failing_puts.lock().unwrap() = k.into_iter().collect();
+    }
+
+    /// The same for as long as S3 has no time for them.
+    #[allow(dead_code)]
+    pub fn slow_down_puts(&self, key: &str) {
+        let k = (key.to_string(), StatusCode::SERVICE_UNAVAILABLE);
+        *self.failing_puts.lock().unwrap() = vec![k];
+    }
+
+    /// `GET /bucket?list-type=2&prefix=...`: every object, one page.
+    fn list_objects(&self, bucket: &str, prefix: &str) -> Response {
+        let at = format!("{bucket}/");
+        let mut found: Vec<(String, i64)> = self
+            .objects
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(k, o)| Some((k.strip_prefix(&at)?.to_string(), o.at)))
+            .filter(|(k, _)| k.starts_with(prefix))
+            .collect();
+        found.sort();
+        let rows: String = found
+            .iter()
+            .map(|(k, at)| {
+                let at = chrono::DateTime::from_timestamp(*at, 0).unwrap_or_default();
+                format!(
+                    "<Contents><Key>{k}</Key><LastModified>{}</LastModified></Contents>",
+                    at.format("%Y-%m-%dT%H:%M:%SZ")
+                )
+            })
+            .collect();
+        let body =
+            format!("<ListBucketResult><IsTruncated>false</IsTruncated>{rows}</ListBucketResult>");
+        (StatusCode::OK, [("content-type", "application/xml")], body).into_response()
+    }
+
+    /// The JSON of every object whose key holds `part`.
+    pub fn objects(&self, part: &str) -> Vec<Value> {
+        let all = self.objects.lock().unwrap();
+        let has = all.iter().filter(|(k, _)| k.contains(part));
+        has.filter_map(|(_, o)| serde_json::from_slice(&o.body).ok())
+            .collect()
     }
 
     /// An object in the S3 stand-in.
@@ -174,7 +494,32 @@ impl Store {
             .collect()
     }
 
-    /// The sandbox builds asked for so far. The stand-in runs none.
+    /// Sandbox builds end at once with what `prints` says their command
+    /// does. Without this every build is refused.
+    #[allow(dead_code)]
+    pub fn run_builds(&self, prints: impl Fn(&str) -> (i32, String) + Send + Sync + 'static) {
+        *self.runs_builds.lock().unwrap() = Some(Arc::new(prints));
+    }
+
+    /// Runs the build `req` asks for, when a test runs builds.
+    fn build(&self, req: &Value) {
+        let Some(runs) = self.runs_builds.lock().unwrap().clone() else {
+            return;
+        };
+        let env = req["environmentVariablesOverride"].as_array();
+        let cmd = env
+            .into_iter()
+            .flatten()
+            .find(|v| v["name"] == json!("CHECKS_CMD"))
+            .and_then(|v| v["value"].as_str());
+        let (code, said) = runs(cmd.unwrap_or_default());
+        self.build_logs.lock().unwrap().push(format!(
+            "===CODERHELM_CHECKS_START===\n{said}\n===CODERHELM_CHECKS_END exit={code}==="
+        ));
+    }
+
+    /// The sandbox builds asked for so far, each as it was sent. Refused
+    /// unless a test runs them (`run_builds`).
     #[allow(dead_code)]
     pub fn builds(&self) -> Vec<Value> {
         self.builds.lock().unwrap().clone()
@@ -200,10 +545,79 @@ impl Store {
             .push((table.to_string(), pk.to_string()));
     }
 
+    /// Makes every get of `pk` that asks for its `field` by name fail (a
+    /// server error).
+    #[allow(dead_code)]
+    pub fn fail_field_reads(&self, table: &str, pk: &str, field: &str) {
+        self.fail_reads(table, &format!("{pk}#{field}"));
+    }
+
+    /// The reads that failed work again.
+    #[allow(dead_code)]
+    pub fn reads_work_again(&self) {
+        self.failing.lock().unwrap().clear();
+    }
+
     /// Makes a query of `pk` in `table` for sort keys beginning with
     /// `prefix` fail (a server error); other reads of `pk` work.
     pub fn fail_prefix_queries(&self, table: &str, pk: &str, prefix: &str) {
         self.fail_reads(table, &format!("{pk}|{prefix}"));
+    }
+
+    /// Makes every query of `index` of `table` fail (a server error).
+    #[allow(dead_code)]
+    pub fn fail_index(&self, table: &str, index: &str) {
+        self.fail_reads(table, &format!("index {index}"));
+    }
+
+    /// Makes every read of an object whose key ends with `key` fail (a server
+    /// error).
+    #[allow(dead_code)]
+    pub fn fail_object_reads(&self, key: &str) {
+        self.fail_reads(OBJECTS, key);
+    }
+
+    /// What was made to fail works again.
+    #[allow(dead_code)]
+    pub fn works_again(&self) {
+        self.failing.lock().unwrap().clear();
+    }
+
+    /// Makes every update that writes `field` in `table` fail (a server
+    /// error).
+    #[allow(dead_code)]
+    pub fn fail_updates_of(&self, table: &str, field: &str) {
+        self.fail_reads(table, &format!("update {field}"));
+    }
+
+    /// The same for the updates that write `field` and no other named one.
+    #[allow(dead_code)]
+    pub fn fail_updates_of_only(&self, table: &str, field: &str) {
+        self.fail_reads(table, &format!("update only {field}"));
+    }
+
+    /// Makes every put of an item into `table` fail (a server error).
+    #[allow(dead_code)]
+    pub fn fail_items(&self, table: &str) {
+        self.fail_reads(table, "put");
+    }
+
+    /// Makes the queue refuse every message.
+    #[allow(dead_code)]
+    pub fn fail_sends(&self) {
+        self.fail_reads("sqs", "send");
+    }
+
+    fn update_fails(&self, req: &Value) -> bool {
+        let table = req["TableName"].as_str().unwrap_or("");
+        let names = req["ExpressionAttributeNames"].as_object();
+        names.is_some_and(|o| {
+            let mut fields = o.values().filter_map(Value::as_str);
+            fields.any(|f| {
+                self.read_fails(table, Some(&format!("update {f}")))
+                    || (o.len() == 1 && self.read_fails(table, Some(&format!("update only {f}"))))
+            })
+        })
     }
 
     fn read_fails(&self, table: &str, pk: Option<&str>) -> bool {
@@ -223,14 +637,22 @@ impl Store {
         error("UnsupportedByStandIn", &what)
     }
 
-    /// Puts an item (plain strings, numbers and booleans) into `table`.
+    /// Puts an item (plain strings, numbers and booleans) into `table`. A set
+    /// that is read from here is null, and stays as it is when that is put back.
     pub fn put(&self, table: &str, item: &[(&str, Value)]) {
-        let obj: Obj = item.iter().map(|(k, v)| (k.to_string(), wire(v))).collect();
+        let mut obj: Obj = item.iter().map(|(k, v)| (k.to_string(), wire(v))).collect();
         let mut t = self
             .tables
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let rows = t.entry(table.to_string()).or_default();
+        if let Some(was) = rows.iter().find(|r| same_key(r, &obj)) {
+            for (k, v) in was.iter().filter(|(_, v)| v.get("SS").is_some()) {
+                if obj.get(k).is_some_and(|now| now.get("NULL").is_some()) {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+        }
         rows.retain(|r| !same_key(r, &obj));
         rows.push(obj);
     }
@@ -260,6 +682,15 @@ impl Store {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Takes the rows with `value` as their sort key out of `table`.
+    #[allow(dead_code)] // the worker's replays ask
+    pub fn remove(&self, table: &str, value: &str) {
+        let mut t = self.tables.lock().unwrap();
+        if let Some(rows) = t.get_mut(table) {
+            rows.retain(|r| plain(r)["sk"] != value);
+        }
     }
 
     /// Every item of `table`, as plain JSON (for tables not keyed by `pk`,
@@ -346,6 +777,13 @@ fn key_names(o: &Obj) -> &'static [&'static str] {
     } else if o.contains_key("event_id") && !o.contains_key("sk") {
         // The Jira events table.
         &["team_id", "event_id"]
+    } else if o.contains_key("period") && !o.contains_key("sk") {
+        // The analytics table: a team's months, and its counting markers.
+        &["team_id", "period"]
+    } else if o.contains_key("sk") {
+        // The teams table: a ticket's claim holds a run's id, which is no
+        // part of its key.
+        &["team_id", "sk"]
     } else {
         // The runs table's sort key is `run_id`: two runs of a team are
         // two items.
@@ -437,8 +875,36 @@ async fn handle(
     let path = uri.path();
     if target.starts_with("CodeBuild_") || path.contains("CodeBuild_") {
         if target.ends_with(".StartBuild") || path.ends_with("/StartBuild") {
-            let req = serde_json::from_slice(&body).unwrap_or(Value::Null);
-            store.builds.lock().unwrap().push(req);
+            let req = serde_json::from_slice(&body)
+                .ok()
+                .or_else(|| cbor::read(&mut &body[..]))
+                .unwrap_or(Value::Null);
+            store.builds.lock().unwrap().push(req.clone());
+            store.build(&req);
+        }
+        let ran = store.build_logs.lock().unwrap().len();
+        if ran > 0 {
+            let ended = |n: usize| {
+                json!({"id": format!("sandbox:{n}"), "buildStatus": "SUCCEEDED",
+                       "logs": {"groupName": BUILD_LOGS, "streamName": n.to_string()}})
+            };
+            let out = match path.rsplit('/').next().unwrap_or_default() {
+                "StartBuild" => json!({ "build": ended(ran - 1) }),
+                "BatchGetBuilds" => {
+                    let req = cbor::read(&mut &body[..]).unwrap_or(Value::Null);
+                    let of = |id: &Value| id.as_str()?.strip_prefix("sandbox:")?.parse().ok();
+                    let ids = req["ids"].as_array().into_iter().flatten();
+                    json!({ "builds": ids.filter_map(of).map(ended).collect::<Vec<Value>>() })
+                }
+                _ => json!({}),
+            };
+            let mut body = Vec::new();
+            cbor::write(&out, &mut body);
+            let kind = [
+                ("content-type", "application/cbor"),
+                ("smithy-protocol", "rpc-v2-cbor"),
+            ];
+            return (StatusCode::OK, kind, body).into_response();
         }
         return (
             StatusCode::BAD_REQUEST,
@@ -446,6 +912,33 @@ async fn handle(
             json!({"__type": "InvalidInputException", "message": "no builds here"}).to_string(),
         )
             .into_response();
+    }
+    // Lambda: the worker's health answer, once a test says what it takes.
+    if path.contains("/functions/") && path.ends_with("/invocations") {
+        let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        if let Some(ask) = req.get(common::local_runs::given::PUT_KEPT) {
+            let puts = {
+                let mut kept = store.puts_kept.lock().unwrap();
+                kept.1.push(ask.clone());
+                kept.0
+            };
+            let on = |on: bool| (StatusCode::OK, json!({ "on": on }).to_string());
+            return match puts {
+                Puts::No => on(false).into_response(),
+                Puts::Yes => on(true).into_response(),
+                Puts::Late => {
+                    tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                    on(true).into_response()
+                }
+                Puts::Dies => {
+                    let died = [("x-amz-function-error", "Unhandled")];
+                    (StatusCode::OK, died, json!({ "on": true }).to_string()).into_response()
+                }
+            };
+        }
+        let takes = store.worker_takes.lock().unwrap().clone();
+        let body = json!({"ok": true, "takes": takes}).to_string();
+        return (StatusCode::OK, body).into_response();
     }
     // SES v2: every email is kept, none goes anywhere.
     if target.is_empty() && method == Method::POST && uri.path() == "/v2/email/outbound-emails" {
@@ -472,23 +965,91 @@ async fn handle(
                 .unwrap_or("")
                 .to_string()
         };
-        store.objects.lock().unwrap().insert(
+        let asked_for = |(k, _): &mut (String, Arc<Stopped>)| s3_path.ends_with(k.as_str());
+        let held = store.stopped_write.lock().unwrap().take_if(asked_for);
+        if let Some((_, held)) = held {
+            held.came.notify_one();
+            held.go.notified().await;
+        }
+        let failing = store.failing_puts.lock().unwrap().clone();
+        if let Some((_, status)) = failing.iter().find(|(k, _)| s3_path.ends_with(k)) {
+            return status.into_response();
+        }
+        let mut objects = store.objects.lock().unwrap();
+        // A put that names what it replaces is refused when that isn't there.
+        let there = objects.get(&s3_path).map(|o| o.etag.clone());
+        let refused = match (h("if-none-match").as_str(), h("if-match").as_str()) {
+            ("*", _) => there.is_some(),
+            (_, "") => false,
+            (_, named) => there.as_deref() != Some(named),
+        };
+        if refused {
+            return (
+                StatusCode::PRECONDITION_FAILED,
+                [("content-type", "application/xml")],
+                "<Error><Code>PreconditionFailed</Code></Error>",
+            )
+                .into_response();
+        }
+        let (etag, version) = store.next_put();
+        let was = objects.insert(
             s3_path.clone(),
             S3Object {
                 body: body.to_vec(),
                 content_type: h("content-type"),
                 content_encoding: h("content-encoding"),
+                etag: etag.clone(),
+                version: version.clone(),
                 at: chrono::Utc::now().timestamp(),
             },
         );
-        return (StatusCode::OK, [("etag", "\"stand-in\"")], "").into_response();
+        store.keep(s3_path.clone(), was);
+        let hs = [("etag", etag), ("x-amz-version-id", version)];
+        return (StatusCode::OK, hs, "").into_response();
     }
     if target.is_empty() && method == Method::DELETE {
         store.objects.lock().unwrap().remove(&s3_path);
         return StatusCode::NO_CONTENT.into_response();
     }
+    let asked: HashMap<String, String> = uri
+        .query()
+        .map(|q| {
+            url::form_urlencoded::parse(q.as_bytes())
+                .into_owned()
+                .collect()
+        })
+        .unwrap_or_default();
+    if target.is_empty() && method == Method::GET && asked.contains_key("list-type") {
+        let prefix = asked.get("prefix").map_or("", String::as_str);
+        return store.list_objects(s3_path.trim_end_matches('/'), prefix);
+    }
+    if target.is_empty() && method == Method::GET && asked.contains_key("versions") {
+        let prefix = asked.get("prefix").map_or("", String::as_str);
+        return store.list_versions(s3_path.trim_end_matches('/'), prefix);
+    }
     if target.is_empty() && matches!(method, Method::GET | Method::HEAD) {
-        let Some(o) = store.objects.lock().unwrap().get(&s3_path).cloned() else {
+        let asked_for = |(k, _): &mut (String, Arc<Stopped>)| s3_path.ends_with(k.as_str());
+        let held = store.stopped_read.lock().unwrap().take_if(asked_for);
+        if let Some((_, held)) = held {
+            held.came.notify_one();
+            held.go.notified().await;
+        }
+        let fails = |(t, k): &(String, String)| t == OBJECTS && s3_path.ends_with(k.as_str());
+        if store.failing.lock().unwrap().iter().any(fails) {
+            // One the client doesn't try again by itself.
+            return StatusCode::NOT_IMPLEMENTED.into_response();
+        }
+        let now = store.objects.lock().unwrap().get(&s3_path).cloned();
+        let there = match asked.get("versionId") {
+            Some(v) => {
+                let old = store.replaced.lock().unwrap();
+                let old = old.iter().find(|(k, o)| *k == s3_path && o.version == *v);
+                now.filter(|o| o.version == *v)
+                    .or_else(|| old.map(|(_, o)| o.clone()))
+            }
+            None => now,
+        };
+        let Some(o) = there else {
             return (
                 StatusCode::NOT_FOUND,
                 [("content-type", "application/xml")],
@@ -511,6 +1072,12 @@ async fn handle(
         let hs = r.headers_mut();
         hs.insert("last-modified", modified.parse().unwrap());
         hs.insert("content-length", o.body.len().to_string().parse().unwrap());
+        if !o.etag.is_empty() {
+            hs.insert("etag", o.etag.parse().unwrap());
+        }
+        if !o.version.is_empty() {
+            hs.insert("x-amz-version-id", o.version.parse().unwrap());
+        }
         if !o.content_type.is_empty() {
             hs.insert("content-type", o.content_type.parse().unwrap());
         }
@@ -521,22 +1088,81 @@ async fn handle(
     }
     let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let (service, op) = target.split_once('.').unwrap_or(("", ""));
-    if op == "UpdateItem" {
+    if op == "GetLogEvents" && req["logGroupName"] == json!(BUILD_LOGS) {
+        let log = req["logStreamName"].as_str().and_then(|n| {
+            store
+                .build_logs
+                .lock()
+                .unwrap()
+                .get(n.parse::<usize>().ok()?)
+                .cloned()
+        });
+        let events: Vec<Value> = log
+            .iter()
+            .flat_map(|l| l.lines())
+            .map(|l| json!({ "message": l, "timestamp": 1, "ingestionTime": 1 }))
+            .collect();
+        // CloudWatch gives the same token again at the end of a log.
+        let events = if req["nextToken"].is_null() {
+            events
+        } else {
+            Vec::new()
+        };
+        return ok(json!({ "events": events, "nextForwardToken": "end" }));
+    }
+    if op == "UpdateItem" || op == "TransactWriteItems" {
         let held = store.stopped.lock().unwrap().take_if(|(v, _)| {
-            req["ExpressionAttributeValues"]
-                .as_object()
-                .is_some_and(|o| o.values().any(|x| writes(x, v)))
+            let given = |w: &Value| {
+                w["ExpressionAttributeValues"]
+                    .as_object()
+                    .is_some_and(|o| o.values().any(|x| writes(x, v)))
+            };
+            let mut writes = req["TransactItems"].as_array().into_iter().flatten();
+            given(&req) || writes.any(|w| given(&w["Update"]))
         });
         if let Some((_, held)) = held {
             held.came.notify_one();
             held.go.notified().await;
         }
     }
+    if op == "PutItem" {
+        let held = store.stopped_put.lock().unwrap().take_if(|(v, _)| {
+            let item = req["Item"].as_object();
+            item.is_some_and(|i| i.values().any(|x| writes(x, v)))
+        });
+        if let Some((_, held)) = held {
+            held.came.notify_one();
+            held.go.notified().await;
+        }
+    }
+    let sets = match op {
+        "UpdateItem" => &req["ExpressionAttributeValues"],
+        "PutItem" => &req["Item"],
+        _ => &Value::Null,
+    };
+    let unanswered = !sets.is_null()
+        && store
+            .unanswered
+            .lock()
+            .unwrap()
+            .take_if(|v| {
+                sets.as_object()
+                    .is_some_and(|o| o.values().any(|x| writes(x, v)))
+            })
+            .is_some();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match service {
         "DynamoDB_20120810" => dynamo(&store, op, &req),
         "AWSCognitoIdentityProviderService" => cognito(&store, op, &req),
         "TrentService" => kms(&store, op, &req),
+        "AmazonSQS" if op == "SendMessage" && store.read_fails("sqs", Some("send")) => {
+            error("AccessDenied", "the queue refuses the message")
+        }
         "AmazonSQS" if op == "SendMessage" => {
+            let text = req["MessageBody"].as_str().unwrap_or("");
+            let mut refused = store.refused_sends.lock().unwrap().clone().into_iter();
+            if refused.any(|r| text.contains(&r)) {
+                return error("InvalidMessageContents", "stand-in refused the message");
+            }
             let mut sent = store.sent.lock().unwrap();
             sent.push((
                 req["QueueUrl"].as_str().unwrap_or("").to_string(),
@@ -554,6 +1180,8 @@ async fn handle(
         other => store.unsupported(format!("service {other}")),
     }));
     match result {
+        Ok(_) if unanswered && op == "PutItem" => internal_error(),
+        Ok(_) if unanswered => error("ValidationException", "stand-in lost the answer"),
         Ok(r) => r,
         Err(p) => {
             let what = p
@@ -699,7 +1327,7 @@ fn holds(expr: &str, item: Option<&Obj>, c: &Ctx) -> bool {
         return holds(&e[1..e.len() - 1], item, c);
     }
     if let Some((l, r)) = e.split_once(" IN (") {
-        let have = item.and_then(|i| i.get(&c.name(l.trim())).cloned());
+        let have = item.and_then(|i| at(i, l.trim(), c));
         let r = r.strip_suffix(')').expect("IN has a list");
         return have.is_some_and(|h| r.split(',').any(|v| c.value(v.trim()) == h));
     }
@@ -711,6 +1339,9 @@ fn holds(expr: &str, item: Option<&Obj>, c: &Ctx) -> bool {
         let (a, b) = args.split_once(',').unwrap_or((args, ""));
         let have = item.and_then(|i| i.get(&c.name(a.trim())).cloned());
         let want = c.value(b.trim());
+        if let Some(list) = have.as_ref().and_then(|h| h["L"].as_array()) {
+            return list.contains(&want);
+        }
         return match (
             have.as_ref().and_then(|h| h["S"].as_str()),
             want["S"].as_str(),
@@ -763,10 +1394,19 @@ fn holds(expr: &str, item: Option<&Obj>, c: &Ctx) -> bool {
                     && n.chars()
                         .all(|ch| ch.is_alphanumeric() || "_#[].".contains(ch))
             };
-            if !plain_name(l) || !r.starts_with(':') || c.values.get(r).is_none() {
+            let known = |n: &str| match n.starts_with(':') {
+                true => c.values.get(n).is_some(),
+                // Another attribute, which has to be there.
+                false => plain_name(n) && attr(n).is_some(),
+            };
+            if !plain_name(l) || !known(r) {
                 panic!("unsupported condition term {e:?}");
             }
-            let (have, want) = (attr(l), c.value(r));
+            let want = match r.starts_with(':') {
+                true => c.value(r),
+                false => attr(r).unwrap_or_default(),
+            };
+            let have = attr(l);
             return match op {
                 "<>" => have.as_ref() != Some(&want),
                 ">=" | "<=" | "<" | ">" => have.is_some_and(|h| {
@@ -897,9 +1537,18 @@ fn update(item: &mut Obj, expr: &str, c: &Ctx) {
                                 None => all.push(v),
                             }
                         }
-                        None => {
-                            item.insert(c.name(l), v);
-                        }
+                        // `#m.field`: a field of a map that is there.
+                        None => match l.trim().split_once('.') {
+                            Some((map, field)) => {
+                                let map = item.get_mut(&c.name(map));
+                                let map = map.and_then(|m| m["M"].as_object_mut());
+                                let map = map.expect("the update names a map");
+                                map.insert(c.name(field), v);
+                            }
+                            None => {
+                                item.insert(c.name(l), v);
+                            }
+                        },
                     }
                 }
                 "REMOVE" => {
@@ -908,9 +1557,33 @@ fn update(item: &mut Obj, expr: &str, c: &Ctx) {
                 "ADD" => {
                     let (l, r) = part.split_once(' ').unwrap_or((part, ""));
                     let name = c.name(l);
+                    if let Some(more) = c.value(r)["SS"].as_array() {
+                        let all = item.entry(name).or_insert_with(|| json!({ "SS": [] }));
+                        let all = all["SS"].as_array_mut().expect("a set of strings");
+                        for v in more {
+                            if !all.contains(v) {
+                                all.push(v.clone());
+                            }
+                        }
+                        continue;
+                    }
                     let have = item.get(&name).map(num).unwrap_or(0.0);
                     let add = num(&c.value(r));
                     item.insert(name, json!({ "N": (have + add).to_string() }));
+                }
+                "DELETE" => {
+                    let (l, r) = part.split_once(' ').unwrap_or((part, ""));
+                    let name = c.name(l);
+                    let gone = c.value(r)["SS"].as_array().cloned().unwrap_or_default();
+                    let left = item.get_mut(&name).and_then(|v| v["SS"].as_array_mut());
+                    let empty = left.is_some_and(|all| {
+                        all.retain(|v| !gone.contains(v));
+                        all.is_empty()
+                    });
+                    // As DynamoDB: a set is never empty.
+                    if empty {
+                        item.remove(&name);
+                    }
                 }
                 other => panic!("unsupported update clause {other}"),
             }
@@ -1106,9 +1779,20 @@ fn dynamo(store: &Store, op: &str, req: &Value) -> Response {
             let key = req["Key"].as_object().cloned().unwrap_or_default();
             let pk = key
                 .get("pk")
+                // The runs table's key.
+                .or_else(|| key.get("team_id"))
                 .and_then(|v| v["S"].as_str())
                 .map(str::to_string);
-            if store.read_fails(&table, pk.as_deref()) {
+            let one = req["ExpressionAttributeNames"].as_object();
+            let field_fails = one.into_iter().flatten().any(|(_, f)| {
+                let k = format!(
+                    "{}#{}",
+                    pk.as_deref().unwrap_or(""),
+                    f.as_str().unwrap_or("")
+                );
+                store.read_fails(&table, Some(&k))
+            });
+            if field_fails || store.read_fails(&table, pk.as_deref()) {
                 return internal_error();
             }
             let rows = tables.entry(table).or_default();
@@ -1122,6 +1806,11 @@ fn dynamo(store: &Store, op: &str, req: &Value) -> Response {
         }
         "PutItem" | "DeleteItem" | "UpdateItem" => {
             let kind = &op[..op.len() - 4];
+            if (kind == "Update" && store.update_fails(req))
+                || (kind == "Put" && store.read_fails(&table, Some("put")))
+            {
+                return internal_error();
+            }
             let rows = tables.entry(table).or_default();
             if !write_holds(rows, req, kind) {
                 return error(
@@ -1181,18 +1870,37 @@ fn dynamo(store: &Store, op: &str, req: &Value) -> Response {
                 }
                 seen.push((t.clone(), key));
             }
-            let failed = store
+            let kind = "com.amazonaws.dynamodb.v20120810#TransactionCanceledException";
+            let message = "Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]";
+            if store
                 .cancel_transactions
                 .load(std::sync::atomic::Ordering::SeqCst)
-                || writes.iter().any(|(t, kind, w)| {
+            {
+                return error(kind, message);
+            }
+            // Which of the writes didn't hold, in their order.
+            let holds: Vec<bool> = writes
+                .iter()
+                .map(|(t, kind, w)| {
                     let rows = tables.get(t).cloned().unwrap_or_default();
-                    !write_holds(&rows, w, kind)
-                });
-            if failed {
-                return error(
-                    "com.amazonaws.dynamodb.v20120810#TransactionCanceledException",
-                    "Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]",
-                );
+                    write_holds(&rows, w, kind)
+                })
+                .collect();
+            if holds.contains(&false) {
+                let reasons: Vec<Value> = holds
+                    .iter()
+                    .map(|h| match h {
+                        true => json!({ "Code": "None" }),
+                        false => json!({ "Code": "ConditionalCheckFailed" }),
+                    })
+                    .collect();
+                return (
+                    StatusCode::BAD_REQUEST,
+                    [("content-type", "application/x-amz-json-1.0")],
+                    json!({ "__type": kind, "message": message, "CancellationReasons": reasons })
+                        .to_string(),
+                )
+                    .into_response();
             }
             for (t, kind, w) in &writes {
                 apply(tables.entry(t.clone()).or_default(), w, kind);
@@ -1213,6 +1921,11 @@ fn dynamo(store: &Store, op: &str, req: &Value) -> Response {
                 .and_then(|v| v["S"].as_str().map(str::to_string));
             if req["IndexName"].is_null() && store.read_fails(&table, first_value.as_deref()) {
                 return internal_error();
+            }
+            if let Some(index) = req["IndexName"].as_str() {
+                if store.read_fails(&table, Some(&format!("index {index}"))) {
+                    return internal_error();
+                }
             }
             let prefix = parts
                 .get(1)
@@ -1347,6 +2060,24 @@ fn dynamo(store: &Store, op: &str, req: &Value) -> Response {
             }
             ok(out)
         }
+        // A whole table on one page, filtered.
+        "Scan" if req["Limit"].is_null() && req["ExclusiveStartKey"].is_null() => {
+            let c = Ctx {
+                names: &req["ExpressionAttributeNames"],
+                values: &req["ExpressionAttributeValues"],
+            };
+            let filter = req["FilterExpression"].as_str().unwrap_or("");
+            let all = tables.entry(table).or_default();
+            store
+                .rows_read
+                .fetch_add(all.len(), std::sync::atomic::Ordering::SeqCst);
+            let rows: Vec<Obj> = all
+                .iter()
+                .filter(|r| holds(filter, Some(r), &c))
+                .map(|r| project(r, req))
+                .collect();
+            ok(json!({ "Items": rows, "Count": rows.len(), "ScannedCount": all.len() }))
+        }
         other => {
             drop(tables);
             store.unsupported(format!("DynamoDB {other}"))
@@ -1366,6 +2097,8 @@ fn internal_error() -> Response {
 // ── Cognito ─────────────────────────────────────────────────────────
 
 const MFA_CODE: &str = "123456";
+/// Names the stored objects among the tables whose reads fail.
+const OBJECTS: &str = "objects";
 
 fn auth_result(u: &User) -> Value {
     json!({

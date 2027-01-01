@@ -4,6 +4,7 @@ name: Customer details guard rerun
 # pull request's text changes (an edit of the title or body, a push). When
 # that happens after CI finished, this runs CI's "Customer details guard
 # (CI)" job of that commit again, so the required CI follows the PR's text.
+# Only for the PR's newest commit: an older one's run would cancel the newer CI.
 # Only the guard's own app's check runs count. It runs from the default
 # branch, checks nothing out and prints no PR text.
 on:
@@ -31,9 +32,21 @@ jobs:
           REPO: ${{ github.repository }}
           SHA: ${{ github.event.check_run.head_sha }}
         run: |
-          run_id=$(gh api "repos/$REPO/actions/runs?head_sha=$SHA&event=pull_request&per_page=50" \
-            --jq '[.workflow_runs[] | select(.path == ".github/workflows/ci.yml")] | max_by(.run_number) | .id // empty')
+          run=$(gh api "repos/$REPO/actions/runs?head_sha=$SHA&event=pull_request&per_page=50" \
+            --jq '[.workflow_runs[] | select(.path == ".github/workflows/ci.yml")] | max_by(.run_number) // empty
+              | "\(.id) \(.run_number) \(.workflow_id) \(.head_repository.id) \(.head_branch)"')
+          read -r run_id number workflow repo branch <<< "$run"
           if [ -z "$run_id" ]; then
+            echo "pass"
+            exit 0
+          fi
+          # The branch has a newer CI run, so this commit is no longer its head.
+          # Running its gate again would cancel that newer run: they share the
+          # pull request's concurrency group.
+          newer=$(gh api -X GET "repos/$REPO/actions/workflows/$workflow/runs" \
+            -f event=pull_request -f branch="$branch" -F per_page=50 \
+            --jq "[.workflow_runs[] | select(.head_repository.id == $repo and .run_number > $number)] | length")
+          if [ "$newer" != 0 ]; then
             echo "pass"
             exit 0
           fi

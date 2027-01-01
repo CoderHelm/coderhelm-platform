@@ -96,7 +96,9 @@ fn the_ci_fix_loop_keeps_the_branch_a_fault_left_whole() {
     let clean = block
         .find("let clean = fault_plan.clean")
         .expect("clean is decided");
-    let delete = block.find(".delete_branch(").expect("the branch delete");
+    let delete = block
+        .find("super::round::drop_wip(")
+        .expect("the branch delete");
     assert!(
         clean < delete,
         "the WIP branch is deleted before the fault is read"
@@ -124,18 +126,17 @@ fn a_new_round_goes_on_from_unfinished_work_on_the_same_head() {
     // The CI fix round opens the carried branch, never a reset one.
     let ci = fn_src(src, "\npub async fn run(");
     let carried = ci
-        .find("let carried = super::round::carried(")
+        .find("let carried = match super::round::carried(")
         .expect("the CI round reads the unfinished work");
     let open = ci
-        .find("super::round::open_wip(&github, &repo_owner, &repo_name, &branch, &carried)")
+        .find("super::round::open_wip(&round_pr, &carried)")
         .expect("the CI round opens the carried branch");
     assert!(carried < open);
-    assert!(!ci.contains("super::round::open_wip(&github, &repo_owner, &repo_name, &branch, \"\")"));
+    assert!(!ci.contains("super::round::open_wip(&round_pr, \"\")"));
     // The review fix round too: run_fix_round reads a set WIP branch as a
     // continuing round.
-    assert!(ci.contains(
-        "fix_round.wip_branch =\n                super::round::carried(&github, &repo_owner, &repo_name, &branch).await;"
-    ));
+    assert!(ci.contains("super::round::carried_or_asks_again("));
+    assert!(ci.contains("fix_round.wip_branch = carried;"));
     let fix = fn_src(src, "async fn run_fix_round(");
     assert!(fix.contains("let continuing = !round.wip_branch.is_empty();"));
     assert!(fix.contains("super::round::CONTINUING"));

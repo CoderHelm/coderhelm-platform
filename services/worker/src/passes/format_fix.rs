@@ -76,7 +76,7 @@ impl Formatted {
 /// value: whether it takes the files to write (`cargo fmt` writes its whole
 /// package). `None` for a check with no writing form known here.
 fn write_form(c: &CiCommand) -> Option<(String, bool)> {
-    let cmd = checks::runnable(&c.cmd)?;
+    let cmd = checks::runnable(c)?;
     let words: Vec<&str> = cmd.split_whitespace().collect();
     let upto = |tool: &str| -> Option<String> {
         let at = words
@@ -277,9 +277,9 @@ fn format_command(log: &str) -> Option<String> {
 /// What fails, for the pull request and the run page, when it is
 /// formatting: the command and the files.
 pub fn cause(log: &str) -> Option<String> {
-    let command = format_command(log).and_then(|c| {
-        checks::runnable(&c).map(|c| c.replace(checks::CHANGED_FILES, "").trim().to_string())
-    });
+    let command = format_command(log)
+        .map(|c| super::ci_shell::shown(&c))
+        .filter(|c| !c.is_empty());
     match format_check::unformatted(log) {
         Some(u) => Some(u.cause(command.as_deref())),
         None => command.map(|c| format!("the formatting check failed (`{c}`)")),
@@ -349,7 +349,7 @@ pub(crate) async fn run(job: &LockJob<'_>, plan: &Plan) -> Formatted {
         .sandbox
         .run_codegen(
             job.run_id,
-            job.nonce,
+            job.build_no,
             &source,
             &plan.cmd,
             job.node,
@@ -433,7 +433,7 @@ pub(crate) async fn repair(w: &LockWork<'_>, nonce: usize) -> Formatted {
             sandbox: &sandbox,
             node: node.as_deref(),
             deadline: w.deadline,
-            nonce: 900 + nonce,
+            build_no: 900 + nonce,
             message: &message,
         },
         &plan,

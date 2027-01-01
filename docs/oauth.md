@@ -84,7 +84,7 @@ The redirect is the install's own callback (`<dashboard>/settings/integrations/m
   - Connect GitHub to link returns `?github_link=` with what linking did: `linked`, `not_admin`, `owned_elsewhere` or `none_visible`.
   - Cancelling GitHub's sign-in during a hybrid link goes back to the install with `hybrid_github=declined`. The token used to check a hybrid link is revoked as soon as the check is done.
 - **Atlassian, the Jira app (Forge):** no OAuth. The app registers its web triggers with `POST <API URL>/integrations/jira/forge-register`. Every trigger must be a Forge web trigger (https on `*.atlassian-dev.net`, no port or credentials), or the registration is refused.
-- **Slack and Microsoft Teams:** no OAuth. Slack uses a slash command with the app's signing secret, and Teams an incoming webhook or an outgoing webhook token ([integrations](./self-host/integrations.md)).
+- **Slack and Microsoft Teams:** no OAuth. A team pastes its own incoming webhook URL ([integrations](./self-host/integrations.md)).
 
 ## Signing in to CoderHelm
 

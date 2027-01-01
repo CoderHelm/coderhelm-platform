@@ -280,7 +280,8 @@ pub(crate) async fn failing_checks(
     (checks, notes)
 }
 
-/// The failed check runs of a `check-runs` answer.
+/// The failed check runs of a `check-runs` answer, CoderHelm's own UI proof
+/// left out: what fails on it goes back to the coder on its own.
 pub(crate) fn failed_runs(v: &serde_json::Value) -> Vec<CheckRef> {
     let mut out: Vec<CheckRef> = Vec::new();
     for c in v["check_runs"].as_array().into_iter().flatten() {
@@ -291,6 +292,9 @@ pub(crate) fn failed_runs(v: &serde_json::Value) -> Vec<CheckRef> {
         let (Some(id), Some(name)) = (c["id"].as_u64(), c["name"].as_str()) else {
             continue;
         };
+        if name == common::ui_proof::CHECK_NAME {
+            continue;
+        }
         if !out.iter().any(|x| x.name == name) {
             out.push(CheckRef {
                 id,
@@ -388,14 +392,23 @@ pub(crate) async fn plan_for_fix(
         .ok()
         .flatten();
     if let Some(b) = first.filter(|b| !b.plan.is_empty() || !b.plan_summary.is_empty()) {
-        return (b.plan_summary, b.plan);
+        let summary = common::steer::plain_summary(&b.plan_summary);
+        return (summary.to_string(), b.plan);
     }
     let repo = format!("{}/{}", msg.repo_owner, msg.repo_name);
-    for prefix in common::course_facts::openspec_prefixes(&msg.team_id, &msg.ticket_id, &repo) {
+    let prefixes = |r: &str| {
+        common::course_facts::openspec_prefixes(&msg.team_id, &msg.ticket_id, r).into_iter()
+    };
+    // A plan across repositories is kept under the one it was made in.
+    let home = crate::passes::plan_continue::plan_home(state, &msg.team_id, run_id, &repo).await;
+    let home = home.ok().flatten();
+    let home = home.iter().flat_map(|h| prefixes(h).take(1));
+    for prefix in home.chain(prefixes(&repo)) {
         let tasks = s3_text(state, &format!("{prefix}/tasks.md")).await;
         if tasks.trim().is_empty() {
             continue;
         }
+        let tasks = common::plan_repos::tasks_in(&tasks, &repo);
         let proposal = s3_text(state, &format!("{prefix}/proposal.md")).await;
         return (
             common::truncate_str(&proposal, 4000).to_string(),
@@ -445,6 +458,14 @@ pub(crate) async fn commands(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_ui_proof_is_no_failed_check_to_fix() {
+        let run = |id: u64, name: &str| json!({"id": id, "name": name, "conclusion": "failure"});
+        let v = json!({"check_runs": [run(1, common::ui_proof::CHECK_NAME), run(2, "test")]});
+        let names: Vec<String> = failed_runs(&v).into_iter().map(|c| c.name).collect();
+        assert_eq!(names, ["test"]);
+    }
 
     /// A CI log a test printed, with instructions in it.
     const HOSTILE_LOG: &str = "Run npm test\n\

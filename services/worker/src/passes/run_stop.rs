@@ -114,6 +114,16 @@ pub(crate) async fn watched<F: std::future::Future<Output = ()>>(
         stopped(state, &team, &run_id, &stop.held()).await;
         settle(state, &team, &run_id).await;
     }
+    Box::pin(say_left_out(state, &team, &run_id, &stop)).await;
+}
+
+/// The run's page says, once, that something was left out of a text because
+/// it looked like a secret (`common::left_out`), never what.
+pub(crate) async fn say_left_out(state: &WorkerState, team: &str, run: &str, stop: &Stop) {
+    let table = &state.config.runs_table_name;
+    if stop.left_out() && common::left_out::first_time(&state.dynamo, table, team, run).await {
+        super::add_progress_note(state, team, run, common::left_out::PAGE_LINE).await;
+    }
 }
 
 /// The run says its work stopped, and what it didn't send.

@@ -89,6 +89,7 @@ fn checks(scanner: (&str, Option<&str>)) -> Vec<Value> {
 fn view(bot: Option<&str>, dismissed: bool, ci: Option<Vec<Value>>) -> GateView {
     GateView {
         draft: false,
+        by_app: false,
         require_human: false,
         bot_verdict: bot.map(str::to_string),
         bot_holding: vec![],
@@ -289,7 +290,7 @@ fn the_sweep_merges_a_stalled_gate_once() {
     let one = fn_src(worker_gate(), "async fn sweep_one(");
     assert!(one.find("sweep_claim_sk(").unwrap() < one.find("send(state").unwrap());
     assert!(one.contains("claim != common::claim::Claim::Won"));
-    assert!(one.contains("ci_summary(") && one.contains("bot_verdict_at_head("));
+    assert!(one.contains("ci_with_ui_proof(") && one.contains("bot_verdict_at_head("));
 }
 
 #[test]

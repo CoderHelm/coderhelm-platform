@@ -234,11 +234,19 @@ async fn handle_event(
             Box::pin(passes::plan_chat::handle(&state, req)),
         );
         Ok(common::usage::with_feature(feature, call).await)
+    } else if let Some(req) = payload.get(common::local_runs::given::PUT_KEPT) {
+        // The gateway, while a person takes their run over or gives it back.
+        let req: common::local_runs::given::PutKept = serde_json::from_value(req.clone())?;
+        let on = Box::pin(passes::local_run::tick::put_kept(&state, &req)).await;
+        if let Err(e) = &on {
+            tracing::warn!(run_id = %req.run_id, error = %e, "Kept work wasn't put on a branch");
+        }
+        Ok(serde_json::json!({ "on": on.unwrap_or(false) }))
     } else if let Some(req) = payload.get("model_check") {
         // The updater's check before it applies a release: one test call
         // per model, through the install's provider.
         let req: passes::model_check::Request = serde_json::from_value(req.clone())?;
-        let call = passes::model_check::run(&state, req);
+        let call = Box::pin(passes::model_check::run(&state, req));
         Ok(common::usage::with_feature(common::usage::feature::UPKEEP, call).await)
     } else if let Some(req) = payload.get("render_email") {
         // The updater's "What's new" email, written here so it looks like
@@ -264,26 +272,29 @@ async fn handle_event(
         // A knowledge base file the browser finished uploading (called
         // asynchronously by the gateway).
         let req: passes::knowledge::IngestRequest = serde_json::from_value(req.clone())?;
-        let call = passes::knowledge::ingest(&state, req);
+        let call = Box::pin(passes::knowledge::ingest(&state, req));
         Ok(common::usage::with_feature(common::usage::feature::EMBEDDING, call).await)
     } else if let Some(req) = payload.get("knowledge_sync") {
         // One knowledge source to sync now ("Sync now", a new source, a
         // provider's webhook; called asynchronously by the gateway).
         let req: common::knowledge::sources::SyncMessage = serde_json::from_value(req.clone())?;
-        let call = passes::knowledge_sync::sync(&state, &req);
+        let call = Box::pin(passes::knowledge_sync::sync(&state, &req));
         Ok(common::usage::with_feature(common::usage::feature::EMBEDDING, call).await)
     } else if let Some(req) = payload.get("bedrock_sync") {
         // Copy a team's chosen knowledge bases into Bedrock now (saving the
         // settings, "Sync now"; called asynchronously by the gateway).
         let req: common::knowledge::bedrock_sync::SyncMessage =
             serde_json::from_value(req.clone())?;
-        let call = passes::bedrock_sync::sync(&state, &req.team_id);
+        let call = Box::pin(passes::bedrock_sync::sync(&state, &req.team_id));
         Ok(common::usage::with_feature(common::usage::feature::EMBEDDING, call).await)
     } else {
         let sqs: SqsEvent = serde_json::from_value(payload)?;
-        handle_sqs(Arc::clone(&state), LambdaEvent::new(sqs, context))
-            .await
-            .map(|_| serde_json::Value::Null)
+        Box::pin(handle_sqs(
+            Arc::clone(&state),
+            LambdaEvent::new(sqs, context),
+        ))
+        .await
+        .map(|_| serde_json::Value::Null)
     };
     // What this event spent of each installation's GitHub budget, by caller.
     clients::github_budget::flush(&state).await;
@@ -307,6 +318,11 @@ async fn health(
     Ok(serde_json::json!({
         "ok": true,
         "version": std::env::var("CODERHELM_VERSION").ok(),
+        // What a gateway of another version asks before it relies on it.
+        "takes": [
+            common::local_runs::given::TAKES,
+            common::one_run::LEAVES_TO_PERSON,
+        ],
     }))
 }
 
@@ -381,7 +397,7 @@ async fn handle_sqs(state: Arc<WorkerState>, event: LambdaEvent<SqsEvent>) -> Re
         let feature = message.usage_feature();
         let ceiling_ref = serde_json::from_value::<models::WorkerMessage>(raw.clone())?;
         let subject = message.usage_subject();
-        let (_, stopped) = agent::policy::watch_stops(common::usage::with_feature(
+        let handled = Box::pin(agent::policy::watch_stops(common::usage::with_feature(
             feature,
             common::usage::with_subject(
                 subject,
@@ -391,8 +407,8 @@ async fn handle_sqs(state: Arc<WorkerState>, event: LambdaEvent<SqsEvent>) -> Re
                     Box::pin(handle_message(Arc::clone(&state), message)),
                 ),
             ),
-        ))
-        .await;
+        )));
+        let ((_, stopped), again) = passes::comes_back::watched(handled).await;
         if let Some(step) = &admitted.step {
             passes::github_admission::release(&state, step).await;
         }
@@ -415,6 +431,11 @@ async fn handle_sqs(state: Arc<WorkerState>, event: LambdaEvent<SqsEvent>) -> Re
                 again["continuation_run_id"] = serde_json::json!(run_id);
             }
             common::agent_policy::pause::keep(&*store, &team, &label, &run_id, &again).await;
+        }
+        // Not handled, and nothing else holds it: a failed event is what
+        // makes SQS deliver it again (`passes::comes_back`).
+        if again {
+            return Err("a message wasn't handled and comes again".into());
         }
     }
 
@@ -439,14 +460,14 @@ impl common::agent_policy::pause::Resender for SqsResender<'_> {
     }
 }
 
-/// A message that names a GitHub installation must name its team's stored
-/// one; anything else is dropped with a warning (see team_installation). A
+/// A message that names a GitHub installation must name one stored for its
+/// team; anything else is dropped with a warning (see team_installation). A
 /// failed read of the team is returned as an error so SQS retries it.
 async fn installation_is_teams_own(
     state: &WorkerState,
     raw: &serde_json::Value,
 ) -> Result<bool, Error> {
-    use team_installation::{claims, decide, single_team, stored_installation, Verdict};
+    use team_installation::{claims, decide, single_team, stored_installations, Verdict};
     let kind = raw.get("type").and_then(|t| t.as_str()).unwrap_or("");
     let (claimed, teams) = claims(raw);
     if claimed.is_empty() {
@@ -460,10 +481,12 @@ async fn installation_is_teams_own(
         }
     };
     let stored = match team {
-        Some(t) => stored_installation(&state.dynamo, &state.config.teams_table_name, t).await?,
-        None => None,
+        Some(t) => {
+            stored_installations(&state.dynamo, &state.config.teams_table_name, t, &claimed).await?
+        }
+        None => Vec::new(),
     };
-    match decide(&claimed, team, stored) {
+    match decide(&claimed, team, &stored) {
         Verdict::Allow => Ok(true),
         Verdict::Refuse(reason) => {
             warn!(
@@ -502,11 +525,15 @@ async fn handle_message(state: Arc<WorkerState>, message: models::WorkerMessage)
     // The run this work is for: a cancel stops it at once (`run_stop`).
     // (A fresh ticket's run is named once its work mints the id.)
     let run = message.agent_work().map(|(t, _, r)| (t.to_string(), r));
+    let (of, began) = (run.clone(), chrono::Utc::now().timestamp());
     // Sandbox builds are metered for the team whose work runs them (the
     // Free plan's build minutes; hosted only).
     let work = github_budget::scoped(label, Box::pin(handle_kept(Arc::clone(&state), message)));
     let work = common::billing::counter::metered(team.clone(), work);
     passes::run_stop::watched(&state, run, work).await;
+    if let Some((team, run_id)) = &of {
+        passes::local_run::rounds_over::after_step(&state, team, run_id, began).await;
+    }
     github_budget::scoped(
         common::github_budget::caller::DESCRIPTION,
         passes::description::reconcile_moved(&state, team.as_deref()),
@@ -525,7 +552,10 @@ async fn handle_kept(state: Arc<WorkerState>, message: models::WorkerMessage) {
         Scope::Over => {}
         // Never run as if the pull request were CoderHelm's own.
         Scope::Unread => {
-            pr_care::queue(&state, &message, 60).await;
+            if !pr_care::queue(&state, &message, 60).await {
+                let e = passes::comes_back::NotKept::new("a round couldn't be kept for later");
+                warn!(error = %e, "The message comes again");
+            }
         }
         Scope::On(kept) => {
             clients::kept::scoped(
@@ -584,7 +614,9 @@ fn github_caller(message: &models::WorkerMessage) -> &'static str {
         M::KnowledgeSyncSweep | M::KnowledgeSync(_) | M::BedrockSync(_) => who::SWEEP_KNOWLEDGE,
         M::LogAutofix => who::SWEEP_LOG_AUTOFIX,
         M::GraphIndex(_) | M::AppMap(_) => who::SWEEP_GRAPH,
-        M::Lesson(_) | M::RewardOutcome(_) | M::ReviewLesson(_) => who::SWEEP_LEARNING,
+        M::Lesson(_) | M::RewardOutcome(_) | M::ReviewLesson(_) | M::MemoryMove(_) => {
+            who::SWEEP_LEARNING
+        }
         M::WeeklySummary | M::WeeklySummaryTest(_) => who::SWEEP_WEEKLY,
         M::DeployStatsBackfill(_) | M::DeployRun(_) => who::SWEEP_DEPLOYS,
         _ => who::OTHER,
@@ -621,6 +653,10 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             // read now, never left for the next event.
             passes::ticket_comments::after_round(&state, &team_id, &run_id).await;
             if let Err(e) = round {
+                if passes::comes_back::asked() {
+                    warn!(run_id, error = %e, "The message comes again");
+                    return;
+                }
                 // The run guard fired: it waits on a person, one way.
                 if passes::run_guard::settle_open_pr(&state, &team_id, &run_id).await {
                     return;
@@ -630,6 +666,11 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
                 let err: &(dyn std::error::Error + 'static) = &*e;
                 // GitHub refusing for a while: wait for its reset.
                 if passes::feedback::wait_for_github(&state, &retry_msg, &*e).await {
+                    return;
+                }
+                // The team's token limit refused it: the run waits for the
+                // limit, and what was asked for is worked on after it.
+                if passes::feedback::wait_for_limit(&state, &retry_msg, err, &started).await {
                     return;
                 }
                 if common::model_retry::is_transient_model_error(err)
@@ -662,7 +703,7 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
                     &run_id,
                     common::run_round::Kind::Feedback,
                     &reason,
-                    false,
+                    Some(&retry_msg),
                 )
                 .await
                 {
@@ -700,6 +741,9 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             // GitHub holding the lesson's requests is a wait: the job goes
             // on after the reset (`learning_wait`).
             passes::learning_wait::on_lesson(&state, msg).await;
+        }
+        models::WorkerMessage::MemoryMove(msg) => {
+            memory::moving::run(&state, &msg).await;
         }
         models::WorkerMessage::RewardOutcome(msg) => {
             info!(team_id = %msg.team_id, run_id = %msg.run_id, pr = msg.pr_number, "Scoring a closed pull request");
@@ -826,6 +870,10 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             passes::plan_continue::after_step(&state, &team_id, &started).await;
             passes::ticket_comments::after_round(&state, &team_id, &run_id).await;
             if let Err(e) = resumed {
+                if passes::comes_back::asked() {
+                    warn!(run_id, error = %e, "The message comes again");
+                    return;
+                }
                 // GitHub refusing for a while (its hourly limit, a 5xx, no
                 // answer) is never how a resume ends: the run waits for the
                 // reset as it stands and goes on by itself.
@@ -852,7 +900,7 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
                     &run_id,
                     common::run_round::Kind::ReviewFix,
                     &reason,
-                    true,
+                    None,
                 )
                 .await;
             }
@@ -979,6 +1027,9 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
                 "Stalled releases done"
             );
         }
+        models::WorkerMessage::ExpoProof(msg) => {
+            passes::ui_proof_expo::run(&state, &msg).await;
+        }
         models::WorkerMessage::CustomerGuard(msg) => {
             // A check the guard could not set is tried again later; until it
             // is set the pull request is not merged.
@@ -1024,6 +1075,9 @@ async fn handle_message_inner(state: Arc<WorkerState>, message: models::WorkerMe
             // Lessons kept from before placeholders were refused when
             // learned: removed once per install.
             passes::lesson_cleanup::run_once(&state).await;
+            // Team memory still in an older release's file: one small job
+            // for each repository, a few a tick.
+            memory::moving::sweep(&state).await;
             if let Err(e) = as_sweep(who::SWEEP_SKILLS, passes::skills::sweep(&state)).await {
                 error!("Skill repository sweep failed: {e:?}");
             }

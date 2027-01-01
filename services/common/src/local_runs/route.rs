@@ -45,8 +45,10 @@ pub struct Machine {
     pub claude_version: String,
     pub runner_version: String,
     pub auth: AuthKind,
-    /// Runs it holds or has been offered now.
+    /// Rounds coming to it that `free_slots` doesn't count yet.
     pub busy: u32,
+    /// Rounds it works on now, which `free_slots` is without.
+    pub working: u32,
 }
 
 /// The assignee, as a member.
@@ -320,6 +322,13 @@ pub fn run_override(
 /// The run record's field for the ticket's assignee as a member, as the
 /// run started.
 pub const FIELD_ASSIGNEE: &str = "route_assignee";
+/// The run record's field for the person who started the run to work on it
+/// themselves: nothing of CoderHelm's ran before them, and the run's
+/// `local_branch` is its branch from the first moment.
+pub const FIELD_PERSON_STARTED: &str = "local_started_by_person";
+/// The run record's field for when a run its person started counted as one
+/// of the team's runs: at CoderHelm's first own step of it.
+pub const FIELD_PERSON_COUNTED: &str = "local_started_counted_at";
 /// The run record's field for [`crate::messages::TicketMessage::assignee_link`].
 pub const FIELD_ASSIGNEE_LINK: &str = "route_assignee_link";
 /// The run record's field for the give's one-off route.
@@ -419,14 +428,9 @@ pub fn decide(i: &Input<'_>) -> Decision {
     }
     if !local_asked {
         let off = match i.settings {
-            Some(s) if s.on && !s.paused => None,
-            _ => Some(W::SwitchedOff),
-        }
-        .or_else(|| {
-            let s = i.settings?;
-            (!s.repos.is_empty() && !s.repos.iter().any(|r| r.eq_ignore_ascii_case(i.repo)))
-                .then_some(W::RepoNotPicked)
-        });
+            Some(s) => closed_by(s, i.repo),
+            None => Some(W::SwitchedOff),
+        };
         if let Some(why) = off {
             return Decision::cloud(RouteReason::NoRunner, why);
         }
@@ -530,6 +534,31 @@ pub fn decide(i: &Input<'_>) -> Decision {
     }
 }
 
+/// What a person's settings say against running `repo` on their machines:
+/// runs there are switched off or paused, or the repository isn't picked.
+/// No machine of theirs takes a round then.
+pub fn closed_by(
+    s: &runner_api::machines::PersonSettings,
+    repo: &str,
+) -> Option<runner_api::machines::WhereWhy> {
+    use runner_api::machines::WhereWhy as W;
+    if !s.on || s.paused {
+        return Some(W::SwitchedOff);
+    }
+    let picked = s.repos.is_empty() || s.repos.iter().any(|r| r.eq_ignore_ascii_case(repo));
+    (!picked).then_some(W::RepoNotPicked)
+}
+
+/// [`closed_by`] for a round of the team's work on their machine. Their consent
+/// for that work stands beside runs switched off and the repositories they
+/// picked; a pause holds everything.
+pub fn team_work_closed_by(
+    s: &runner_api::machines::PersonSettings,
+) -> Option<runner_api::machines::WhereWhy> {
+    s.paused
+        .then_some(runner_api::machines::WhereWhy::SwitchedOff)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,6 +566,24 @@ mod tests {
     use runner_api::policy::{Fallback, Mode};
 
     const NOW: i64 = 1_800_000_000;
+
+    #[test]
+    fn a_pause_holds_team_work_too() {
+        let repo = "larkspur/other";
+        for (on, paused, own, team) in [
+            (true, false, Some(W::RepoNotPicked), None),
+            (false, false, Some(W::SwitchedOff), None),
+            (true, true, Some(W::SwitchedOff), Some(W::SwitchedOff)),
+        ] {
+            let s = PersonSettings {
+                on,
+                paused,
+                ..settings()
+            };
+            assert_eq!(closed_by(&s, repo), own);
+            assert_eq!(team_work_closed_by(&s), team);
+        }
+    }
 
     fn policy() -> LocalRunsPolicy {
         LocalRunsPolicy {

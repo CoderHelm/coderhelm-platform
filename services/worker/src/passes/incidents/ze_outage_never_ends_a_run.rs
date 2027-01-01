@@ -734,9 +734,12 @@ fn a_run_left_failed_is_taken_up_by_its_retry_not_planned_again() {
     );
     let src = include_str!("../mod.rs");
     let taken = src
-        .find("let taken = load_run_plan(state, msg, prev).await;")
+        .find("let mut taken = load_run_plan(state, msg, prev).await;")
         .expect("the earlier run's plan is loaded");
-    assert!(src[taken..taken + 600].contains("Retry: taking up the earlier run's plan"));
+    let own = src[taken..]
+        .find("own_plan = taken;")
+        .expect("the earlier run's plan becomes this run's");
+    assert!(src[taken..taken + own].contains("Retry: taking up the earlier run's plan"));
     assert!(src.contains("let retry_keeps_branch = retried_from.is_some() && resumed_plan;"));
     // Every place that starts a run from an ended one reads the stop's
     // kind, never the guard's words.
@@ -747,8 +750,8 @@ fn a_run_left_failed_is_taken_up_by_its_retry_not_planned_again() {
             include_str!("../../../../gateway/src/routes/api.rs"),
         ),
         (
-            "gateway run_wake.rs",
-            include_str!("../../../../gateway/src/routes/run_wake.rs"),
+            "common run_wake.rs",
+            include_str!("../../../../common/src/run_wake.rs"),
         ),
     ] {
         assert!(text.contains("retry_resumes_stop("), "{file}");
