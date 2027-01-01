@@ -416,24 +416,6 @@ impl Run {
     }
 }
 
-const BOTH: [&str; 2] = ["fernway/shop", "fernway/mail"];
-
-#[test]
-fn a_later_step_builds_every_repository_still() {
-    deep(|| async {
-        let r = Run::new().await;
-        r.late.store(true, Ordering::SeqCst);
-        r.step(1).await;
-        assert_eq!(r.pulls(), ["fernway/shop"], "{:#}", r.row());
-        r.whole(1);
-        r.late.store(false, Ordering::SeqCst);
-        r.step(2).await;
-        assert_eq!(r.pulls(), BOTH, "{:#}", r.row());
-        r.whole(2);
-        assert_eq!(r.row()["plan_owed"], json!(0));
-    });
-}
-
 /// The plan has one list: each repository's coder ticks its part there.
 #[test]
 fn the_plans_list_shows_what_each_repository_did() {
@@ -928,5 +910,23 @@ fn a_round_with_its_own_list_leaves_the_plan_alone() {
         let wrote = r.rounds("fix", "Work the fix into the merged code").await;
         assert_eq!(wrote, [SPEC]);
         r.whole(0);
+    });
+}
+
+const BOTH: [&str; 2] = ["fernway/shop", "fernway/mail"];
+
+#[test]
+fn a_later_step_builds_every_repository_still() {
+    deep(|| async {
+        let r = Run::new().await;
+        r.late.store(true, Ordering::SeqCst);
+        r.step(1).await;
+        assert_eq!(r.pulls(), ["fernway/shop"], "{:#}", r.row());
+        r.whole(1);
+        r.late.store(false, Ordering::SeqCst);
+        r.step(2).await;
+        assert_eq!(r.pulls(), BOTH, "{:#}", r.row());
+        r.whole(2);
+        assert_eq!(r.row()["plan_owed"], json!(0));
     });
 }
