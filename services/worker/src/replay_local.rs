@@ -10907,11 +10907,14 @@ fn mended_work_waits_for_its_red_tests() {
 
             r.git.lock().unwrap().gives_source = runs;
             let (from, asked, jobs) = (r.aws.store.sent().len(), r.coders(), r.sandbox_jobs());
+            let called = r.called();
             crate::passes::feedback::run(&r.state, next).await.unwrap();
             let (row, story) = (r.row(), r.whole_story());
             assert_eq!(r.coders(), asked, "{story}");
             assert_eq!(r.sandbox_jobs() > jobs, runs, "{story}");
-            assert!(r.description().contains(MONDAY), "{story}");
+            // The description's writer is asked for it.
+            let wanted = format!("change in the description\\n- Say this: {MONDAY}");
+            assert!(r.was_asked(called, &wanted), "{story}");
             let reply = r.git.lock().unwrap().on_the_pull.clone();
             assert!(reply.contains("Updated the description"), "{reply} {story}");
             if runs {
