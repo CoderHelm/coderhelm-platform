@@ -525,10 +525,7 @@ mod tests {
             base_red: vec![],
             excerpt: "expect(received).toEqual(expected)".into(),
         };
-        let why = format!(
-            "{}. 2 CI fix rounds changed no code. The pull request stays a draft until CI passes",
-            red.reason()
-        );
+        let why = format!("{}. 2 CI fix rounds changed no code", red.reason());
         let u = update(
             "R1",
             &RunFailure {

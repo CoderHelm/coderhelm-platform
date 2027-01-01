@@ -89,6 +89,8 @@ pub(super) enum Step {
         kept: bool,
         /// The branch's stop and what its test asks, for a failed assertion.
         has: String,
+        /// The commit the branch is at from then on.
+        head: String,
     },
     Model(String),
 }
@@ -401,6 +403,7 @@ impl Shop {
                         message: c["message"].as_str().unwrap_or("").to_string(),
                         kept: stays(&g),
                         has: has(&g),
+                        head: head.clone(),
                     });
                 }
                 out
@@ -718,7 +721,9 @@ impl Shop {
         let mut out = String::new();
         for s in self.steps.lock().unwrap().iter() {
             out.push_str(&match s {
-                Step::Push { message, kept, has } => {
+                Step::Push {
+                    message, kept, has, ..
+                } => {
                     format!("push  kept={kept} {message:?}\n      {has}\n")
                 }
                 Step::Model(r) => {
