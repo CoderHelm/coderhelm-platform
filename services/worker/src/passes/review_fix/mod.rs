@@ -69,21 +69,24 @@ const MAX_INFRA_REPOS: usize = 4;
 /// The round as it stands on its WIP branch (see `super::round`): every
 /// file it changed since `base_sha`, with its content then and now. The
 /// checks read and revert this; [`write_back`] puts reverts on the WIP
-/// branch, and the round lands from there as one commit.
+/// branch, and the round lands from there as one commit. `Err`: GitHub didn't
+/// say, which is never "it changed nothing".
 pub async fn load_wip(
     github: &GitHubClient,
     owner: &str,
     repo: &str,
     base_sha: &str,
     wip: &str,
-) -> Staged {
+) -> Result<Staged, String> {
     let staged = Staged::new();
-    if base_sha.is_empty() || wip.is_empty() {
-        return staged;
+    if wip.is_empty() {
+        return Ok(staged);
     }
-    let Ok(compare) = github.get_diff(owner, repo, base_sha, wip).await else {
-        return staged;
-    };
+    if base_sha.is_empty() {
+        return Err("where it began isn't known".into());
+    }
+    let compare = github.get_diff(owner, repo, base_sha, wip).await;
+    let compare = compare.map_err(|e| e.to_string())?;
     // The agent's checkpoint messages, for the one commit's message.
     for m in compare["commits"].as_array().into_iter().flatten() {
         let text = m["commit"]["message"].as_str().unwrap_or("");
@@ -91,7 +94,8 @@ pub async fn load_wip(
             staged.note_message(text.lines().next().unwrap_or(""));
         }
     }
-    for c in super::round::changed_from_compare(&compare) {
+    let changed = super::round::changed_from_compare(&compare);
+    for c in &changed {
         if let Some(prev) = &c.previous {
             let old = github
                 .read_file_live(owner, repo, prev, base_sha)
@@ -110,11 +114,15 @@ pub async fn load_wip(
         let current = if c.removed {
             None
         } else {
-            github.read_file_live(owner, repo, &c.path, wip).await.ok()
+            let now = github.read_file_live(owner, repo, &c.path, wip).await;
+            Some(now.map_err(|e| format!("`{}`: {e}", c.path))?)
         };
         staged.write(&c.path, original, current);
     }
-    staged
+    if staged.is_empty() && !changed.is_empty() {
+        return Err("the files it changed couldn't be compared".into());
+    }
+    Ok(staged)
 }
 
 /// Writes what the checks changed in the round (reverted hunks, files

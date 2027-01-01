@@ -218,17 +218,17 @@ async fn pushed(
     repo: &str,
     base_sha: &str,
     branch: &str,
-) -> (Vec<run_round::Pushed>, Vec<String>) {
+) -> Option<(Vec<run_round::Pushed>, Vec<String>)> {
     if base_sha.is_empty() {
-        return (Vec::new(), Vec::new());
+        return None;
     }
     match github.get_diff(owner, repo, base_sha, branch).await {
-        Ok(compare) => run_round::pushed_from_compare(&compare),
+        Ok(compare) => Some(run_round::pushed_from_compare(&compare)),
         // No WIP branch: the round saved nothing.
-        Err(e) if crate::clients::github::is_not_found(&*e) => (Vec::new(), Vec::new()),
+        Err(e) if crate::clients::github::is_not_found(&*e) => Some(Default::default()),
         Err(e) => {
             warn!(error = %e, "Could not read what the round pushed");
-            (Vec::new(), Vec::new())
+            None
         }
     }
 }
@@ -263,20 +263,21 @@ pub(crate) async fn finish_incomplete(
     } else {
         round.wip_branch.as_str()
     };
-    let (commits, files) = pushed(pr.github, pr.owner, pr.repo, &round.base_sha, wip).await;
-    inc.pushed = commits;
-    inc.files = files;
+    let saved = pushed(pr.github, pr.owner, pr.repo, &round.base_sha, wip).await;
+    let unread = saved.is_none();
+    (inc.pushed, inc.files) = saved.unwrap_or_default();
+    let note = if unread {
+        format!("What it saved is kept on branch `{wip}`.")
+    } else {
+        run_round::pushed_note(&inc.pushed, &inc.files, wip)
+    };
     // The caller completes the run (with its usage) and says so.
     write_incomplete(state, team_id, run_id, &inc).await;
     super::add_progress_note(
         state,
         team_id,
         run_id,
-        &format!(
-            "{} {}",
-            inc.status_line(),
-            run_round::pushed_note(&inc.pushed, &inc.files, wip)
-        ),
+        &format!("{} {note}", inc.status_line()),
     )
     .await;
     warn!(
@@ -318,10 +319,8 @@ pub(crate) async fn stop_landing(
             // Nothing is left on a WIP branch: the work is on the pull
             // request.
             inc.wip_branch = String::new();
-            let (commits, changed) =
-                pushed(pr.github, pr.owner, pr.repo, &round.base_sha, pr.branch).await;
-            inc.pushed = commits;
-            inc.files = changed;
+            let landed = pushed(pr.github, pr.owner, pr.repo, &round.base_sha, pr.branch).await;
+            (inc.pushed, inc.files) = landed.unwrap_or_default();
             write_incomplete(state, team_id, run_id, &inc).await;
             super::add_progress_note(
                 state,
