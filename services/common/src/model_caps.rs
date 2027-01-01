@@ -43,6 +43,9 @@ pub struct Caps {
     /// Thinks on every request: adaptive thinking, an explicit effort, and
     /// thinking blocks echoed back unchanged.
     pub always_thinking: bool,
+    /// The most tokens it can be given; `None` when that isn't known.
+    #[serde(default)]
+    pub context: Option<u64>,
     /// The sampling parameters it takes at a non-default value.
     pub sampling: Vec<Sampling>,
 }
@@ -76,6 +79,7 @@ pub fn table() -> &'static [Caps] {
 static UNKNOWN: Caps = Caps {
     prefix: String::new(),
     always_thinking: false,
+    context: None,
     sampling: Vec::new(),
 };
 
@@ -149,6 +153,15 @@ mod tests {
         ] {
             assert!(caps(m).accepts(Sampling::Temperature), "{m}");
         }
+    }
+
+    #[test]
+    fn a_known_model_says_how_much_it_can_be_given() {
+        assert!(table().iter().all(|c| c.context.is_some()));
+        assert_eq!(caps("claude-opus-5-6").context, Some(1_000_000));
+        let bedrock = "us.anthropic.claude-haiku-4-5-20251001-v1:0";
+        assert_eq!(caps(bedrock).context, Some(200_000));
+        assert_eq!(caps("claude-newmodel-1").context, None);
     }
 
     #[test]

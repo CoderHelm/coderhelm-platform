@@ -218,6 +218,8 @@ pub struct Store {
     stopped_put: Mutex<Option<(String, Arc<Stopped>)>>,
     /// The next read of an object to hold, by the end of its key.
     stopped_read: Mutex<Option<(String, Arc<Stopped>)>>,
+    /// The same for a write of an object.
+    stopped_write: Mutex<Option<(String, Arc<Stopped>)>>,
     /// The next update that writes this string is done, and answered with an
     /// error (`lose_answer`).
     unanswered: Mutex<Option<String>>,
@@ -299,6 +301,14 @@ impl Store {
     pub fn stop_put(&self, value: &str) -> Arc<Stopped> {
         let s = Arc::new(Stopped::default());
         *self.stopped_put.lock().unwrap() = Some((value.to_string(), s.clone()));
+        s
+    }
+
+    /// The same for the next write of an object whose key ends with `key`.
+    #[allow(dead_code)] // the worker shares this file
+    pub fn stop_object_write(&self, key: &str) -> Arc<Stopped> {
+        let s = Arc::new(Stopped::default());
+        *self.stopped_write.lock().unwrap() = Some((key.to_string(), s.clone()));
         s
     }
 
@@ -955,6 +965,12 @@ async fn handle(
                 .unwrap_or("")
                 .to_string()
         };
+        let asked_for = |(k, _): &mut (String, Arc<Stopped>)| s3_path.ends_with(k.as_str());
+        let held = store.stopped_write.lock().unwrap().take_if(asked_for);
+        if let Some((_, held)) = held {
+            held.came.notify_one();
+            held.go.notified().await;
+        }
         let failing = store.failing_puts.lock().unwrap().clone();
         if let Some((_, status)) = failing.iter().find(|(k, _)| s3_path.ends_with(k)) {
             return status.into_response();

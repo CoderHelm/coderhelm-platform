@@ -51,6 +51,10 @@ pub struct Taken {
     /// Ids now in the session's input.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub taken: Vec<String>,
+    /// Ids Claude read: it had them in its session, and then answered or
+    /// used a tool.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read: Vec<String>,
     /// Ids the reply answers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub replied: Vec<String>,
@@ -64,6 +68,10 @@ pub struct Taken {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct SayPost {
     pub text: String,
+    /// The sender's own name for the message, at most 64 characters: sent
+    /// again with the same one, it is kept once.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key: String,
 }
 
 /// `POST /api/runner/runs/{run_id}/retry`.
@@ -164,6 +172,15 @@ pub struct SayAnswer {
     /// it works on may read it before the server hands it over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<Steer>,
+    /// The message's id. Empty from an older server.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    /// The run's agent is known to have read it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read: bool,
+    /// When (RFC 3339), if that is known.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub read_at: String,
 }
 
 /// One message as the conversation shows it.
@@ -187,6 +204,34 @@ pub struct Said {
     pub reply: String,
     #[serde(default)]
     pub followup_run: String,
+    /// The run's agent is known to have read it. An older server doesn't
+    /// say.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read: bool,
+    /// When (RFC 3339), if that is known.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub read_at: String,
+    /// The person who asks wrote it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mine: bool,
+}
+
+/// A question the run asked, an answer it got in CoderHelm, or why it
+/// stopped.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Told {
+    /// Stable within the run.
+    pub id: String,
+    /// RFC 3339, empty when it isn't known.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub at: String,
+    /// `question`, `answer` or `error`.
+    pub kind: String,
+    /// Who answered.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub by_name: String,
+    pub text: String,
 }
 
 /// One progress line.
@@ -221,6 +266,9 @@ pub struct Conversation {
     pub messages: Vec<Said>,
     #[serde(default)]
     pub notes: Vec<Note>,
+    /// What it asked, what it was answered and why it stopped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub told: Vec<Told>,
     /// The next `after`.
     #[serde(default)]
     pub cursor: String,

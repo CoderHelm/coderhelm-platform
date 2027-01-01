@@ -894,6 +894,8 @@ pub async fn converse_tool_loop(
     let api_tools = api_tools(tools, PrefixLife::of(system_prompt));
 
     let mut turns: usize = 0;
+    // What people wrote to the run and this loop was given.
+    let mut given = common::steer::Given::default();
     let mut deadline_warned = false;
     // Which model call of the log this is: turns start again at 1 in each.
     let call = conversation_log.as_deref().map_or(1, |l| call_index(l));
@@ -1035,7 +1037,7 @@ pub async fn converse_tool_loop(
         // editor), read before the turn that acts: the agent changes
         // course at this step, without starting again (`common::steer`).
         if !tools.is_empty() && !answer_now {
-            if let Some(text) = common::steer::check().await {
+            if let Some(text) = given.check().await {
                 info!(turns, "A person's message to the run is read at this turn");
                 log_note(
                     conversation_log.as_deref_mut(),
@@ -1062,7 +1064,14 @@ pub async fn converse_tool_loop(
         );
 
         let asked_at = common::agent_log::now();
-        let response = send_request(client, &request, usage).await?;
+        let sent = send_request(client, &request, usage);
+        let response = if tools.is_empty() {
+            sent.await?
+        } else {
+            let effort = request.output_config.as_ref();
+            let effort = effort.and_then(|c| c["effort"].as_str()).unwrap_or("");
+            common::usage::as_agent(effort.to_string(), sent).await?
+        };
         let answered_at = common::agent_log::now();
 
         if let Some(refusal) = response.refusal() {
@@ -1109,7 +1118,10 @@ pub async fn converse_tool_loop(
         // Extract tool uses
         let blocks = response.blocks();
         // The first words after a person's message are its reply on the run.
-        common::steer::replied(&text_of(&blocks)).await;
+        let worked = blocks
+            .iter()
+            .any(|b| matches!(b, ContentBlock::ToolUse { .. }));
+        given.replied(&text_of(&blocks), worked).await;
         let tool_uses: Vec<_> = blocks
             .iter()
             .filter_map(|b| match b {
@@ -3215,6 +3227,7 @@ mod accounting_tests {
                 tag: String::new(),
                 run_id: String::new(),
                 subject: String::new(),
+                agent: None,
             };
             let (expr, names, values) = record_expression(&rec, false);
             for part in expr.trim_start_matches("ADD ").split(", ") {

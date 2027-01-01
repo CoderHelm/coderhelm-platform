@@ -76,6 +76,9 @@ pub struct Item {
     pub at: String,
     /// Which start of Claude Code it belongs to, from 1.
     pub start: usize,
+    /// Where the line it was read from starts in the run's stream, and which
+    /// of that line's items it is: the same however much of it is read.
+    pub place: (u64, usize),
     pub what: What,
 }
 
@@ -91,6 +94,10 @@ pub struct Work {
     /// When the stream last grew, as far as it says.
     pub last_at: String,
     from: u64,
+    /// Where the line that is read starts.
+    line_at: u64,
+    /// The first line read, when it isn't the stream's first.
+    first: Option<u64>,
     starts: usize,
     cwd: String,
     tools: HashMap<String, usize>,
@@ -324,6 +331,7 @@ pub fn elsewhere(note: &str, at: &str, n: usize) -> Option<Item> {
         id: format!("e{n} {at}"),
         at: at.to_string(),
         start: 0,
+        place: (0, 0),
         what: What::Tool {
             verb,
             on,
@@ -495,11 +503,38 @@ impl Work {
         self.end_of(&runlog::stream_path(run_id), most);
     }
 
+    /// Reads the run's stream from the line that starts at `from` on. False
+    /// when none starts there: it isn't the same stream any more.
+    pub fn read_from(&mut self, run_id: &str, from: u64) -> bool {
+        self.file_from(&runlog::stream_path(run_id), from)
+    }
+
+    pub(crate) fn file_from(&mut self, p: &std::path::Path, from: u64) -> bool {
+        let size = std::fs::metadata(p).map_or(0, |m| m.len());
+        from <= size && self.start_at(p, from) && (from == 0 || self.first == Some(from))
+    }
+
+    /// Whether what is before the first line read was left out.
+    pub fn starts_late(&self) -> bool {
+        self.first.is_some()
+    }
+
+    /// Where the run's stream ends now, as far as it was read.
+    pub fn read_to(&self) -> u64 {
+        self.from
+    }
+
     fn end_of(&mut self, p: &std::path::Path, most: u64) {
         let size = std::fs::metadata(p).map_or(0, |m| m.len());
-        if let Some(from) = size.checked_sub(most).filter(|n| *n > 0) {
+        self.start_at(p, size.saturating_sub(most));
+    }
+
+    /// Reads from the first line that starts at `from` or later. False when
+    /// the stream can't be read there.
+    fn start_at(&mut self, p: &std::path::Path, from: u64) -> bool {
+        if from > 0 {
             let Ok(f) = std::fs::File::open(p) else {
-                return;
+                return false;
             };
             let mut f = std::io::BufReader::new(f);
             // Its first lines say where the copy is, which paths go without.
@@ -519,11 +554,13 @@ impl Work {
             let mut part = Vec::new();
             if f.seek(SeekFrom::Start(from - 1)).is_err() || f.read_until(b'\n', &mut part).is_err()
             {
-                return;
+                return false;
             }
             self.from = from - 1 + part.len() as u64;
+            self.first = Some(self.from);
         }
         self.read_file(p);
+        true
     }
 
     fn read_file(&mut self, p: &std::path::Path) -> bool {
@@ -550,20 +587,27 @@ impl Work {
         let Some(end) = b.iter().rposition(|c| *c == b'\n').map(|i| i + 1) else {
             return false;
         };
+        self.line_at = self.from;
         self.from += end as u64;
         let was = (self.version, self.doing.clone());
-        for l in String::from_utf8_lossy(&b[..end]).lines() {
-            self.feed(l);
+        for l in b[..end].split_inclusive(|c| *c == b'\n') {
+            self.feed(String::from_utf8_lossy(l).trim_end_matches(['\n', '\r']));
+            self.line_at += l.len() as u64;
         }
         was != (self.version, self.doing.clone())
     }
 
     fn add(&mut self, id: String, at: &str, what: What) -> usize {
         self.version += 1;
+        let place = match self.items.last() {
+            Some(i) if i.place.0 == self.line_at => (self.line_at, i.place.1 + 1),
+            _ => (self.line_at, 0),
+        };
         self.items.push(Rc::new(Item {
             id,
             at: at.to_string(),
             start: self.starts,
+            place,
             what,
         }));
         self.items.len() - 1

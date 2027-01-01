@@ -2040,6 +2040,16 @@ async fn a_round_runs_on_priyas_machine_end_to_end() {
     assert_eq!(rec.person, USER);
     assert!(!rec.device.is_empty());
 
+    // The task Claude reported is on the run's record, with its times.
+    let t = w.tables();
+    let marks = common::run_state::read_marks(&t.dynamo, &t.runs, TEAM, &w.run_id)
+        .await
+        .unwrap()
+        .expect("the reported task is on the record");
+    let marks = common::run_state::TaskMarks::from_json(&marks).expect("marks");
+    assert_eq!((marks.round, marks.done, marks.now), (1, 1, None));
+    assert!(marks.at.values().any(|(from, to)| *from > 0 && to >= from));
+
     // Progress, from the stub's stream and its MCP calls.
     let events = w.tables().events(TEAM, &w.run_id, 1).await.unwrap();
     let got = kinds(&events);
@@ -2135,7 +2145,7 @@ async fn a_round_across_two_repositories_runs_on_priyas_machine_end_to_end() {
         base_branch: "main".into(),
         base_sha: w.gh.part_sha.clone(),
         plan: vec![PlanTask {
-            id: "t1".into(),
+            id: "t2".into(),
             title: "Return the refund total".into(),
             detail: String::new(),
             files: vec!["src/refund.ts".into()],

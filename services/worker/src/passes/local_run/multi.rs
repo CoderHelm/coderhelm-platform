@@ -25,7 +25,8 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use super::hand_off::{
-    limits, plan_scope, plan_tasks, record_cloud_only, record_why, HandOff, Only, FIRST_ROUND,
+    limits, numbered_after, plan_scope, plan_tasks, record_cloud_only, record_why, HandOff, Only,
+    FIRST_ROUND,
 };
 use super::{s, tables};
 use crate::clients::github::GitHubClient;
@@ -286,7 +287,8 @@ async fn offer(
             .own_head(&p.owner, &p.name, &p.branch, &base_sha)
             .await
             .map_err(|e| format!("In {}, {e}", p.full()))?;
-        let tasks = plan_tasks(&p.tasks);
+        let before: usize = made.iter().map(|p| p.plan.len()).sum();
+        let tasks = numbered_after(plan_tasks(&p.tasks), before);
         let repo_msg = for_repo(msg, &p.owner, &p.name, &base_branch);
         let probe =
             crate::passes::dep_fix::probe_steps(github, &repo_msg, &base_sha, plan_scope(&tasks))
@@ -374,6 +376,7 @@ async fn offer(
             &[
                 ("local_branch", s(&landings[0].branch)),
                 (super::hand_off::OFFERED_HEAD, s(&landings[0].head)),
+                (common::run_state::TASKS_FIELD, s("")),
                 (super::land::LEFT_ALONE, s("")),
                 ("assignee_id", s(&person.user_id)),
                 ("run_repos", s(&repos.join(","))),

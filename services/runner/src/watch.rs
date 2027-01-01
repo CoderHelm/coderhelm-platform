@@ -1247,7 +1247,7 @@ impl App {
             Mode::Always(a) => Foot::Confirm {
                 ask: format!(
                     "Allow {} in every run of {} from now on?",
-                    crate::style::clean(&a.subject),
+                    crate::style::clean(&a.shown()),
                     a.repo
                 ),
                 hints: vec![("y", "always allow it"), ("n", "not that")],
@@ -1716,11 +1716,13 @@ fn act(r: Option<Remote>, e: Effect, tell: Tell, again: Option<Sender<Want>>) {
                     }
                     Effect::Retry(row) => r
                         .retry(&row.run_id, "")
-                        .map(|_| format!("Trying {} again.", row.ticket)),
+                        .map(|_| format!("Trying {} again.", row.ticket))
+                        .map_err(|(why, _)| why),
                     Effect::Begin(ticket) => r.start(ticket).map(|a| a.said),
                     Effect::Cancel(row) => r
                         .cancel(&row.run_id)
-                        .map(|_| format!("Cancelling {}.", row.ticket)),
+                        .map(|_| format!("Cancelling {}.", row.ticket))
+                        .map_err(|(why, _)| why),
                     Effect::Answer(ask, answer) => r.answer(ask, *answer),
                     Effect::Move(row, to) => {
                         crate::moves::move_run(r, &row.run_id, &row.ticket, to)

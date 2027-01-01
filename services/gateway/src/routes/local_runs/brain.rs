@@ -510,7 +510,7 @@ async fn deviate(state: &AppState, call: &RunCall, args: &Value) -> Result<Value
     } else {
         task
     };
-    if !(task == "new" || b.plan.iter().any(|p| p.id == task)) {
+    if !(task == "new" || b.tasks().any(|p| p.id == task)) {
         return Err("task is a plan task's id from the brief, or new.".into());
     }
     let reason = args["reason"].as_str().unwrap_or("").trim();

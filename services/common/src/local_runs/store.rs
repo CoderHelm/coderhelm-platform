@@ -1930,25 +1930,78 @@ impl Tables {
         Self::blob_key(team, run, round, &format!("part-{name}"))
     }
 
-    pub async fn put_blob<T: Serialize>(&self, key: &str, v: &T) -> Result<(), String> {
+    /// The write of `v` at `key`, not sent yet.
+    fn blob_put<T: Serialize>(
+        &self,
+        key: &str,
+        v: &T,
+    ) -> Result<aws_sdk_s3::operation::put_object::builders::PutObjectFluentBuilder, String> {
         let body = serde_json::to_vec(v).map_err(err)?;
-        self.s3
+        Ok(self
+            .s3
             .put_object()
             .bucket(&self.bucket)
             .key(key)
             .content_type("application/json")
             .server_side_encryption(aws_sdk_s3::types::ServerSideEncryption::Aes256)
-            .body(body.into())
-            .send()
-            .await
-            .map(|_| ())
+            .body(body.into()))
+    }
+
+    pub async fn put_blob<T: Serialize>(&self, key: &str, v: &T) -> Result<(), String> {
+        let sent = self.blob_put(key, v)?.send().await;
+        sent.map(|_| ())
             .map_err(|e| err(aws_sdk_s3::error::DisplayErrorContext(&e)))
+    }
+
+    /// Writes `v` when the blob is still the one [`Tables::blob_at`] read
+    /// with the tag `was`, or when there is still none (`None`).
+    pub async fn put_blob_if<T: Serialize>(
+        &self,
+        key: &str,
+        v: &T,
+        was: Option<&str>,
+    ) -> Result<Write, String> {
+        let put = self.blob_put(key, v)?;
+        let put = match was {
+            Some(tag) => put.if_match(tag),
+            None => put.if_none_match("*"),
+        };
+        match put.send().await {
+            Ok(_) => Ok(Write::Done),
+            // 412: another one is there. 409: another write at that moment.
+            // 404: the one that was read is gone.
+            Err(e)
+                if e.raw_response()
+                    .is_some_and(|r| matches!(r.status().as_u16(), 404 | 409 | 412)) =>
+            {
+                Ok(Write::Refused)
+            }
+            Err(e) => Err(err(aws_sdk_s3::error::DisplayErrorContext(&e))),
+        }
     }
 
     pub async fn blob<T: serde::de::DeserializeOwned>(
         &self,
         key: &str,
     ) -> Result<Option<T>, String> {
+        let got = self.blob_bytes(key).await?;
+        Ok(got.and_then(|(b, _)| serde_json::from_slice(&b).ok()))
+    }
+
+    /// A blob and the tag that names it, for [`Tables::put_blob_if`]. One
+    /// that can't be read as a `T` still has its tag.
+    pub async fn blob_at<T: serde::de::DeserializeOwned>(
+        &self,
+        key: &str,
+    ) -> Result<(Option<T>, Option<String>), String> {
+        match self.blob_bytes(key).await? {
+            None => Ok((None, None)),
+            Some((_, None)) => Err(format!("no tag for {key}")),
+            Some((b, tag)) => Ok((serde_json::from_slice(&b).ok(), tag)),
+        }
+    }
+
+    async fn blob_bytes(&self, key: &str) -> Result<Option<(Vec<u8>, Option<String>)>, String> {
         match self
             .s3
             .get_object()
@@ -1958,8 +2011,9 @@ impl Tables {
             .await
         {
             Ok(o) => {
+                let tag = o.e_tag().map(str::to_string);
                 let b = o.body.collect().await.map_err(err)?.into_bytes();
-                Ok(serde_json::from_slice(&b).ok())
+                Ok(Some((b.to_vec(), tag)))
             }
             Err(e) => {
                 if format!("{e:?}").contains("NoSuchKey") {

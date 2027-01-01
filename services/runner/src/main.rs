@@ -25,9 +25,13 @@ fn main() {
     if wide != path {
         std::env::set_var("PATH", &wide);
     }
-    if !matches!(cmd, "daemon" | "mcp" | "completion" | "__complete") {
+    if !matches!(
+        cmd,
+        "daemon" | "mcp" | "completion" | "__complete" | "__renew"
+    ) {
         coderhelm_runner::window::note_terminal();
     }
+    coderhelm_runner::renew::apart();
     let code = match cmd {
         "" => coderhelm_runner::repos_cli::bare(),
         "setup" => cli::setup(rest),
@@ -60,6 +64,7 @@ fn main() {
         },
         "runs" => coderhelm_runner::steer_cli::cmd_runs(rest),
         "say" => coderhelm_runner::steer_cli::cmd_say(rest),
+        "talk" => coderhelm_runner::talk::cmd_talk(rest),
         "cancel" => coderhelm_runner::steer_cli::cmd_cancel(rest),
         "interrupt" => coderhelm_runner::steer_cli::cmd_interrupt(rest),
         "continue" => coderhelm_runner::steer_cli::cmd_continue(rest),
@@ -70,7 +75,7 @@ fn main() {
         "diff" => coderhelm_runner::steer_cli::cmd_diff(rest),
         "stop" => coderhelm_runner::steer_cli::cmd_stop(rest),
         "attach" => coderhelm_runner::steer_cli::cmd_attach(rest),
-        "asks" => asks::list_cmd(),
+        "asks" => asks::list_cmd(rest),
         "allow" => asks::allow_cmd(rest),
         "watch" => runs::cmd_watch(rest),
         "diagnose" | "doctor" | "report" => cli::diagnose(rest),
@@ -83,6 +88,7 @@ fn main() {
         "data" => cli::data(rest),
         "project" | "projects" => coderhelm_runner::project_cli::run(rest),
         "safe" => cli::safe(rest),
+        coderhelm_runner::renew::COMMAND => coderhelm_runner::renew::cmd(rest),
         "daemon" => daemon::daemon(rest.iter().any(|a| a == "--once")),
         "tickets" => coderhelm_runner::own_tickets::cmd(rest),
         "claude-tools" => coderhelm_runner::my_mcp::cmd(rest),

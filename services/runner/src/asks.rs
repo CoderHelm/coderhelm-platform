@@ -85,18 +85,16 @@ pub fn decide(args: &Value) -> Prompt {
     let input = &args["input"];
     if tool == "Bash" {
         // Checked whole; what the person reads says when it is cut.
-        let words: Vec<&str> = input["command"]
-            .as_str()
-            .unwrap_or("")
-            .split_whitespace()
-            .collect();
-        let cmd = words.join(" ");
+        let runs = input["command"].as_str().unwrap_or("");
+        let cmd = runs.split_whitespace().collect::<Vec<_>>().join(" ");
         if cmd.is_empty() {
             return Prompt::Deny("There was no command to ask about.".into());
         }
-        if let Some(w) = runner_api::commands::denied_first_word(&cmd) {
+        let never = runner_api::commands::denied_first_word(&cmd)
+            .or_else(|| runner_api::commands::never_in(runs));
+        if let Some(w) = never {
             return Prompt::Deny(format!(
-                "Runs never run `{w}` on this machine; do the work another way."
+                "This command starts `{w}`, which runs never do; do the work another way."
             ));
         }
         if reaches_outside(&cmd) {
@@ -104,12 +102,14 @@ pub fn decide(args: &Value) -> Prompt {
                 "Runs work inside their own copy: that command names your home folder or a path outside it.".into(),
             );
         }
-        if runner_api::scan::text_hit(&cmd).is_some() {
+        let subject = runner_api::asks::subject(runs);
+        let hit = |s: &str| runner_api::scan::text_hit(s).is_some();
+        if hit(&cmd) || hit(&subject) {
             return Prompt::Deny(
                 "That command carries what looks like a secret; it isn't asked about. Run it without the value.".into(),
             );
         }
-        return Prompt::Ask(AskKind::Command, runner_api::asks::subject(&cmd));
+        return Prompt::Ask(AskKind::Command, subject);
     }
     // A tool of the person's own MCP servers the rules didn't allow: one
     // not marked read only (or marked destructive). Never silently.
@@ -173,7 +173,57 @@ pub enum Waiting {
     Asked(String),
     /// It was answered (or not, in time): the stall timer starts over.
     Settled(String),
+    /// The setup the person said yes to runs: the stall timer pauses, and
+    /// nothing waits for the person.
+    Works(String),
+    /// That setup is over.
+    Worked,
 }
+
+/// What a round's asks and its setup make of the round's state. They can
+/// overlap: Claude may ask while the setup runs.
+#[derive(Debug, Default)]
+pub struct Waits {
+    asks: u32,
+    setup: Option<String>,
+}
+
+impl Waits {
+    /// Whether Claude waits for one of them.
+    pub fn any(&self) -> bool {
+        self.asks > 0 || self.setup.is_some()
+    }
+
+    /// The state and what it does, once `w` came; `None`: as it was.
+    pub fn heard(&mut self, w: Waiting) -> Option<(&'static str, String)> {
+        let asked = match w {
+            Waiting::Asked(line) => {
+                self.asks += 1;
+                Some(line)
+            }
+            Waiting::Settled(_) => {
+                self.asks = self.asks.saturating_sub(1);
+                None
+            }
+            Waiting::Works(line) => {
+                self.setup = Some(line);
+                None
+            }
+            Waiting::Worked => {
+                self.setup = None;
+                None
+            }
+        };
+        match (asked, self.asks, &self.setup) {
+            (Some(line), ..) => Some(("asking", line)),
+            (None, 1.., _) => None,
+            (None, 0, Some(line)) => Some(("setting up", line.clone())),
+            (None, 0, None) => Some(("running", String::new())),
+        }
+    }
+}
+
+const UNREACHED: &str = "CoderHelm couldn't be reached to ask the person, so it's denied for now.";
 
 /// One round's asker, on the MCP bridge.
 pub struct Asker {
@@ -222,6 +272,19 @@ impl Asker {
         self.ask_person(kind, subject, waiting)
     }
 
+    /// Sends CoderHelm one ask, a few times when it can't be reached.
+    fn put(&self, post: &AskPost) -> Result<Ask, ApiError> {
+        let mut asked: Result<Ask, ApiError> = Err(ApiError::Net("not tried".into()));
+        for i in 0..3 {
+            asked = self.api.call(&self.device_id, &self.path(""), post);
+            match &asked {
+                Err(e) if e.transient() => std::thread::sleep(Duration::from_secs(2 * (i + 1))),
+                _ => break,
+            }
+        }
+        asked
+    }
+
     /// Puts one ask to the person and waits: `(allow, words for Claude)`.
     pub fn ask_person(
         &self,
@@ -242,23 +305,11 @@ impl Asker {
             subject: subject.clone(),
             learned: false,
         };
-        let mut asked: Result<Ask, ApiError> = Err(ApiError::Net("not tried".into()));
-        for i in 0..3 {
-            asked = self.api.call(&self.device_id, &self.path(""), &post);
-            match &asked {
-                Err(e) if e.transient() => std::thread::sleep(Duration::from_secs(2 * (i + 1))),
-                _ => break,
-            }
-        }
-        let ask = match asked {
+        let mut ask = match self.put(&post) {
             Ok(a) => a,
             Err(e) => {
                 crate::log::event("ask_failed", &[("run", &self.run_id), ("error", &e.code())]);
-                return (
-                    false,
-                    "CoderHelm couldn't be reached to ask the person, so it's denied for now."
-                        .into(),
-                );
+                return (false, UNREACHED.into());
             }
         };
         let line = ask.line();
@@ -268,7 +319,8 @@ impl Asker {
             &format!("{line}: waiting for an answer"),
         );
         waiting(Waiting::Asked(line.clone()));
-        let until = Instant::now() + self.wait;
+        let mut until = Instant::now() + self.wait;
+        let (mut posted_again, mut unreached) = (false, false);
         let mut answer = AskAnswer::Pending;
         while Instant::now() < until {
             if self
@@ -281,25 +333,47 @@ impl Asker {
                 break;
             }
             std::thread::sleep(self.every);
-            if let Ok(a) = self.api.call::<_, Ask>(
-                &self.device_id,
-                &self.path(&format!("/{}", seg(&ask.ask_id))),
-                &json!({}),
-            ) {
-                if a.answer.settled() {
+            let path = self.path(&format!("/{}", seg(&ask.ask_id)));
+            match self.api.call::<_, Ask>(&self.device_id, &path, &json!({})) {
+                Ok(a) if a.answer.settled() => {
                     answer = a.answer;
                     break;
                 }
+                // CoderHelm doesn't have it, so nobody can answer it: it is
+                // asked once more, and not a third time.
+                Err(ApiError::Refused { status: 404, .. } | ApiError::Bad(404)) => {
+                    if posted_again {
+                        break;
+                    }
+                    crate::log::event("ask_again", &[("run", &self.run_id)]);
+                    match self.put(&post) {
+                        Ok(a) => (ask, posted_again) = (a, true),
+                        Err(e) => {
+                            let code = e.code();
+                            let about = [("run", self.run_id.as_str()), ("error", &code)];
+                            crate::log::event("ask_failed", &about);
+                            unreached = true;
+                            break;
+                        }
+                    }
+                    until = Instant::now() + self.wait;
+                }
+                _ => {}
             }
         }
         let said = match answer {
             AskAnswer::Once => "allowed once",
             AskAnswer::Always => "allowed for this repository",
             AskAnswer::Deny => "denied",
+            _ if unreached => "CoderHelm couldn't be reached, denied",
             AskAnswer::Expired | AskAnswer::Pending => "no answer in time, denied",
         };
         crate::runlog::write(&self.run_id, "ask", &format!("{line}: {said}"));
         waiting(Waiting::Settled(format!("{line}: {said}")));
+        if unreached {
+            // The person didn't leave it: it isn't counted as unanswered.
+            return (false, UNREACHED.into());
+        }
         if matches!(answer, AskAnswer::Expired | AskAnswer::Pending) {
             self.unanswered.fetch_add(1, Ordering::SeqCst);
         }
@@ -402,8 +476,15 @@ pub fn tool_def() -> Value {
 
 // ── The CLI ───────────────────────────────────────────────────────────
 
-/// `coderhelm asks`: what waits on the person, across their runs.
-pub fn list_cmd() -> i32 {
+/// `coderhelm asks [--json]`: what waits on the person, across their runs.
+pub fn list_cmd(args: &[String]) -> i32 {
+    if let Some(a) = args.iter().find(|a| *a != "--json") {
+        eprintln!("There is no {a} here. Use: coderhelm asks [--json]");
+        return 2;
+    }
+    if !args.is_empty() {
+        return crate::asks_json::cmd_asks();
+    }
     let cfg = crate::home::Config::load();
     if !cfg.enrolled() {
         eprintln!(
@@ -448,8 +529,11 @@ pub fn answered(a: AskAnswer) -> &'static str {
     }
 }
 
-/// `coderhelm allow <ask> once|always|deny`.
+/// `coderhelm allow <ask> once|always|deny [--json]`.
 pub fn allow_cmd(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "--json") {
+        return crate::asks_json::cmd_allow(args);
+    }
     let (Some(id), Some(choice)) = (args.first(), args.get(1)) else {
         eprintln!("Usage: coderhelm allow <ask> once|always|deny");
         return 2;
@@ -524,6 +608,35 @@ mod tests {
     }
 
     #[test]
+    fn a_denied_program_in_any_part_is_never_asked_about() {
+        let ask = |c: &str| decide(&json!({"tool_name": "Bash", "input": {"command": c}}));
+        for c in [
+            "npm test && docker compose up",
+            "FOO=1 npm test; kubectl get pods",
+            "node a.js | open x.html",
+            "echo $(aws s3 ls)",
+            "npm test # quick check\ngcloud info",
+        ] {
+            assert!(matches!(ask(c), Prompt::Deny(_)), "{c} was asked about");
+        }
+        let Prompt::Deny(why) = ask("npm test && open x.html") else {
+            panic!("asked about");
+        };
+        assert!(why.contains("starts `open`, which runs never do"), "{why}");
+        // Text that is only fed to a shell is the person's to judge, whole.
+        for c in ["bash <<'EOF'\ndocker ps\nEOF", "sh -c 'docker ps'"] {
+            let Prompt::Ask(AskKind::Command, said) = ask(c) else {
+                panic!("{c} wasn't asked about");
+            };
+            assert!(said.contains("docker ps"), "{said}");
+        }
+        // A script of the repository that starts one itself is its own.
+        for c in ["FOO=1 npm run docker:up", "node a.js && rm -r dist"] {
+            assert!(matches!(ask(c), Prompt::Ask(..)), "{c} wasn't asked about");
+        }
+    }
+
+    #[test]
     fn home_and_outside_paths_are_never_asked_about() {
         for c in [
             "tac ~/.zsh_history",
@@ -581,6 +694,114 @@ mod tests {
         assert!(matches!(p, Prompt::Deny(_)), "{p:?}");
     }
 
+    /// The second line runs, whatever the comment before it says.
+    #[test]
+    fn a_command_of_two_lines_is_asked_about_as_it_runs() {
+        let ask = |c: &str| decide(&json!({"tool_name": "Bash", "input": {"command": c}}));
+        assert_eq!(
+            ask("pnpm test # quick check\nnode clean.js --all"),
+            Prompt::Ask(
+                AskKind::Command,
+                "pnpm test # quick check [new line] node clean.js --all".into()
+            )
+        );
+        assert_eq!(
+            ask("pnpm \u{202e}test"),
+            Prompt::Ask(AskKind::Command, "pnpm test (1 character left out)".into())
+        );
+        // A secret isn't put on a page because a hidden mark splits it.
+        let key = format!("AKIA\u{200b}{}", "QWERTYUIOPASDFGH");
+        assert!(matches!(ask(&format!("deploy {key}")), Prompt::Deny(_)));
+    }
+
+    /// CoderHelm lost the ask: it is asked once more, and that answer counts.
+    #[test]
+    fn a_lost_ask_is_asked_once_more() {
+        use std::io::{Read as _, Write as _};
+        let _h = crate::home::testenv::home("asks-lost");
+        crate::home::ensure().unwrap();
+        for (second, allowed, words) in [
+            ("once", true, ""),
+            ("lost", false, "Nobody answered in time"),
+            ("refused", false, "couldn't be reached"),
+        ] {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let at = format!("http://{}", l.local_addr().unwrap());
+            let posts = Arc::new(AtomicUsize::new(0));
+            let counted = posts.clone();
+            std::thread::spawn(move || {
+                for mut s in l.incoming().flatten() {
+                    let mut got = Vec::new();
+                    let mut b = [0u8; 4096];
+                    // The head, and the body its length names.
+                    let path = loop {
+                        let n = s.read(&mut b).unwrap_or(0);
+                        got.extend(&b[..n]);
+                        let t = String::from_utf8_lossy(&got).to_ascii_lowercase();
+                        if let Some((head, body)) = t.split_once("\r\n\r\n") {
+                            let len = head.lines().find_map(|l| {
+                                l.strip_prefix("content-length:")?.trim().parse().ok()
+                            });
+                            if body.len() >= len.unwrap_or(0) {
+                                break head.split_whitespace().nth(1).unwrap_or("").to_string();
+                            }
+                        }
+                        if n == 0 {
+                            break String::new();
+                        }
+                    };
+                    let ask = |id: usize, answer: &str| {
+                        json!({"ask_id": format!("a{id}"), "run_id": "run_1",
+                            "repo": "larkspur/checkout", "device_id": "dev_maple", "round": 1,
+                            "kind": "command", "subject": "pnpm test:e2e", "can_always": false,
+                            "asked_at": "2026-12-22T15:00:00Z",
+                            "deadline": "2026-12-22T15:10:00Z", "answer": answer})
+                    };
+                    let (status, a) = if path.ends_with("/asks") {
+                        let n = counted.fetch_add(1, Ordering::SeqCst) + 1;
+                        match second {
+                            "refused" if n > 1 => {
+                                (400, json!({"code": "invalid", "message": "Not now."}))
+                            }
+                            _ => (200, ask(n, "pending")),
+                        }
+                    } else if path.ends_with("/a2") && second != "lost" {
+                        (200, ask(2, second))
+                    } else {
+                        (
+                            404,
+                            json!({"code": "invalid", "message": "There's no such ask."}),
+                        )
+                    };
+                    let a = a.to_string();
+                    let _ = write!(s, "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{a}", a.len());
+                }
+            });
+            let shared = Arc::new(crate::run::shared_for_tests("run_1"));
+            let mut asker = Asker::new(
+                Arc::new(Api::signed_in(&at)),
+                "dev_maple",
+                "run_1",
+                1,
+                shared,
+            );
+            asker.every = Duration::from_millis(10);
+            asker.wait = Duration::from_secs(60);
+            let from = Instant::now();
+            let (yes, why) = asker.ask_person(AskKind::Command, "pnpm test:e2e".into(), &|_| {});
+            assert_eq!(yes, allowed, "{why}");
+            assert!(why.contains(words), "{second}: {why}");
+            // Only one the person left counts towards no more asks.
+            let left = asker.unanswered.load(Ordering::SeqCst);
+            assert_eq!(left, usize::from(second == "lost"));
+            assert_eq!(posts.load(Ordering::SeqCst), 2);
+            assert!(
+                from.elapsed() < Duration::from_secs(30),
+                "it doesn't wait it out"
+            );
+        }
+    }
+
     #[test]
     fn commands_and_hosts_become_asks() {
         assert_eq!(
@@ -627,6 +848,25 @@ mod tests {
             ]
         );
         assert!(refused_hosts(r#"{"type":"assistant"}"#).is_empty());
+    }
+
+    #[test]
+    fn a_setup_that_runs_asks_nothing() {
+        let mut w = Waits::default();
+        let line = |s: &str| s.to_string();
+        let is = |s: &'static str, l: &str| Some((s, line(l)));
+        assert_eq!(w.heard(Waiting::Asked(line("Q"))), is("asking", "Q"));
+        assert_eq!(w.heard(Waiting::Settled(line("Q"))), is("running", ""));
+        assert!(!w.any());
+        assert_eq!(w.heard(Waiting::Works(line("S"))), is("setting up", "S"));
+        assert!(w.any(), "the stall timer waits for it");
+        // Claude asks while it runs: the question stands until its answer.
+        assert_eq!(w.heard(Waiting::Asked(line("Q"))), is("asking", "Q"));
+        assert_eq!(w.heard(Waiting::Settled(line("Q"))), is("setting up", "S"));
+        assert_eq!(w.heard(Waiting::Asked(line("Q"))), is("asking", "Q"));
+        assert_eq!(w.heard(Waiting::Worked), None);
+        assert_eq!(w.heard(Waiting::Settled(line("Q"))), is("running", ""));
+        assert!(!w.any());
     }
 
     #[test]
