@@ -12604,3 +12604,247 @@ mod who_approves {
         });
     }
 }
+
+impl Replay {
+    /// Ana's machine says it works on `works` other rounds and has `free`
+    /// places left; the server knows those rounds as claimed.
+    async fn works_on(&self, works: u32, free: u32) {
+        use common::local_runs::api::poll::HeldRun;
+        use common::local_runs::store::Work;
+        let t = self.tables();
+        let mut held = vec![];
+        for i in 0..works {
+            let run = format!("01OTHER{i}");
+            let work = Work {
+                team_id: TEAM.into(),
+                person_id: ANA.into(),
+                run_id: run.clone(),
+                round: 1,
+                kind: Some(RoundKind::Initial),
+                repo: "fernway/shop".into(),
+                state: "claimed".into(),
+                device: "mbp".into(),
+                ..Default::default()
+            };
+            t.put_work(&work).await.unwrap();
+            held.push(HeldRun {
+                run_id: run,
+                round: 1,
+                epoch: 1,
+                acked_seq: 0,
+                alive: true,
+                interrupted: false,
+            });
+        }
+        let devices = t.devices(TEAM).await.unwrap();
+        let d = devices.into_iter().find(|d| d.device_id == "mbp");
+        let beat = PollRequest {
+            free_slots: free,
+            held,
+            ..d.unwrap().beat.unwrap()
+        };
+        let now = chrono::Utc::now().timestamp();
+        t.beat(TEAM, "mbp", &beat, now).await.unwrap();
+    }
+
+    async fn ana_chose(
+        &self,
+        f: impl FnOnce(&mut common::local_runs::api::machines::PersonSettings),
+    ) {
+        use common::local_runs::store::Write;
+        let t = self.tables();
+        let mut set = t.settings_of(TEAM, ANA).await.unwrap();
+        let version = set.version;
+        f(&mut set);
+        let saved = t.save_settings(TEAM, ANA, &set, version).await.unwrap();
+        assert_eq!(saved, Write::Done);
+    }
+}
+
+/// How long the open round waits before the cloud takes it, in minutes.
+async fn waits_minutes(r: &Replay) -> i64 {
+    let w = r.offered_round().await;
+    (w.due_at() - chrono::Utc::now().timestamp() + 30) / 60
+}
+
+/// A machine with a place left takes a second round at once; one with none
+/// left is busy, and the round waits for it whatever its person chose for a
+/// machine that is off.
+#[test]
+fn a_round_goes_to_a_machine_by_its_free_places() {
+    use crate::passes::local_run::fix_route::Routed;
+    use common::local_runs::api::policy::Fallback;
+    deep(|| async {
+        for (free, minutes) in [(1, 10), (0, 30)] {
+            let r = Replay::first_round_landed().await;
+            r.ana_chose(|s| {
+                s.slots = 2;
+                s.machine_offline.insert("mbp".into(), Fallback::CloudNow);
+            })
+            .await;
+            r.works_on(2 - free, free).await;
+            let routed = r.a_comment_is_routed(9).await;
+            assert!(matches!(routed, Routed::Local), "{}", r.whole_story());
+            assert_eq!(waits_minutes(&r).await, minutes, "{}", r.whole_story());
+        }
+    });
+}
+
+/// What the place of a round depends on can't be read: it goes nowhere yet,
+/// and its message comes again.
+#[test]
+fn a_round_waits_for_what_couldnt_be_read() {
+    use crate::passes::local_run::fix_route::Routed;
+    deep(|| async {
+        let r = Replay::first_round_landed().await;
+        let from = r.aws.store.sent().len();
+        r.aws.store.fail_reads("settings", TEAM);
+        let routed = r.a_comment_is_routed(9).await;
+        r.aws.store.works_again();
+        assert!(matches!(routed, Routed::Busy), "{}", r.whole_story());
+        assert_eq!(r.aws.store.sent().len(), from + 1);
+        // GitHub fails once too: the branch is read again.
+        let branch = r.row()["local_branch"].as_str().unwrap().to_string();
+        let read = format!("git/ref/heads/{branch}").leak();
+        r.git.lock().unwrap().refuses_once = Some(read);
+        let routed = r.a_comment_is_routed(9).await;
+        assert!(matches!(routed, Routed::Local), "{}", r.whole_story());
+    });
+}
+
+/// "Run the next round on my machine" is this one round's: it goes before
+/// what its person chose for all fixes. What they switched off, or didn't
+/// pick, stays so: the cloud runs the round at once and the run says why.
+#[test]
+fn the_next_round_on_my_machine_goes_there() {
+    use crate::passes::local_run::fix_route::Routed;
+    use common::local_runs::api::machines::FixChoice;
+    deep(|| async {
+        for cloud in [false, true] {
+            for (once, on, picked) in [
+                (true, true, true),
+                (false, true, true),
+                (true, false, true),
+                (true, true, false),
+            ] {
+                let r = Replay::first_round_landed().await;
+                r.ana_chose(|s| {
+                    s.fixes = FixChoice::Never;
+                    s.on = on;
+                    if !picked {
+                        s.repos = vec!["fernway/other".into()];
+                    }
+                })
+                .await;
+                let mut sets = vec![(
+                    "local_follow_choice",
+                    text(if once { "local_once" } else { "" }),
+                )];
+                if cloud {
+                    sets.push(("origin_executor", text("cloud")));
+                    sets.push(("origin_device", text("")));
+                }
+                r.tables().set_run(TEAM, &r.run, &sets).await.unwrap();
+                let routed = r.a_comment_is_routed(9).await;
+                let story = r.whole_story();
+                let there = once && on && picked;
+                assert_eq!(matches!(routed, Routed::Local), there, "{cloud} {story}");
+                let row = r.row();
+                assert_eq!(row["local_follow_choice"], json!(""), "{story}");
+                let said = row.to_string().contains("This round runs in the cloud: ");
+                assert_eq!(said, once && !there, "{story}");
+            }
+        }
+    });
+}
+
+/// A round that no machine of its person would be offered doesn't wait for one:
+/// the cloud takes it at once, and the run says why.
+#[test]
+fn a_round_nobody_is_offered_goes_to_the_cloud_at_once() {
+    use crate::passes::local_run::fix_route::Routed;
+    deep(|| async {
+        for (paused, picked, says) in [
+            (true, true, "switched off or paused runs"),
+            (false, false, "didn't pick this repository"),
+            (false, true, ""),
+        ] {
+            let r = Replay::first_round_landed().await;
+            r.ana_chose(|s| {
+                s.paused = paused;
+                if !picked {
+                    s.repos = vec!["fernway/other".into()];
+                }
+            })
+            .await;
+            let routed = r.a_comment_is_routed(9).await;
+            let story = r.whole_story();
+            assert_eq!(matches!(routed, Routed::Local), says.is_empty(), "{story}");
+            assert!(r.row().to_string().contains(says), "{story}");
+        }
+    });
+}
+
+/// While it can't be read whether a machine has a round of the run, the next
+/// one waits, and never goes to the cloud. After ten minutes the run says so,
+/// once.
+#[test]
+fn a_round_that_waits_for_long_says_what_for() {
+    use crate::passes::local_run::fix_route::Routed;
+    deep(|| async {
+        let r = Replay::first_round_landed().await;
+        let now = chrono::Utc::now().timestamp();
+        let long = format!("{} {}", now - 601, now - 60);
+        for (since, says) in [("", 0), (long.as_str(), 1), ("", 1)] {
+            if !since.is_empty() {
+                let since = [("local_place_waits", text(since))];
+                r.tables().set_run(TEAM, &r.run, &since).await.unwrap();
+            }
+            r.aws.store.fail_reads("settings", TEAM);
+            let routed = r.a_comment_is_routed(9).await;
+            r.aws.store.works_again();
+            assert!(matches!(routed, Routed::Busy), "{}", r.whole_story());
+            let said = r.row().to_string();
+            let said = said.matches("can't read yet whether a machine").count();
+            assert_eq!(said, says, "{}", r.whole_story());
+        }
+        let routed = r.a_comment_is_routed(9).await;
+        assert!(matches!(routed, Routed::Local), "{}", r.whole_story());
+        assert_eq!(r.row()["local_place_waits"], json!(""));
+    });
+}
+
+/// A round's place that can't be read for ten minutes: the cloud takes the
+/// round, and the run says so. The machine chosen for it stays chosen until
+/// the round is placed.
+#[test]
+fn a_place_that_cant_be_read_sends_the_round_to_the_cloud_in_the_end() {
+    use crate::passes::local_run::fix_route::Routed;
+    deep(|| async {
+        let r = Replay::first_round_landed().await;
+        let route = common::local_runs::team_route::machine_route("mbp", "Ana Moreau");
+        let chosen = [("local_fix_pending", text(&route))];
+        r.tables().set_run(TEAM, &r.run, &chosen).await.unwrap();
+        // Her saved settings don't read.
+        let key = format!("{}{ANA}", common::local_runs::store::PERSON_PREFIX);
+        let broken = [
+            ("pk", json!(TEAM)),
+            ("sk", json!(key)),
+            ("data", json!("{")),
+        ];
+        r.aws.store.put("settings", &broken);
+        let routed = r.a_comment_is_routed(9).await;
+        assert!(matches!(routed, Routed::Busy), "{}", r.whole_story());
+        assert_eq!(r.row()["local_fix_pending"], json!(route));
+        let now = chrono::Utc::now().timestamp();
+        let long = format!("{} {}", now - 601, now - 60);
+        let since = [("local_place_unread", text(&long))];
+        r.tables().set_run(TEAM, &r.run, &since).await.unwrap();
+        let routed = r.a_comment_is_routed(9).await;
+        assert!(matches!(routed, Routed::Cloud), "{}", r.whole_story());
+        let row = r.row();
+        assert_eq!(row["local_fix_pending"], json!(""));
+        assert_eq!(row["local_place_unread"], json!(""));
+        assert!(row.to_string().contains("couldn't read where this round"));
+    });
+}

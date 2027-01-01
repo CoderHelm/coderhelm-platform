@@ -407,7 +407,26 @@ impl Device {
         Some(d)
     }
 
-    /// As the router sees it.
+    /// The rounds coming to this machine that its last beat doesn't count
+    /// yet: offers open for it, and rounds it took since. The free places it
+    /// reports are without every round it holds already.
+    pub fn to_come(&self, works: &[Work], now: i64) -> u32 {
+        let held = self.beat.as_ref().map_or(&[][..], |b| &b.held);
+        let comes = |w: &&Work| match w.state.as_str() {
+            "claimed" => {
+                w.device == self.device_id
+                    && !held
+                        .iter()
+                        .any(|h| h.run_id == w.run_id && h.round == w.round)
+            }
+            "offered" => w.offer_device == self.device_id && w.offer_until >= now,
+            _ => false,
+        };
+        works.iter().filter(comes).count() as u32
+    }
+
+    /// As the router sees it, with `busy` rounds to come
+    /// ([`Device::to_come`]).
     pub fn for_route(&self, busy: u32) -> super::route::Machine {
         let beat = self.beat.clone().unwrap_or_default();
         super::route::Machine {
@@ -433,8 +452,15 @@ impl Device {
             runner_version: beat.runner_version.clone(),
             auth: beat.claude.auth,
             busy,
+            working: working(&beat),
         }
     }
+}
+
+/// The rounds a machine works on, by its beat. One its person interrupted
+/// waits for them and takes no place.
+pub fn working(beat: &PollRequest) -> u32 {
+    beat.held.iter().filter(|h| !h.interrupted).count() as u32
 }
 
 impl Tables {

@@ -1232,15 +1232,6 @@ async fn make_offers(
     // Follow-ups on open pull requests first, then new tickets, oldest
     // first in each (`follow::queue_order`).
     works.sort_by_key(|w| common::local_runs::follow::queue_order(w.follow_up, &w.created_at));
-    let busy = works
-        .iter()
-        .filter(|w| {
-            (w.state == "claimed" && w.device == c.device.device_id)
-                || (w.state == "offered"
-                    && w.offer_device == c.device.device_id
-                    && w.offer_until >= t_now)
-        })
-        .count() as u32;
     let mut offers = Vec::new();
     // Offers still open for this machine are said again.
     for w in works.iter().filter(|w| {
@@ -1259,9 +1250,11 @@ async fn make_offers(
     // As this poll says it is now (the record holds the previous beat).
     let mut now_dev = c.device.clone();
     now_dev.beat = Some(req.clone());
-    let mut machine = now_dev.for_route(busy);
+    let mut machine = now_dev.for_route(now_dev.to_come(&works, t_now));
     machine.last_seen = t_now;
-    machine.free_slots = req.free_slots.min(person.slots);
+    // A setting lowered since its beat holds too.
+    let left = person.slots.saturating_sub(machine.working);
+    machine.free_slots = req.free_slots.min(left);
     for w in works
         .iter()
         .filter(|w| w.state == "queued" || (w.state == "offered" && w.offer_until < t_now))

@@ -391,6 +391,30 @@ pub async fn run_follow_up(
             }
         }
         FollowAction::NextOnMyMachine => {
+            // What they switched off stays off: no machine would take it.
+            let settings = match t.settings_of(&team, &person).await {
+                Ok(s) => s,
+                Err(e) => return unavailable("Settings not read", e),
+            };
+            use common::local_runs::route;
+            let closed = match rec.team_kind {
+                Some(_) => route::team_work_closed_by(&settings),
+                None => route::closed_by(&settings, &rec.repo),
+            };
+            if let Some(why) = closed {
+                return fail(
+                    StatusCode::CONFLICT,
+                    ErrorCode::Invalid,
+                    match why {
+                        runner_api::machines::WhereWhy::RepoNotPicked => {
+                            "You didn't pick this repository to run on your machine. Pick it in your settings first."
+                        }
+                        _ => {
+                            "Runs on your machine are switched off or paused. Turn them on in your settings first."
+                        }
+                    },
+                );
+            }
             if let Err(e) = set_choice(RunChoice::LocalOnce).await {
                 return unavailable("Run not updated", e);
             }
