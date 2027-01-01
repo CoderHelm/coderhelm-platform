@@ -51,10 +51,38 @@ fn short(of: &[&str]) -> String {
     hex::encode(&h.finalize()[..4])
 }
 
+/// `s` without a terminal's codes, each as a whole: colours, moves and
+/// titles. One that doesn't end on its line loses only its first character,
+/// so no words go with it.
+fn without_codes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some((before, code)) = rest.split_once('\u{1b}') {
+        out.push_str(before);
+        let line = code.split('\n').next().unwrap_or("");
+        let end = match line.chars().next() {
+            Some('[') => line[1..]
+                .find(|c: char| !matches!(c, ' '..='?'))
+                .filter(|n| matches!(line.as_bytes()[n + 1], b'@'..=b'~'))
+                .map(|n| n + 2),
+            Some(']' | 'P' | 'X' | '^' | '_') => {
+                let bell = line.find('\u{7}').map(|n| n + 1);
+                let closed = line.find("\u{1b}\\").map(|n| n + 2);
+                bell.into_iter().chain(closed).min()
+            }
+            _ => None,
+        };
+        rest = &code[end.unwrap_or(0)..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Text of somebody as it can go to a terminal or a program: its lines
 /// stay, secrets and escape codes don't.
 pub(crate) fn text(s: &str) -> String {
-    let s = crate::secrets::scrub_text(&runner_api::scan::scrub(s));
+    // First: a code inside a secret would hide it.
+    let s = crate::secrets::scrub_text(&runner_api::scan::scrub(&without_codes(s)));
     let lines: Vec<String> = s
         .lines()
         .map(|l| style::clean(l).trim_end().into())

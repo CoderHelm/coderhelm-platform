@@ -403,7 +403,25 @@ fn secrets_and_escape_codes_are_left_out() {
         "Use {key}\n\u{1b}]0;x\u{7}\u{1b}[31mred\u{1b}[0m  \n"
     ));
     assert!(!t.contains(&key) && !t.contains('\u{1b}'), "{t}");
-    assert!(t.contains('\n') && t.contains("red"), "{t}");
+    assert!(t.ends_with("\nred"), "{t}");
+    // A code inside a secret doesn't hide it.
+    let t = text(&key.replacen("a1B2", "a1\u{1b}[1mB2", 1));
+    assert!(!t.contains("a1B2"), "{t}");
+    for (said, left) in [
+        ("Keep it\u{1b}[2J", "Keep it"),
+        ("\u{1b}[38;5;2m✓\u{1b}[39m ok", "✓ ok"),
+        (
+            "\u{1b}]8;;https://a.example\u{1b}\\here\u{1b}]8;;\u{1b}\\",
+            "here",
+        ),
+        // No end: every word stays.
+        ("\u{1b}]0;the plan\nand more", "]0;the plan\nand more"),
+        ("a \u{1b}[31é b", "a [31é b"),
+        ("ends with \u{1b}[", "ends with ["),
+        ("ends with \u{1b}", "ends with"),
+    ] {
+        assert_eq!(text(said), left);
+    }
 }
 
 #[test]
