@@ -28,7 +28,9 @@
               "phone": "s0/head/a0-phone.png",
               "phone_full": "s0/head/a0-phone-full.png",
               "phone_passed": true,
-              "dropped": ""
+              "dropped": "",
+              "film_from": 0,
+              "film_at": 0
             },
             {
               "says": "The total shows",
@@ -39,7 +41,9 @@
               "phone": "s0/head/a1-phone.png",
               "phone_full": "s0/head/a1-phone-full.png",
               "phone_passed": true,
-              "dropped": ""
+              "dropped": "",
+              "film_from": 0,
+              "film_at": 0
             },
             {
               "says": "The cart shows one total line",
@@ -50,15 +54,17 @@
               "phone": "s0/head/a2-phone.png",
               "phone_full": "s0/head/a2-phone-full.png",
               "phone_passed": true,
-              "dropped": ""
+              "dropped": "",
+              "film_from": 0,
+              "film_at": 0
             }
           ],
-          "video": "s0/head/video.mp4",
-          "gif": "s0/head/moment.gif",
+          "video": "",
+          "film_secs": 0,
           "trace": "s0/head/trace.zip",
           "console_errors": [],
           "failed_requests": [],
-          "secs": 2.577
+          "secs": 1.047
         },
         "base": {
           "ran": true,
@@ -73,7 +79,9 @@
               "phone": "s0/base/a0-phone.png",
               "phone_full": "s0/base/a0-phone-full.png",
               "phone_passed": true,
-              "dropped": ""
+              "dropped": "",
+              "film_from": 0,
+              "film_at": 0
             },
             {
               "says": "The total shows",
@@ -84,7 +92,9 @@
               "phone": "s0/base/a1-phone.png",
               "phone_full": "s0/base/a1-phone-full.png",
               "phone_passed": true,
-              "dropped": ""
+              "dropped": "",
+              "film_from": 0,
+              "film_at": 0
             },
             {
               "says": "The cart shows one total line",
@@ -95,15 +105,17 @@
               "phone": "s0/base/a2-phone.png",
               "phone_full": "s0/base/a2-phone-full.png",
               "phone_passed": false,
-              "dropped": ""
+              "dropped": "",
+              "film_from": 0,
+              "film_at": 0
             }
           ],
-          "video": "s0/base/video.mp4",
-          "gif": "",
+          "video": "",
+          "film_secs": 0,
           "trace": "s0/base/trace.zip",
           "console_errors": [],
           "failed_requests": [],
-          "secs": 12.665
+          "secs": 11.189
         }
       }
     },
@@ -123,7 +135,9 @@
               "phone": "s1/head/a0-phone.png",
               "phone_full": "s1/head/a0-phone-full.png",
               "phone_passed": true,
-              "dropped": ""
+              "dropped": "",
+              "film_from": 0,
+              "film_at": 5.6
             },
             {
               "says": "The order is placed",
@@ -134,15 +148,17 @@
               "phone": "s1/head/a1-phone.png",
               "phone_full": "s1/head/a1-phone-full.png",
               "phone_passed": true,
-              "dropped": ""
+              "dropped": "",
+              "film_from": 6.4,
+              "film_at": 6.8
             }
           ],
           "video": "s1/head/video.mp4",
-          "gif": "s1/head/moment.gif",
+          "film_secs": 7.7,
           "trace": "",
           "console_errors": [],
           "failed_requests": [],
-          "secs": 2.525
+          "secs": 7.709
         },
         "base": {
           "ran": true,
@@ -151,32 +167,36 @@
             {
               "says": "The order page opens",
               "passed": false,
-              "error": "the address is http://localhost:59579/checkout",
+              "error": "the address is http://localhost:51876/checkout",
               "desktop": "s1/base/a0-desktop.png",
               "desktop_full": "s1/base/a0-desktop-full.png",
               "phone": "s1/base/a0-phone.png",
               "phone_full": "s1/base/a0-phone-full.png",
               "phone_passed": false,
-              "dropped": ""
+              "dropped": "",
+              "film_from": 0,
+              "film_at": 6.8
             },
             {
               "says": "The order is placed",
               "passed": null,
-              "error": "an earlier assertion failed",
+              "error": "an earlier check failed",
               "desktop": "",
               "desktop_full": "",
               "phone": "",
               "phone_full": "",
               "phone_passed": null,
-              "dropped": ""
+              "dropped": "",
+              "film_from": 0,
+              "film_at": 0
             }
           ],
           "video": "s1/base/video.mp4",
-          "gif": "",
+          "film_secs": 7.8,
           "trace": "",
           "console_errors": [],
           "failed_requests": [],
-          "secs": 12.443
+          "secs": 16.637
         }
       }
     }
@@ -186,5 +206,5 @@
     "the trace of \"Place order opens the order page\" on this pull request: it holds a secret value or a value typed into a masked field",
     "the trace of \"Place order opens the order page\" on main: it holds a secret value or a value typed into a masked field"
   ],
-  "secs": 62.57
+  "secs": 129.895
 }

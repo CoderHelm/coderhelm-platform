@@ -41,7 +41,7 @@ use serde_json::{json, Value};
 
 use super::driver::{Config, DriverSide};
 use super::scenario::{self, Scenario, Step, Written};
-use super::{Budget, How};
+use super::{Allowed, Budget, How};
 
 /// The settings-table sort key for a repository's record.
 pub fn sk(repo: &str) -> String {
@@ -70,6 +70,11 @@ pub const DEFAULT_LABEL: &str = "ui-proof";
 pub const MIN_MINUTES: u32 = 3;
 pub const DEFAULT_MINUTES: u32 = 7;
 pub const MAX_MINUTES: u32 = 8;
+
+/// Scenarios run per head at most: the minutes bound them too.
+pub const MAX_SCENARIOS: usize = 6;
+/// The oldest reading whose proofs still stand.
+pub const READER: u32 = 1;
 
 const MAX_SETUP: usize = 20;
 const MAX_NOTES: usize = 4000;
@@ -312,16 +317,19 @@ impl ExpoProof {
         })
     }
 
-    /// Whether a pull request carrying `labels` gets a proof; the error says
-    /// what it waits for. GitHub's labels ignore case.
-    pub fn wants(&self, labels: &[String]) -> Result<(), String> {
+    /// Leave to prove a pull request carrying `labels`: this record is the
+    /// switch, and off never gives any. The error says what it waits for.
+    /// GitHub's labels ignore case.
+    pub fn wants(&self, labels: &[String]) -> Result<Allowed, String> {
+        // Expo films its own sessions: no video is made here.
+        let go = Allowed { video: false };
         match self.when {
             When::Off => Err("the simulator proof is off for this repository".into()),
-            When::Always => Ok(()),
+            When::Always => Ok(go),
             When::Label => labels
                 .iter()
                 .any(|l| self.asked_by(l))
-                .then_some(())
+                .then_some(go)
                 .ok_or_else(|| {
                     format!(
                         "add the `{}` label to run it on a simulator",
@@ -331,10 +339,13 @@ impl ExpoProof {
         }
     }
 
-    /// Whether a pull request a person opened gets a proof: only while it
-    /// carries the label, so `always` never spends minutes on every one.
-    pub fn wants_from_person(&self, labels: &[String]) -> bool {
-        labels.iter().any(|l| self.asked_by(l))
+    /// Leave to prove a pull request a person opened: only while it carries
+    /// the label, so `always` never spends minutes on every one.
+    pub fn wants_from_person(&self, labels: &[String]) -> Option<Allowed> {
+        labels
+            .iter()
+            .any(|l| self.asked_by(l))
+            .then_some(Allowed { video: false })
     }
 
     /// Whether adding `label` asks for a proof now.
@@ -491,10 +502,18 @@ Rules:\n\
 - Type only invented values (a made-up name, `buyer@example.com`); never a real person's details, never a password.\n\
 - If a criterion can't be shown on a simulator, or needs data or a state the notes don't say the test account has, leave it out and say why in `skipped`.";
 
-/// The scenario writer's prompt: the web's, then the team's notes.
-pub fn prompt(web: &str, e: &ExpoProof) -> String {
+/// The scenario writer's prompt: the web's, with the change alone for code,
+/// then the team's notes.
+pub fn prompt(
+    criteria: &[crate::e2e_proof::Criterion],
+    map: &[crate::e2e_proof::MapLine],
+    diff: &str,
+    e: &ExpoProof,
+) -> String {
+    let code = scenario::Code { screens: &[], diff };
+    let web = scenario::prompt_of(MAX_SCENARIOS, criteria, map, &[], false, &code);
     if e.notes.trim().is_empty() {
-        return web.to_string();
+        return web;
     }
     format!(
         "{web}\nNotes on the app, from the team:\n{}\n",
@@ -591,7 +610,7 @@ pub fn read(
     answer: &Value,
     criteria: &[crate::e2e_proof::Criterion],
 ) -> (Vec<Written>, Vec<String>) {
-    let (written, cuts) = scenario::read(answer, criteria, &[]);
+    let (written, cuts) = scenario::read_of(MAX_SCENARIOS, answer, criteria, &[]);
     let written = written
         .into_iter()
         .map(|w| match w {
@@ -620,6 +639,8 @@ pub fn budget(minutes: u32) -> Budget {
         total_ms,
         step_ms: 15_000,
         ocr_ms: 60_000,
+        // This driver goes by the sandbox's own end (`ends_at`).
+        wall_ms: u64::from(minutes) * 60_000,
     }
 }
 
@@ -674,7 +695,7 @@ pub fn config_json(cfg: &Config, e: &ExpoProof, p: &Pull, ends_at: i64) -> Resul
 
 /// Installs the driver's packages. Run before the secrets are fetched, and
 /// no package's own script runs, then or later.
-pub fn setup_command() -> String {
+pub fn setup_command(_go: &Allowed) -> String {
     format!(
         "npm init -y >/dev/null 2>&1; npm i --no-save --no-audit --no-fund --ignore-scripts {} >/tmp/setup.log 2>&1 || {{ tail -3 /tmp/setup.log; exit 1; }}",
         PACKAGES.join(" ")
@@ -816,8 +837,9 @@ mod tests {
 
     #[test]
     fn the_install_runs_no_package_script_and_never_the_driver() {
-        assert!(setup_command().contains("--ignore-scripts"));
-        assert!(!setup_command().contains("expo.mjs"));
+        let setup = setup_command(&Allowed { video: false });
+        assert!(setup.contains("--ignore-scripts"));
+        assert!(!setup.contains("expo.mjs"));
         assert!(!COMMAND.contains("npm"));
     }
 
@@ -908,6 +930,7 @@ mod tests {
                     },
                 },
             ],
+            film: false,
         };
         let cfg = config(&e, vec![sc.clone()], "main");
         let leg = |passed: bool| {
@@ -935,6 +958,17 @@ mod tests {
             "{block}"
         );
         assert!(block.contains("`main` on an iOS simulator"), "{block}");
+        // A GIF is shown when there is one.
+        let mut moving = st.clone();
+        moving.criteria[0].head.gif = "https://github.com/acme/shop-app/blob/c/m.gif".into();
+        let block = super::super::present::block(&moving, "").unwrap();
+        assert!(block.contains("blob/c/m.gif\" width=\"640\""), "{block}");
+        // What fails goes back to the coder with its frame.
+        let check = &mut moving.criteria[0].head.assertions[0];
+        check.passed = Some(false);
+        check.desktop = "https://github.com/acme/shop-app/blob/c/a0.png".into();
+        let items = super::super::present::coder_items(&moving);
+        assert!(items[0].contains("blob/c/a0.png"), "{items:?}");
     }
 
     #[test]
@@ -942,11 +976,11 @@ mod tests {
         let mut e = shop();
         for when in [When::Label, When::Always] {
             e.when = when;
-            assert!(!e.wants_from_person(&labels(&["bug"])));
-            assert!(e.wants_from_person(&labels(&["bug", "ui-proof"])));
+            assert!(e.wants_from_person(&labels(&["bug"])).is_none());
+            assert!(e.wants_from_person(&labels(&["bug", "ui-proof"])).is_some());
         }
         e.when = When::Off;
-        assert!(!e.wants_from_person(&labels(&["ui-proof"])));
+        assert!(e.wants_from_person(&labels(&["ui-proof"])).is_none());
         assert_ne!(sk("acme/shop-app"), person_sk("acme/shop-app", 7));
     }
 
@@ -1005,6 +1039,7 @@ mod tests {
             criterion: "The cart shows one total line".into(),
             page: "/".into(),
             steps: vec![Step::Goto { path: "/".into() }],
+            film: false,
         };
         let cfg = config(&e, vec![sc.clone()], "main");
         let sha = "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567";
@@ -1080,6 +1115,53 @@ mod tests {
                  <img src=\"{frame}\" width=\"260\" alt=\"This pull request\">"
             )
         );
+    }
+
+    /// A reading of the web that made nothing never stands for the app's
+    /// proof, and one this proof made before the web's reading moved on does.
+    #[test]
+    fn a_head_is_settled_by_its_own_proof_never_by_the_webs_switch() {
+        let made = State {
+            head: "abc".into(),
+            reader: READER,
+            ..Default::default()
+        };
+        assert!(made.settled_on_simulator("abc") && !made.settled_on_simulator("def"));
+        for st in [
+            State {
+                off: true,
+                ..made.clone()
+            },
+            State {
+                limit: "the day's are used up".into(),
+                ..made.clone()
+            },
+            State {
+                recording: true,
+                ..made.clone()
+            },
+        ] {
+            assert!(!st.settled_on_simulator("abc"), "{st:?}");
+        }
+    }
+
+    #[test]
+    fn as_many_criteria_are_shown_as_before_the_web_showed_fewer() {
+        let criteria: Vec<_> = (0..8)
+            .map(|i| crate::e2e_proof::Criterion {
+                text: format!("Card {i} shows"),
+                ..Default::default()
+            })
+            .collect();
+        let (w, cuts) = read(&json!({"scenarios": []}), &criteria);
+        assert_eq!(w.len(), MAX_SCENARIOS);
+        assert!(cuts[0].contains("2 criteria past the first 6"), "{cuts:?}");
+        let p = prompt(&criteria, &[], "+ <Text>Total</Text>", &shop());
+        assert!(
+            p.contains("6. Card 5 shows") && !p.contains("Card 6"),
+            "{p}"
+        );
+        assert!(p.contains("<diff>"));
     }
 
     #[test]

@@ -23,7 +23,7 @@ use common::e2e_proof::Criterion;
 use common::messages::{ExpoProofMessage, WorkerMessage};
 use common::ui_proof::driver as drv;
 use common::ui_proof::expo::{self, ExpoProof, Secrets};
-use common::ui_proof::scenario::{self, Written};
+use common::ui_proof::scenario::Written;
 use common::ui_proof::{self as ui, How, Side, State};
 use tracing::{info, warn};
 
@@ -99,7 +99,9 @@ async fn secrets(
 /// Queues the proof of `head` when the repository's run on a simulator and
 /// none of this head is kept.
 pub(crate) async fn queue_due(state: &WorkerState, c: &Candidate, head: &str) {
-    if head.is_empty() || State::from_json(&c.ui_proof).is_some_and(|s| s.settled(head)) {
+    if head.is_empty()
+        || State::from_json(&c.ui_proof).is_some_and(|s| s.settled_on_simulator(head))
+    {
         return;
     }
     if !connected(state, &c.team_id, &format!("{}/{}", c.owner, c.repo)).await {
@@ -341,7 +343,7 @@ pub async fn run(state: &WorkerState, msg: &ExpoProofMessage) {
     if head.is_empty() || pr["state"].as_str() != Some("open") {
         return;
     }
-    let proved = State::from_json(&c.ui_proof).is_some_and(|s| s.settled(&head));
+    let proved = State::from_json(&c.ui_proof).is_some_and(|s| s.settled_on_simulator(&head));
     if proved && !msg.asked && msg.missed == 0 {
         return;
     }
@@ -362,10 +364,10 @@ pub async fn run(state: &WorkerState, msg: &ExpoProofMessage) {
         reader: ui::READER,
         ..Default::default()
     };
-    if msg.person.is_some() {
-        if !e.wants_from_person(&labels) {
+    let go = if msg.person.is_some() {
+        let Some(go) = e.wants_from_person(&labels) else {
             return;
-        }
+        };
         if pr["head"]["repo"]["full_name"] != pr["base"]["repo"]["full_name"] {
             st.why = "it comes from a fork, and the test account is only used on the \
                       repository's own branches"
@@ -373,12 +375,19 @@ pub async fn run(state: &WorkerState, msg: &ExpoProofMessage) {
             tell_person(&github, &c, &st, None).await;
             return;
         }
-    } else if let Err(why) = e.wants(&labels) {
-        // Said on the run page and settled: a label added later asks again.
-        st.why = why;
-        super::ui_proof::save(state, &c.team_id, &c.run_id, &st).await;
-        return;
-    }
+        go
+    } else {
+        match e.wants(&labels) {
+            Ok(go) => go,
+            Err(why) => {
+                // Said on the run page and settled: a label added later asks
+                // again.
+                st.why = why;
+                super::ui_proof::save(state, &c.team_id, &c.run_id, &st).await;
+                return;
+            }
+        }
+    };
     let checks = github
         .list_check_runs_for_ref(&c.owner, &c.repo, &head)
         .await
@@ -420,7 +429,7 @@ pub async fn run(state: &WorkerState, msg: &ExpoProofMessage) {
     if msg.person.is_some() {
         let criteria = person_criteria(state, &c.team_id, &pr).await;
         let missing = prove(
-            state, &github, &c, &e, &item, criteria, &mut st, deadline, pull,
+            &go, state, &github, &c, &e, &item, criteria, &mut st, deadline, pull,
         )
         .await;
         if missing && try_again(state, &c, &head, until, msg).await {
@@ -436,7 +445,7 @@ pub async fn run(state: &WorkerState, msg: &ExpoProofMessage) {
         .is_some_and(|(a, _)| a.ui_proof_required);
     let criteria = super::e2e_proof::criteria_of(state, &c.team_id, &c.run_id).await;
     let missing = prove(
-        state, &github, &c, &e, &item, criteria, &mut st, deadline, pull,
+        &go, state, &github, &c, &e, &item, criteria, &mut st, deadline, pull,
     )
     .await;
     if missing && try_again(state, &c, &head, until, msg).await {
@@ -537,6 +546,7 @@ async fn report(state: &WorkerState, github: &GitHubClient, c: &Candidate, st: &
 /// when what stopped it is the head's update not being published yet.
 #[allow(clippy::too_many_arguments)]
 async fn prove(
+    go: &ui::Allowed,
     state: &WorkerState,
     github: &GitHubClient,
     c: &Candidate,
@@ -602,15 +612,26 @@ async fn prove(
         .filter(|(p, _, _)| reach.visible.contains(p) || reach.screens.iter().any(|t| &t.by == p))
         .map(|(p, _, patch)| format!("--- {p}\n{patch}\n"))
         .collect();
-    let prompt = expo::prompt(&scenario::prompt(&criteria, &map, &[], &diff, MAX_DIFF), e);
-    let answer =
-        match super::ui_proof::write_scenarios(state, &c.team_id, expo::SYSTEM, &prompt).await {
-            Ok(v) => v,
-            Err(why) => {
-                st.why = why;
-                return false;
-            }
-        };
+    let prompt = expo::prompt(&criteria, &map, common::truncate_str(&diff, MAX_DIFF), e);
+    let mut usage = crate::models::TokenUsage::default();
+    let answer = super::ui_proof::write_scenarios(
+        go,
+        state,
+        &c.team_id,
+        expo::SYSTEM,
+        &prompt,
+        true,
+        &mut usage,
+    )
+    .await;
+    st.tokens = usage.total_tokens();
+    let answer = match answer {
+        Ok(v) => v,
+        Err(why) => {
+            st.why = why;
+            return false;
+        }
+    };
     let (written, cuts) = expo::read(&answer, &criteria);
     st.cut.extend(cuts);
     let mut scenarios = Vec::new();
@@ -667,7 +688,7 @@ async fn prove(
         &state.config.sandbox_project_name,
     )
     .with_egress(crate::agent::policy::sandbox_egress(state, &c.team_id).await)
-    .with_setup(expo::setup_command());
+    .with_setup(expo::setup_command(go));
     let key = format!(
         "{}-expo-proof-{}",
         if c.run_id.is_empty() {
@@ -735,13 +756,14 @@ async fn prove(
     if missing {
         st.why = hide(&r.head.why);
     }
-    keep_frames(github, c, st, &out.files).await;
+    keep_frames(go, github, c, st, &out.files).await;
     info!(run_id = %c.run_id, pr = c.pr, criteria = st.criteria.len(), secs = st.secs, "Simulator proof made");
     missing
 }
 
 /// Keeps the frames on CoderHelm's own screenshots ref and links them.
 async fn keep_frames(
+    _go: &ui::Allowed,
     github: &GitHubClient,
     c: &Candidate,
     st: &mut State,

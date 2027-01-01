@@ -5,7 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import zlib from 'node:zlib';
-import { readyPort, hitsIn, scrub, bareUrl, zipTexts, maskCss, joinPath, parts, reservedEmail } from './driver.mjs';
+import { readyPort, hitsIn, scrub, bareUrl, zipTexts, maskCss, joinPath, parts, reservedEmail, timeline, onVideo, chapterFile, STILL_MS, CHAPTER_MS } from './driver.mjs';
 
 const patterns = {
   email: String.raw`[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}`,
@@ -82,4 +82,27 @@ test('a frame is cut to what its assertion is about, inside the viewport', async
   assert.ok(c.x + c.width <= 1280 && c.y + c.height <= 800);
   // Never wider than the phone's viewport.
   assert.equal(focusClip({ x: 0, y: 0, width: 390, height: 50 }, 390, 844).width, 390);
+});
+
+test('the video holds a still page a moment, keeps what happened after it, and plays a long chapter faster', () => {
+  // A page opens, nothing changes for ten seconds, then a check fails and is shown for a second.
+  const m = timeline([0, 300, 10300, 11300], [11300]);
+  assert.equal(onVideo(m, 300), 300);
+  assert.equal(onVideo(m, 10300), 300 + STILL_MS);
+  assert.equal(onVideo(m, 11300), 300 + STILL_MS + 1000, 'the result stays up as long as it did');
+  // A page that moves all the time for half a minute: one chapter's length.
+  const busy = Array.from({ length: 301 }, (_, i) => i * 100);
+  const b = timeline([...busy, 31000], [30000, 31000]);
+  assert.ok(Math.abs(onVideo(b, 30000) - CHAPTER_MS) < 1);
+  assert.ok(Math.abs(onVideo(b, 31000) - CHAPTER_MS - 1000) < 1, 'the next chapter runs at its own speed');
+  // Never backwards.
+  for (let i = 1; i < b.length; i++) assert.ok(b[i][0] >= b[i - 1][0] && b[i][1] >= b[i - 1][1]);
+  assert.deepEqual(timeline([], []), []);
+});
+
+test('chapters are named after the checks, and nothing in a name breaks the file', () => {
+  const f = chapterFile(['The cart opens', 'Total = $42; #1'], [1500, 4000]);
+  assert.ok(f.startsWith(';FFMETADATA1\n'));
+  assert.ok(f.includes('START=0\nEND=1500\ntitle=The cart opens\n'));
+  assert.ok(f.includes('START=1500\nEND=4000\ntitle=Total \\= $42\\; \\#1\n'));
 });
