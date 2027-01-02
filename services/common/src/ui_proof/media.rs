@@ -23,15 +23,29 @@ fn safe(s: &str) -> String {
         .collect()
 }
 
-/// A medium's name as the driver gives it: `s0/head/video.mp4`. Anything
-/// else (an address an older proof kept, a path that climbs) isn't one.
+/// What the names of one proof's media start with, from how many proofs the
+/// pull request has had: another proof, or another look, of the same commit
+/// never writes over what an earlier one kept.
+pub fn take(made: u32) -> String {
+    format!("m{made}-")
+}
+
+/// A medium's name as the driver gives it: `m2-s0/head/video.mp4` for a
+/// scenario, `m2-look/head/video.mp4` for a look at the page; one kept from
+/// before has no `m2-`. Anything else (an address an older proof kept, a path
+/// that climbs) isn't one.
 pub fn name_ok(name: &str) -> bool {
+    let number = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
     let mut p = name.split('/');
     let (Some(s), Some(side), Some(file), None) = (p.next(), p.next(), p.next(), p.next()) else {
         return false;
     };
-    s.strip_prefix('s')
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    let what = match s.strip_prefix('m').map(|t| t.split_once('-')) {
+        Some(Some((n, what))) if number(n) => what,
+        Some(_) => return false,
+        None => s,
+    };
+    (what == "look" || what.strip_prefix('s').is_some_and(number))
         && matches!(side, "head" | "base")
         && content_type(file).is_some()
         && file

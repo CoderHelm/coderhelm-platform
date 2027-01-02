@@ -75,8 +75,6 @@ pub const MAX_MINUTES: u32 = 8;
 
 /// Scenarios run per head at most: the minutes bound them too.
 pub const MAX_SCENARIOS: usize = 6;
-/// The oldest reading whose proofs still stand.
-pub const READER: u32 = 1;
 
 const MAX_SETUP: usize = 20;
 const MAX_NOTES: usize = 4000;
@@ -512,7 +510,10 @@ pub fn prompt(
     diff: &str,
     e: &ExpoProof,
 ) -> String {
-    let code = scenario::Code { screens: &[], diff };
+    let code = scenario::Code {
+        diff,
+        ..Default::default()
+    };
     let web = scenario::prompt_of(MAX_SCENARIOS, criteria, map, &[], false, &code);
     if e.notes.trim().is_empty() {
         return web;
@@ -607,12 +608,12 @@ fn app_step(s: &Step) -> Result<(), String> {
 }
 
 /// Reads the scenario writer's answer, as the web's, and refuses what an app
-/// can't do (the plan's own fallback names a page's address).
+/// can't do.
 pub fn read(
     answer: &Value,
     criteria: &[crate::e2e_proof::Criterion],
 ) -> (Vec<Written>, Vec<String>) {
-    let (written, cuts) = scenario::read_of(MAX_SCENARIOS, answer, criteria, &[]);
+    let (written, cuts) = scenario::read_of(MAX_SCENARIOS, answer, criteria);
     let written = written
         .into_iter()
         .map(|w| match w {
@@ -967,11 +968,13 @@ mod tests {
                 },
             ],
             film: false,
+            in_code: Vec::new(),
+            in_base: Vec::new(),
         };
         let cfg = config(&e, vec![sc.clone()], "main");
         let leg = |passed: bool| {
-            json!({"ran": true, "secs": 9.0, "assertions": [
-                {"says": "One total line", "passed": passed, "desktop": "s0/a0.png"}]})
+            json!({"ran": true, "opened": true, "secs": 9.0, "assertions": [
+                {"says": "One total line", "passed": passed, "held": "code", "desktop": "s0/a0.png"}]})
         };
         let results = json!({
             "sides": {"head": {"how": "simulator", "why": ""}, "base": {"how": "simulator", "why": ""}},
@@ -987,7 +990,7 @@ mod tests {
             criteria: super::super::driver::proofs(&[sc], &r, &[]),
             ..Default::default()
         };
-        assert_eq!(st.criteria[0].verdict(), Verdict::Shown);
+        assert_eq!(st.criteria.0[0].verdict(), Verdict::Shown);
         let block = super::super::present::block(&st, "").unwrap();
         assert!(
             block.contains("this pull request on an iOS simulator"),
@@ -996,14 +999,14 @@ mod tests {
         assert!(block.contains("`main` on an iOS simulator"), "{block}");
         // A GIF is shown when there is one.
         let mut moving = st.clone();
-        moving.criteria[0].head.gif = "https://github.com/acme/shop-app/blob/c/m.gif".into();
+        moving.criteria.0[0].head.gif = "https://github.com/acme/shop-app/blob/c/m.gif".into();
         let block = super::super::present::block(&moving, "").unwrap();
         assert!(block.contains("blob/c/m.gif\" width=\"640\""), "{block}");
         // What fails goes back to the coder with its frame.
-        let check = &mut moving.criteria[0].head.assertions[0];
+        let check = &mut moving.criteria.0[0].head.assertions[0];
         check.passed = Some(false);
         check.desktop = "https://github.com/acme/shop-app/blob/c/a0.png".into();
-        let items = super::super::present::coder_items(&moving);
+        let items = super::super::Decision::of(&moving).coder().to_vec();
         assert!(items[0].contains("blob/c/a0.png"), "{items:?}");
     }
 
@@ -1076,6 +1079,8 @@ mod tests {
             page: "/".into(),
             steps: vec![Step::Goto { path: "/".into() }],
             film: false,
+            in_code: Vec::new(),
+            in_base: Vec::new(),
         };
         let cfg = config(&e, vec![sc.clone()], "main");
         let sha = "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567";
@@ -1105,7 +1110,7 @@ mod tests {
             criteria: super::super::driver::proofs(&[sc], &r, &[]),
             ..Default::default()
         };
-        assert_eq!(st.criteria[0].verdict(), Verdict::Works);
+        assert_eq!(st.criteria.0[0].verdict(), Verdict::Works);
         assert!(st.unverified().is_empty());
         let block = super::super::present::block(&st, "").unwrap();
         assert!(block.contains(&frame), "{block}");
@@ -1154,12 +1159,12 @@ mod tests {
     }
 
     /// A reading of the web that made nothing never stands for the app's
-    /// proof, and one this proof made before the web's reading moved on does.
+    /// proof.
     #[test]
     fn a_head_is_settled_by_its_own_proof_never_by_the_webs_switch() {
         let made = State {
             head: "abc".into(),
-            reader: READER,
+            reader: super::super::READER,
             ..Default::default()
         };
         assert!(made.settled_on_simulator("abc") && !made.settled_on_simulator("def"));

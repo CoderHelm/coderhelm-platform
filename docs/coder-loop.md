@@ -188,6 +188,71 @@ The causes were in the loop, not only in prompt wording:
    with the pull request's own frames and a link to the session's video on
    Expo.
 
+   **A browser's UI proof** (`common::ui_proof`, `passes::ui_proof`, the
+   driver `services/worker/ui_proof/driver.mjs`). The model writes each
+   criterion's steps from the code and the change. A criterion it can't write
+   steps for isn't checked, and its reason is shown; no check is made up from
+   the plan's words, and a scenario that looks for them on the page is taken
+   out. Each page of an app started in the sandbox is opened once, unrecorded
+   and for up to 90 seconds, before anything is filmed or timed, and so are
+   the pages behind its links where their address can be read. A check that
+   misses while the app's own server still owes the page an answer waits for
+   it once, inside its own share of the proof's time; a press is never made
+   twice, and waits for the scripts the page is still getting. A film isn't
+   waited for. An answer a script asked for that began and went quiet is, once;
+   after that it counts as one the page keeps open. The page itself and its
+   scripts never do. A request that is never answered at all can't be told from
+   a page still being built, so a check that misses beside it couldn't be made.
+   The driver records which hosts a page asked and never heard from, sockets
+   and event streams included: a check that doesn't pass on such a page is "couldn't check" with those hosts
+   named, never "failed". The sandbox's proxy marks its own refusals
+   (`X-CoderHelm-Egress`), since a browser shows one of a plain http request
+   like any site's answer. A video starts with the first picture that has something on it,
+   and a blank one or one under 2 seconds isn't kept; the proof says why.
+
+   "Failed" takes evidence (`ui_proof::verdict::Failure`, which nothing else
+   can build): the page opened, every host it draws with was reached, the
+   app's own server had answered, and what the check looks for is in the code
+   of the side it ran on or on the page. A text that isn't near the change is
+   looked for in the whole repository at the commit (`ui_proof::code`), only
+   where code puts text on a page. An error of the app's own server (500 and
+   up) counts against the change only when the base answered the same request
+   at the same step well, so one on an address only the change asks is
+   "couldn't be checked", and so is a check for a text the app puts together
+   while it runs, which no code holds. Without all of it the
+   criterion "couldn't be checked", and says what was missing. What a proof
+   may cause is decided in one place, `ui_proof::decision::Decision`: the
+   coder's round, the description, and whether the check holds the merge. The
+   results can't be read outside `common::ui_proof`, and a test names any
+   source that reads the run's record of a proof without being on its list.
+   CI runs the whole proof in a headless browser on a made-up shop for every
+   change to it ("UI proof in a real browser", part of "Rust (workspace)").
+
+   A video a person asks for where the setting is off is theirs alone
+   (`State::alone`; the watch's `Act::ShowVideo`): its result goes in its own block of
+   the description and on its neutral check, and no coding round, ready
+   decision or rebuilt description follows from it. With the setting on, what
+   fails goes to the coder. When nothing can be checked, a person who asked
+   still gets a look (`State::look`): the changed page opened on both sides
+   and slowly scrolled to where they differ, with no result claimed. A page
+   that asks to sign in is never in it. One rule (`asksToSignIn` in the
+   driver) tells such a page, for a scenario and for a look: where the page
+   went against where it was asked to go, what it was answered with, and
+   whether its form is the sign-in itself. A page of the app with a password
+   field of its own (a checkout, a registration, a changed password) isn't
+   one, nor is a page where an earlier check of the scenario passed while the
+   same form was on it. Unsure, the check couldn't be made and the look isn't
+   kept. A scenario that comes to such a page, if only on its way to another,
+   keeps no picture, video or trace of it; one whose own address it was
+   written to open is the page under test. A closed shadow root written
+   in a page's HTML can't be reached from outside, so what is private in it
+   isn't painted over; an email address in a picture of it is still found by
+   the OCR. A video that is
+   missing says why (`Leg::no_video`). What is private is painted over before
+   every picture, and only media the results name leave the sandbox. The
+   setting is read again when the proof is there; turned off, what was made
+   before stays as it is and nothing is made again.
+
    **Two ways, end to end.** Before the pull request is called done, once
    its preview is up and its own end-to-end checks passed, the pull request
    watch runs each criterion's test (the one the criteria map names, else a

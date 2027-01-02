@@ -15,13 +15,16 @@ use serde_json::Value;
 
 use super::redact::{self, Patterns};
 use super::scenario::Scenario;
-use super::{media, Assertion, Budget, CriterionProof, How, Leg, Side, BUDGET};
+use super::{media, Assertion, Budget, CriterionProof, How, Leg, Proofs, Side, BUDGET};
 
 /// Characters of one media part the driver writes (each part is one file the
 /// sandbox brings back, at most 5 MB).
 pub const PART_CHARS: usize = 4_800_000;
 /// How long the app started in the sandbox gets to print its address.
 pub const READY_MS: u64 = 180_000;
+/// How long a page of that app gets to open the first time, unrecorded: a
+/// development server builds it then.
+pub const WARM_MS: u64 = 90_000;
 
 /// How the app is started in the sandbox for one side.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +56,13 @@ pub struct DriverSide {
     pub local: Option<Local>,
 }
 
+/// The page opened and filmed when a person asked for a video and no
+/// criterion could be checked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Look {
+    pub page: String,
+}
+
 /// `config.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Config {
@@ -72,6 +82,11 @@ pub struct Config {
     /// in the one-time secret.
     pub sign_in: Option<crate::preview_access::SignIn>,
     pub ready_ms: u64,
+    pub warm_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub look: Option<Look>,
+    /// What this proof's media names start with ([`media::take`]).
+    pub take: String,
     pub part_chars: usize,
     /// The base branch, for the driver's own lines ("on `main`").
     pub base_ref: String,
@@ -98,6 +113,9 @@ impl Config {
             access_kind: access.as_str().to_string(),
             sign_in: None,
             ready_ms: READY_MS,
+            warm_ms: WARM_MS,
+            look: None,
+            take: media::take(1),
             part_chars: PART_CHARS,
             base_ref: String::new(),
         }
@@ -130,6 +148,8 @@ pub fn secret_bundle(
 pub struct Results {
     /// Each scenario's head and base, in the config's order.
     pub legs: Vec<(Leg, Leg)>,
+    /// The look at the page, when one was made ([`Look`]).
+    pub look: Option<CriterionProof>,
     pub head: Side,
     pub base: Side,
     pub cut: Vec<String>,
@@ -158,9 +178,13 @@ fn leg_of(v: &Value) -> Leg {
         };
     }
     let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
-    Leg {
+    let mut leg = Leg {
         ran: v["ran"].as_bool().unwrap_or(false),
         skipped: v["skipped"].as_bool().unwrap_or(false),
+        opened: v["opened"].as_bool().unwrap_or(false),
+        unreached: strings(&v["unreached"]),
+        waiting: strings(&v["waiting"]),
+        broke: serde_json::from_value(v["broke"].clone()).unwrap_or_default(),
         why: crate::truncate_str(&s("why"), 300).to_string(),
         assertions: v["assertions"]
             .as_array()
@@ -177,6 +201,7 @@ fn leg_of(v: &Value) -> Leg {
                     phone: t("phone"),
                     phone_full: t("phone_full"),
                     phone_passed: a["phone_passed"].as_bool(),
+                    held: serde_json::from_value(a["held"].clone()).unwrap_or_default(),
                     dropped: t("dropped"),
                     film_from: a["film_from"].as_f64().unwrap_or(0.0) as f32,
                     film_at: a["film_at"].as_f64().unwrap_or(0.0) as f32,
@@ -186,12 +211,15 @@ fn leg_of(v: &Value) -> Leg {
             .collect(),
         video: s("video"),
         film_secs: v["film_secs"].as_f64().unwrap_or(0.0) as f32,
+        no_video: crate::truncate_str(&s("no_video"), 300).to_string(),
         gif: s("gif"),
         trace: s("trace"),
         console_errors: strings(&v["console_errors"]),
         failed_requests: strings(&v["failed_requests"]),
         secs: v["secs"].as_f64().unwrap_or(0.0) as f32,
-    }
+    };
+    super::verdict::only_proven(&mut leg);
+    leg
 }
 
 fn side_of(v: &Value, given: &DriverSide) -> Side {
@@ -230,6 +258,15 @@ pub fn read(results: &Value, cfg: &Config) -> Results {
         } else {
             r.base = side;
         }
+    }
+    let look = &results["look"];
+    if let Some(l) = cfg.look.as_ref().filter(|_| look.is_object()) {
+        r.look = Some(CriterionProof {
+            page: l.page.clone(),
+            head: leg_of(&look["sides"]["head"]),
+            base: leg_of(&look["sides"]["base"]),
+            ..Default::default()
+        });
     }
     let got: Vec<&Value> = results["scenarios"]
         .as_array()
@@ -270,11 +307,7 @@ fn told(leg: &Leg, s: &Scenario) -> Leg {
 
 /// The criteria's proofs from the scenarios and what the driver gave back;
 /// `none` holds the criteria with no scenario and why.
-pub fn proofs(
-    scenarios: &[Scenario],
-    r: &Results,
-    none: &[(String, String, String)],
-) -> Vec<CriterionProof> {
+pub fn proofs(scenarios: &[Scenario], r: &Results, none: &[(String, String, String)]) -> Proofs {
     let mut out: Vec<CriterionProof> = scenarios
         .iter()
         .zip(r.legs.iter())
@@ -289,17 +322,19 @@ pub fn proofs(
         .collect();
     for (criterion, page, why) in none {
         out.push(CriterionProof {
-            criterion: criterion.clone(),
+            criterion: super::plain(criterion).to_string(),
             page: page.clone(),
             why: why.clone(),
             ..Default::default()
         });
     }
-    out
+    Proofs(out)
 }
 
 /// Every media path the legs name, in order, once.
-pub fn media_paths(criteria: &[CriterionProof]) -> Vec<String> {
+pub(super) fn media_paths<'a>(
+    criteria: impl IntoIterator<Item = &'a CriterionProof>,
+) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut add = |p: &str| {
         if !p.is_empty() && !out.iter().any(|x| x == p) {
@@ -323,7 +358,10 @@ pub fn media_paths(criteria: &[CriterionProof]) -> Vec<String> {
 }
 
 /// Clears each medium that wasn't kept, or whose name isn't one.
-pub fn only_kept(criteria: &mut [CriterionProof], kept: &dyn Fn(&str) -> bool) {
+pub(super) fn only_kept<'a>(
+    criteria: impl IntoIterator<Item = &'a mut CriterionProof>,
+    kept: &dyn Fn(&str) -> bool,
+) {
     let see = |p: &mut String| {
         if !p.is_empty() && !(media::name_ok(p) && kept(p)) {
             p.clear();
@@ -338,7 +376,11 @@ pub fn only_kept(criteria: &mut [CriterionProof], kept: &dyn Fn(&str) -> bool) {
                 see(&mut a.phone_full);
             }
             see(&mut leg.trace);
+            let filmed = !leg.video.is_empty();
             see(&mut leg.video);
+            if filmed && leg.video.is_empty() {
+                leg.no_video = "its file couldn't be kept".into();
+            }
             see(&mut leg.gif);
             if leg.video.is_empty() {
                 leg.film_secs = 0.0;
@@ -353,7 +395,7 @@ pub fn only_kept(criteria: &mut [CriterionProof], kept: &dyn Fn(&str) -> bool) {
 
 /// Replaces each media path of a simulator's proof with its address on the
 /// repository (`url_of`); a path with no address (not kept) is cleared.
-pub fn link(criteria: &mut [CriterionProof], url_of: &dyn Fn(&str) -> Option<String>) {
+pub(super) fn link(criteria: &mut [CriterionProof], url_of: &dyn Fn(&str) -> Option<String>) {
     let swap = |p: &mut String| {
         if !p.is_empty() {
             *p = url_of(p).unwrap_or_default();

@@ -25,7 +25,7 @@ import { readFileSync, writeFileSync, mkdirSync, rmSync, existsSync } from 'node
 import { spawn, spawnSync } from 'node:child_process';
 import { inflateSync } from 'node:zlib';
 import { join, dirname } from 'node:path';
-import { hitsIn, scrub, parts, sideWords, makeOcr } from './driver.mjs';
+import { hitsIn, scrub, sideWords, makeOcr, heldBy, handOut, UNREAL } from './driver.mjs';
 
 const now = () => Date.now();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -439,7 +439,7 @@ async function frame(env, rel, what) {
   return { rel: '', dropped: hit };
 }
 
-async function runLeg(env, sc, side, i, link, end) {
+async function runLeg(env, sc, side, i, link, end, head) {
   const { cfg } = env;
   const t0 = now();
   const leg = { ran: true, why: '', assertions: [], video: '', gif: '', trace: '', console_errors: [], failed_requests: [], secs: 0 };
@@ -457,16 +457,20 @@ async function runLeg(env, sc, side, i, link, end) {
     const timeout = Math.max(1000, Math.min(cfg.budget.step_ms, end - now()));
     let err = '';
     try {
+      if (s.do === 'goto') leg.opened = false;
       if (s.do === 'goto') await openApp(env, link, Math.max(1000, Math.min(60_000, end - now())));
       else await act(env, s, timeout);
+      if (s.do === 'goto') leg.opened = true;
     } catch (e) { err = scrub(String(e.message || e), env.held, cfg.patterns); }
     if (isAssert) {
       const n = leg.assertions.length;
       const f = await frame(env, `s${i}/${side}/a${n}.png`, `"${s.says}" on ${sideWords(cfg, side)}`);
       // What nobody could see isn't shown, whatever the elements say.
-      const passed = f.blank ? null : !err;
+      const held = heldBy(sc, n, s, 0, !err, side === 'base' ? head || [] : null);
+      const passed = f.blank || (err && !held) ? null : !err;
       if (f.blank) err = f.dropped;
-      leg.assertions.push({ says: s.says, passed, error: err, desktop: f.rel, dropped: f.dropped });
+      else if (err && !held) err = UNREAL;
+      leg.assertions.push({ says: s.says, held, passed, error: err, desktop: f.rel, dropped: f.dropped });
       if (err) stopped = 'an earlier check failed';
     } else if (err) {
       // The way to the check broke, which says nothing on the check itself.
@@ -621,7 +625,7 @@ export async function main() {
         for (const [i, sc] of cfg.scenarios.entries()) {
           results.scenarios[i].sides[side] = now() >= end
             ? { ran: false, why: 'the simulator minutes ran out before it', assertions: [] }
-            : await runLeg(env, sc, side, i, link, end);
+            : await runLeg(env, sc, side, i, link, end, (results.scenarios[i].sides.head || {}).assertions);
         }
       }
     }
@@ -633,10 +637,7 @@ export async function main() {
   results.secs = (now() - t0) / 1000;
   results.session = env.session;
   writeFileSync(join(out, 'results.json'), JSON.stringify(results));
-  const tar = spawnSync('tar', ['czf', '-', '-C', media, '.'], { maxBuffer: 512 * 1024 * 1024 });
-  if (tar.status === 0) {
-    parts(tar.stdout.toString('base64'), cfg.part_chars).forEach((p, i) => writeFileSync(join(out, `media.b64.${String(i).padStart(3, '0')}`), p));
-  }
+  handOut(media, results, cfg.part_chars, out);
 }
 
 if (process.argv[1] && existsSync(process.argv[1]) && import.meta.url === new URL(`file://${process.argv[1]}`).href) {

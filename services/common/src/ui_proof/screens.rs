@@ -131,6 +131,20 @@ pub fn reach_of(graph: Option<&Value>, repo: &str, files: &[(String, String, Str
     }
 }
 
+/// The page to open for a look at the change: one the change touches and a
+/// criterion names, else the first it touches, else a criterion's. Only an
+/// address that can be opened as it is (`/orders/[id]` can't).
+pub fn look_page(touched: &[String], named: &[String]) -> Option<String> {
+    let opens = |p: &&String| p.starts_with('/') && !p.contains(['[', ':', '*', '{', '$']);
+    touched
+        .iter()
+        .filter(|p| named.contains(p))
+        .chain(touched)
+        .chain(named)
+        .find(opens)
+        .cloned()
+}
+
 /// The site paths to prove on: the screens' addresses first, then the
 /// pages the preview reads from the changed files.
 pub fn pages(reach: &Reach, routes: &[String]) -> Vec<String> {

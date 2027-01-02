@@ -269,6 +269,8 @@
   "access_kind": "header",
   "sign_in": null,
   "ready_ms": 180000,
+  "warm_ms": 90000,
+  "take": "m1-",
   "part_chars": 4800000,
   "base_ref": ""
 }

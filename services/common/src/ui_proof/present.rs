@@ -18,6 +18,7 @@
 
 use serde_json::{json, Value};
 
+use super::decision::{self, Decision, Merge, Setting};
 use super::{listed, CriterionProof, State, Verdict, Wait, CHECK_NAME, HEADING};
 
 fn short(sha: &str) -> &str {
@@ -45,6 +46,7 @@ const COMMENT_FRAMES: usize = 3;
 /// The pull request's own decisive frames on one line, for a comment.
 pub fn comment_frames(st: &State) -> String {
     st.criteria
+        .0
         .iter()
         .map(|c| img(c.head.decisive("desktop"), "This pull request", 260))
         .filter(|i| !i.is_empty())
@@ -54,8 +56,9 @@ pub fn comment_frames(st: &State) -> String {
 }
 
 /// The verdict in a few words, from the change's side.
-pub fn verdict_words(v: &Verdict, base_ref: &str) -> String {
-    let base = base_words(base_ref);
+pub fn verdict_words(v: &Verdict, st: &State) -> String {
+    let base = base_words(&st.base_ref);
+    let off = decision::setting(st) == Setting::Off;
     match v {
         Verdict::Shown => format!("Works now: broken on {base}, works on this pull request."),
         Verdict::AlreadyTrue => {
@@ -63,8 +66,14 @@ pub fn verdict_words(v: &Verdict, base_ref: &str) -> String {
         }
         Verdict::Works => "Works on this pull request.".to_string(),
         Verdict::HeadOnly(_) => format!("Works on this pull request; {base} couldn't be checked."),
+        Verdict::Fails(w) if off => {
+            format!("Didn't work on this pull request: {}.", w.words())
+        }
         Verdict::Fails(w) => {
-            format!("Still broken on this pull request: {w}. CoderHelm is fixing it.")
+            format!(
+                "Still broken on this pull request: {}. CoderHelm is fixing it.",
+                w.words()
+            )
         }
         Verdict::Unverified(w) => format!("Couldn't check: {w}."),
     }
@@ -97,6 +106,9 @@ fn subject(k: usize, of: usize) -> (String, bool) {
 /// What the proof came to, in plain words: "2 of 3 checked: both work on
 /// this pull request and were broken on `main`. 1 couldn't be checked."
 pub fn tally(st: &State) -> String {
+    if let Some(l) = st.looked() {
+        return format!("A look at `{}`: nothing could be checked.", l.page);
+    }
     let v = st.verdicts();
     let n = v.len();
     let count = |f: &dyn Fn(&Verdict) -> bool| v.iter().filter(|(_, x)| f(x)).count();
@@ -150,8 +162,12 @@ pub fn tally(st: &State) -> String {
     });
     part(fails, &|s, p| {
         format!(
-            "{s} {} still broken on this pull request",
-            if p { "are" } else { "is" }
+            "{s} {}",
+            match (decision::setting(st) == Setting::Off, p) {
+                (true, _) => "didn't work on this pull request",
+                (_, true) => "are still broken on this pull request",
+                _ => "is still broken on this pull request",
+            }
         )
     });
     out.push_str(&format!("{checked} of {n} checked: {}.", parts.join("; ")));
@@ -163,9 +179,15 @@ pub fn tally(st: &State) -> String {
 
 fn sides_line(st: &State) -> String {
     let head = st.head_side.label();
+    // Nothing was checked in a look: it was opened.
+    let done = if st.looked().is_some() {
+        "Opened"
+    } else {
+        "Checked"
+    };
     if st.after_only() {
         return format!(
-            "Checked on `{}`: this pull request on {head}.",
+            "{done} on `{}`: this pull request on {head}.",
             short(&st.head)
         );
     }
@@ -183,7 +205,7 @@ fn sides_line(st: &State) -> String {
         "the base branch not reached".to_string()
     };
     format!(
-        "Checked on `{}`{}: this pull request on {head}, {base}.",
+        "{done} on `{}`{}: this pull request on {head}, {base}.",
         short(st.media_head()),
         if st.media_head() == st.head {
             String::new()
@@ -206,8 +228,11 @@ fn length(secs: f32) -> String {
 
 /// The link to the videos on the run page, one line; "" when none was kept.
 fn film_line(st: &State, run_url: &str) -> String {
-    let films = st.films();
-    let (Some((_, head, base)), Some(url)) = (films.first(), https(run_url)) else {
+    let films = match st.looked() {
+        Some(l) => vec![(l, l.head.film_secs, l.base.film_secs)],
+        None => st.films(),
+    };
+    let (Some((c, head, base)), Some(url)) = (films.first(), https(run_url)) else {
         return String::new();
     };
     let what = match (films.len(), *head > 0.0, *base > 0.0) {
@@ -220,7 +245,29 @@ fn film_line(st: &State, run_url: &str) -> String {
         (1, false, _) => format!("Watch it before the change ({})", length(*base)),
         _ => format!("Watch the {} videos", films.len()),
     };
-    format!("**[{what}]({url}#ui-proof)**. It opens in CoderHelm, for people who can see this run.")
+    // One side alone says why the other has none.
+    let missing = match (*head > 0.0, *base > 0.0) {
+        (true, false) => ("before the change", &c.base.no_video),
+        (false, true) => ("of this pull request", &c.head.no_video),
+        _ => ("", &c.head.no_video),
+    };
+    let missing = match missing {
+        (side, why) if films.len() == 1 && !side.is_empty() && !why.is_empty() => format!(
+            " There is no video {side}: {}.",
+            crate::pr_body::one_line(why).trim_end_matches('.')
+        ),
+        _ => String::new(),
+    };
+    format!("**[{what}]({url}#ui-proof)**. It opens in CoderHelm, for people who can see this run.{missing}")
+}
+
+/// What a look at the page is, in the block and the check: never a word on
+/// whether the change works.
+fn look_line(l: &CriterionProof) -> String {
+    format!(
+        "CoderHelm opened `{}` and scrolled to what changed. Nothing could be checked, so this is only a look at the page: it doesn't say whether the change works.",
+        l.page
+    )
 }
 
 /// The decisive assertion of a leg: its first failure, else its last.
@@ -279,7 +326,7 @@ fn criterion_frames(i: usize, c: &CriterionProof, st: &State) -> String {
         "\n**{}. {}** {}",
         i + 1,
         c.criterion.trim().trim_end_matches('.'),
-        verdict_words(&c.verdict(), &st.base_ref)
+        verdict_words(&c.verdict(), st)
     );
     if c.head.ran || c.base.ran {
         let base = format!(
@@ -319,7 +366,7 @@ fn criterion_checks(i: usize, c: &CriterionProof, st: &State) -> String {
         "{}. **{}.** {}",
         i + 1,
         c.criterion.trim().trim_end_matches('.'),
-        verdict_words(&c.verdict(), &st.base_ref)
+        verdict_words(&c.verdict(), st)
     );
     if c.head.ran {
         for a in &c.head.assertions {
@@ -353,7 +400,9 @@ pub fn block(st: &State, run_url: &str) -> Option<String> {
         return Some(format!("{HEADING}\n\nNothing was made: {}.", st.limit));
     }
     let mut out = format!("{HEADING}\n\n{}", sides_line(st));
-    if !st.criteria.is_empty() {
+    if let Some(l) = st.looked() {
+        out.push_str(&format!("\n\n{}", look_line(l)));
+    } else if !st.criteria.is_empty() {
         out.push_str(&format!(" {}", tally(st)));
     }
     let film = film_line(st, run_url);
@@ -364,10 +413,16 @@ pub fn block(st: &State, run_url: &str) -> Option<String> {
             " The pictures are on the [run page]({u}#ui-proof)."
         ));
     }
-    if !st.criteria.is_empty() && !st.on_simulator() {
+    // Under a look, what couldn't be checked is the list below alone.
+    let listed = if st.looked().is_some() {
+        &[]
+    } else {
+        st.criteria.0.as_slice()
+    };
+    if !listed.is_empty() && !st.on_simulator() {
         out.push('\n');
     }
-    for (i, c) in st.criteria.iter().enumerate() {
+    for (i, c) in listed.iter().enumerate() {
         out.push_str(&format!("\n{}", criterion_block(i, c, st)));
     }
     let open = st.unverified();
@@ -400,20 +455,10 @@ fn upper_first(s: &str) -> String {
 /// on the head, or the change touches no screen. Waiting, stopped by a
 /// limit or not run, it holds the merge.
 pub fn conclusion(st: &State) -> &'static str {
-    if !st.required || st.off {
-        return "neutral";
-    }
-    if st.recording || !st.limit.is_empty() {
-        return "failure";
-    }
-    if st.no_screen() {
-        return "success";
-    }
-    let v = st.verdicts();
-    if !v.is_empty() && v.iter().all(|(_, v)| v.passes()) {
-        "success"
-    } else {
-        "failure"
+    match Decision::of(st).merge() {
+        Merge::Free => "neutral",
+        Merge::Passes => "success",
+        Merge::Holds => "failure",
     }
 }
 
@@ -453,7 +498,7 @@ pub fn title(st: &State) -> String {
                 _ => None,
             })
         });
-    if st.criteria.is_empty() || (st.required && !st.criteria.iter().any(|c| c.head.ran)) {
+    if st.criteria.is_empty() || (st.required && !st.criteria.0.iter().any(|c| c.head.ran)) {
         return why.map_or("Nothing could be checked".into(), |w| because(&w));
     }
     // A check's title is plain text: no code marks.
@@ -488,12 +533,15 @@ pub fn summary(st: &State, run_url: &str) -> String {
     } else {
         out.push_str(&sides_line(st));
         out.push_str("\n\n");
-        for (i, c) in st.criteria.iter().enumerate() {
+        if let Some(l) = st.looked() {
+            out.push_str(&format!("{}\n\n", look_line(l)));
+        }
+        for (i, c) in st.criteria.0.iter().enumerate() {
             out.push_str(&format!(
                 "{}. {}. {}\n",
                 i + 1,
                 c.criterion.trim().trim_end_matches('.'),
-                verdict_words(&c.verdict(), &st.base_ref)
+                verdict_words(&c.verdict(), st)
             ));
         }
     }
@@ -513,7 +561,9 @@ pub fn summary(st: &State, run_url: &str) -> String {
         }
     }
     out.push_str(&held);
-    if !st.required {
+    if decision::setting(st) == Setting::Off {
+        out.push_str("\n\nSomeone asked for this on this pull request alone. It shows what CoderHelm found, and nothing else follows from it.");
+    } else if !st.required {
         out.push_str("\n\nThis check doesn't block merging. It fails only for a repository that turns on **UI proof required** (Settings, Repositories, Preview access).");
     }
     if let Some(u) = https(run_url) {
@@ -535,6 +585,7 @@ fn way_on(st: &State, run_url: &str) -> String {
     if conclusion(st) != "failure" {
         return String::new();
     }
+    let to_fix = !Decision::of(st).coder().is_empty();
     // No run follows a person's own pull request.
     let person = st.app && https(run_url).is_none();
     let next = if !st.limit.is_empty() {
@@ -543,9 +594,9 @@ fn way_on(st: &State, run_url: &str) -> String {
         } else {
             ""
         }
-    } else if !st.failing().is_empty() && person {
+    } else if to_fix && person {
         "A new commit is checked again while the label is on."
-    } else if !st.failing().is_empty() {
+    } else if to_fix {
         "CoderHelm fixes what is still broken, and checks the commit it pushes."
     } else if st.label_missing() {
         "The proof starts when the label is added."
@@ -713,18 +764,62 @@ pub fn wait_body(w: &Wait, run_url: &str) -> Value {
     b
 }
 
-/// What goes back to the coder: each criterion failing on the head, with
-/// the assertion, its error, what the page's console said and the steps
-/// that led there.
-pub fn coder_items(st: &State) -> Vec<String> {
+/// `body` with the "UI proof" block replaced by `block` ("" takes it out),
+/// or added under the pull request's checks when it has none. Nothing else
+/// in it changes.
+pub fn with_block(body: &str, block: &str) -> String {
+    let lines: Vec<&str> = body.lines().collect();
+    let ends = |l: &str| {
+        let t = l.trim_start();
+        ["# ", "## ", "### ", "<!--", "<details", "</details", "---"]
+            .iter()
+            .any(|m| t.starts_with(m))
+    };
+    let section = |from: usize| {
+        lines[from + 1..]
+            .iter()
+            .position(|l| ends(l))
+            .map_or(lines.len(), |n| from + 1 + n)
+    };
+    let at = |heading: &str| lines.iter().position(|l| l.trim_end() == heading);
+    let (from, to) = match (at(HEADING), at("### Verification")) {
+        (Some(i), _) => (i, section(i)),
+        (None, _) if block.trim().is_empty() => return body.to_string(),
+        (None, Some(v)) => (section(v), section(v)),
+        // No such section: before CoderHelm's own hidden lines at the end.
+        (None, None) => {
+            let end = lines
+                .iter()
+                .rposition(|l| !l.trim().is_empty() && !l.trim_start().starts_with("<!--"))
+                .map_or(0, |i| i + 1);
+            (end, end)
+        }
+    };
+    [
+        lines[..from].join("\n").trim_end(),
+        block.trim(),
+        lines[to..].join("\n").trim_start_matches('\n'),
+    ]
+    .into_iter()
+    .filter(|p| !p.trim().is_empty())
+    .collect::<Vec<_>>()
+    .join("\n\n")
+}
+
+/// What goes back to the coder when [`Decision`] says so: each criterion
+/// failing on the head, with the assertion, its error, what the page's
+/// console said and the steps that led there.
+pub(super) fn coder_lines(st: &State) -> Vec<String> {
     st.criteria
+        .0
         .iter()
         .filter_map(|c| match c.verdict() {
             Verdict::Fails(w) => {
                 let mut line = format!(
-                    "UI proof on {}: \"{}\" {w}",
+                    "UI proof on {}: \"{}\" {}",
                     st.head_side.label(),
-                    c.criterion.trim().trim_end_matches('.')
+                    c.criterion.trim().trim_end_matches('.'),
+                    w.words()
                 );
                 // Only a simulator's are addresses the coder can open.
                 let frames: Vec<&str> = [c.head.decisive("desktop"), c.head.decisive("phone")]

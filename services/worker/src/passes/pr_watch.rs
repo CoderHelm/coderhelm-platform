@@ -33,6 +33,7 @@ use std::collections::HashMap;
 
 use aws_sdk_dynamodb::types::AttributeValue;
 use common::merge_standing::{self, Standing};
+use common::ui_proof::Decision;
 use tracing::{info, warn};
 
 use super::{attr_n, attr_s};
@@ -94,6 +95,10 @@ pub struct Seen {
     /// never kept in the probe.
     #[serde(skip)]
     pub preview_due: bool,
+    /// Nothing is due but a video a person asked for where the repository
+    /// has UI proof off: theirs alone ([`Act::ShowVideo`]).
+    #[serde(skip)]
+    pub video_alone: bool,
 }
 
 /// What the last look read from GitHub, kept on the run (`watch_probe`):
@@ -207,6 +212,11 @@ pub enum Act {
     /// covers the change is closed by CoderHelm, also on pull requests
     /// whose run finished before this existed.
     Preview,
+    /// Make the video a person asked for where the repository has UI proof
+    /// off, and show it. Nothing else is done on the way or follows: no
+    /// description is built again, no test of the criteria is started, and
+    /// the run isn't put back to work.
+    ShowVideo,
     /// Run the proof the run's own review asks for and its sandbox
     /// couldn't reach, along its routes (`proof_routes::advance`), and hand
     /// the result to the review of the head ([`proof_due`]).
@@ -227,6 +237,8 @@ impl Act {
             // Done on every look until the head's preview is settled; each
             // step of it is idempotent per head (`preview_state`).
             Act::Preview => None,
+            // The ask is claimed when its proof is (`ui_proof::CLAIM_RULE`).
+            Act::ShowVideo => None,
             // Each step is kept on the run's plan for the head
             // (`proof_routes`), which ends once its result is handed over.
             Act::ProveOwed => None,
@@ -313,7 +325,11 @@ pub fn decide(status: &str, seen: &Seen, marks: &Marks) -> Act {
 pub fn decide_all(status: &str, seen: &Seen, marks: &Marks) -> Act {
     match decide(status, seen, marks) {
         Act::Nothing if watched(status) && seen.open && !seen.merged && seen.preview_due => {
-            Act::Preview
+            if seen.video_alone {
+                Act::ShowVideo
+            } else {
+                Act::Preview
+            }
         }
         a => a,
     }
@@ -368,7 +384,8 @@ pub fn ui_proof_rests(wait: &str, head: &str, fresh: bool, now: i64, says: bool)
 /// The act left once the preview was looked at: a look for the UI proof
 /// alone that moved nothing was no act, and nothing waits behind it.
 pub fn after_preview(act: Act, performed: Performed, preview_due: bool) -> Act {
-    if act == Act::Preview && performed == Performed::NotStarted && !preview_due {
+    let looked = act == Act::ShowVideo || (act == Act::Preview && !preview_due);
+    if looked && performed == Performed::NotStarted {
         return Act::Nothing;
     }
     act
@@ -940,13 +957,17 @@ async fn perform(
     seen: &Seen,
     act: &Act,
 ) -> Performed {
+    // One person's: the pull request is left as it is, its description too.
+    if *act == Act::ShowVideo {
+        return show_video(state, github, c).await;
+    }
     // Whatever the watch does next rests on a description of this head.
     super::description::reconcile_run(
         state, github, &c.team_id, &c.run_id, &c.owner, &c.repo, c.pr,
     )
     .await;
     match act {
-        Act::Nothing => Performed::Settled,
+        Act::Nothing | Act::ShowVideo => Performed::Settled,
         Act::Preview => preview(state, github, c).await,
         Act::ProveOwed => prove_owed(state, github, c, seen).await,
         Act::ResolveConflict => super::resume::start_conflict_round(
@@ -1071,6 +1092,80 @@ static CAPTURING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// Runs at most one UI proof per process at a time, for the same reason.
 static UI_PROVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Makes the video one person asked for and puts its block in the
+/// description and its result on its check: nothing else, whatever it found.
+/// The preview is read as it is kept; it isn't moved on for it.
+async fn show_video(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> Performed {
+    let (Ok(pr), Some(pv)) = (
+        github.get_pull_request(&c.owner, &c.repo, c.pr).await,
+        common::preview::State::from_json(&c.preview),
+    ) else {
+        return Performed::NotStarted;
+    };
+    if pr["head"]["sha"].as_str() != Some(pv.head.as_str())
+        || UI_PROVING.swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        return Performed::NotStarted;
+    }
+    let p = super::preview::Pr {
+        team_id: &c.team_id,
+        run_id: &c.run_id,
+        owner: &c.owner,
+        repo: &c.repo,
+        number: c.pr,
+    };
+    let made = super::ui_proof::prove(state, github, p, &pv, &pr).await;
+    UI_PROVING.store(false, std::sync::atomic::Ordering::SeqCst);
+    let (Some(ui), true) = (made.st, made.fresh) else {
+        return Performed::NotStarted;
+    };
+    follow_proof(state, github, c, &ui).await;
+    Performed::Settled
+}
+
+/// Does what a proof made now leads to, as [`Decision`] says: its block or
+/// the description built again, its check, and what fails to the coder.
+/// Whether the description was built again.
+async fn follow_proof(
+    state: &WorkerState,
+    github: &GitHubClient,
+    c: &Candidate,
+    ui: &common::ui_proof::State,
+) -> bool {
+    use common::ui_proof::decision::Description;
+    let p = super::preview::Pr {
+        team_id: &c.team_id,
+        run_id: &c.run_id,
+        owner: &c.owner,
+        repo: &c.repo,
+        number: c.pr,
+    };
+    let follows = Decision::of(ui);
+    let rebuilt = match follows.description() {
+        Description::OwnBlock => {
+            super::ui_proof::show(state, github, &p, ui).await;
+            false
+        }
+        Description::Rebuilt => {
+            super::description::rebuild_run(
+                state, github, &c.team_id, &c.run_id, &c.owner, &c.repo, c.pr,
+            )
+            .await;
+            true
+        }
+    };
+    super::ui_proof::say_kept(state, github, &p, &ui.head).await;
+    let items = follows.coder();
+    if !items.is_empty() {
+        let queued = super::resume::queue_own_review_round(
+            state, github, &c.team_id, &c.run_id, &ui.head, items,
+        )
+        .await;
+        info!(run_id = %c.run_id, pr = c.pr, items = items.len(), queued = ?matches!(queued, super::resume::OwnRound::Fixing), "PR watch: the UI proof sent work back to the coder");
+    }
+    rebuilt
+}
+
 /// Moves the head's preview on: starts its checks, reads them, captures
 /// the pages once it is up. When what the description or the ready
 /// decision reads changed, the description is rebuilt and the ready
@@ -1091,6 +1186,8 @@ async fn preview(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> P
         return Performed::NotStarted;
     };
     let mut proved = false;
+    // A proof that is its asker's alone was shown: nothing else follows.
+    let mut shown = false;
     if matches!(
         st.stage,
         common::preview::Stage::Ready | common::preview::Stage::Checked
@@ -1135,19 +1232,10 @@ async fn preview(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> P
         let made = super::ui_proof::prove(state, github, p, &st, &pr).await;
         UI_PROVING.store(false, std::sync::atomic::Ordering::SeqCst);
         if let (Some(ui), true) = (made.st, made.fresh) {
-            proved = true;
-            super::description::rebuild_run(
-                state, github, &c.team_id, &c.run_id, &c.owner, &c.repo, c.pr,
-            )
-            .await;
-            super::ui_proof::say_kept(state, github, &p, &ui.head).await;
-            let items = common::ui_proof::present::coder_items(&ui);
-            if !items.is_empty() {
-                let queued = super::resume::queue_own_review_round(
-                    state, github, &c.team_id, &c.run_id, &ui.head, &items,
-                )
-                .await;
-                info!(run_id = %c.run_id, pr = c.pr, items = items.len(), queued = ?matches!(queued, super::resume::OwnRound::Fixing), "PR watch: the UI proof sent work back to the coder");
+            if follow_proof(state, github, c, &ui).await {
+                proved = true;
+            } else {
+                shown = true;
             }
         }
     }
@@ -1173,7 +1261,7 @@ async fn preview(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> P
         )
         .await;
     }
-    if moved {
+    if moved || shown {
         Performed::Settled
     } else {
         Performed::NotStarted
@@ -1550,6 +1638,7 @@ pub async fn look(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> 
             ui_proof = now;
         }
     }
+    seen.video_alone = !preview_itself && c.video_asked && ui_setting.is_some_and(|set| !set.on);
     seen.preview_due = preview_itself
         || ui_setting.is_some_and(|set| {
             let stands = common::ui_proof::State::from_json(&ui_proof)
@@ -1572,7 +1661,7 @@ pub async fn look(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> 
         .unwrap_or_else(|| decide_all(&c.status, &seen, &c.marks));
     let mut performed = Performed::NotStarted;
     let mut stands_now = false;
-    if act == Act::Preview {
+    if matches!(act, Act::Preview | Act::ShowVideo) {
         performed = perform(state, github, c, &seen, &act).await;
         act = after_preview(act, performed, preview_itself);
     }
@@ -1581,7 +1670,7 @@ pub async fn look(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> 
     if act == Act::Nothing && proof_due(&c.status, &seen, &c.marks, &c.owed_proofs, &c.proof_plan) {
         act = Act::ProveOwed;
     }
-    if act == Act::Preview {
+    if matches!(act, Act::Preview | Act::ShowVideo) {
         // Done above.
     } else if act == Act::ProveOwed {
         performed = perform(state, github, c, &seen, &act).await;
@@ -1675,8 +1764,11 @@ pub async fn look(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> 
     // rebuilt when that changed.
     let was = c.waiting_line(Standing::from_json(&c.standing).as_ref());
     let now = c.waiting_line(Some(&s));
-    record_look(state, c, Some(&s), probe.as_deref()).await;
-    if was != now && open && act != Act::Preview {
+    // A person's video leaves the description as it is: a changed line is
+    // kept for the next look, which writes it.
+    let later = was != now && act == Act::ShowVideo;
+    record_look(state, c, (!later).then_some(&s), probe.as_deref()).await;
+    if was != now && open && !matches!(act, Act::Preview | Act::ShowVideo) {
         super::description::rebuild_run(
             state, github, &c.team_id, &c.run_id, &c.owner, &c.repo, c.pr,
         )
