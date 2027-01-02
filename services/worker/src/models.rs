@@ -400,6 +400,7 @@ mod tests {
             description_asks: Default::default(),
             asked: vec![],
             said: vec![],
+            by_person: false,
         });
         let json = serde_json::to_string(&msg).unwrap();
         let parsed: WorkerMessage = serde_json::from_str(&json).unwrap();

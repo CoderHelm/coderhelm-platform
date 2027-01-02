@@ -4023,6 +4023,7 @@ async fn resume_round(
                 repo_name: name.to_string(),
                 pr_number,
                 review_id: 0,
+                by_person: true,
                 ..Default::default()
             }),
         ),
@@ -4405,6 +4406,7 @@ pub async fn re_review_run(
         comments: vec![],
         // Not a GitHub comment: nobody to address on the PR.
         trigger_author: String::new(),
+        by_person: true,
         ..Default::default()
     });
 

@@ -15,6 +15,9 @@
 //!   `person_only`. Words that name something CoderHelm owns hand nothing
 //!   to a person.
 //! - **Running the check again is CoderHelm's.** [`Kept::due`] says when.
+//!   When it doesn't, [`Cause::held`] says why and the check is a person's.
+//! - **Only the same words are the same red.** [`Kept::same`]: words that
+//!   fit any failure are never taken as this one's.
 
 use serde::{Deserialize, Serialize};
 
@@ -39,6 +42,9 @@ const RERUN_HOURS: i64 = 3;
 /// How long the answer on where a re-run could deploy is shown before it is
 /// read again. It is always read again right before a re-run.
 const REACH_HOURS: i64 = 6;
+/// Days without activity after which a run is long past: one whose reading
+/// is first completed then is named, and left as it is.
+const PAST_DAYS: i64 = 7;
 
 /// What kind of thing the check waits on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,14 +85,111 @@ pub struct Cause {
     /// CoderHelm can start the check again itself.
     #[serde(default)]
     pub starts_again: bool,
-    /// Why CoderHelm doesn't start it, when running it again could deploy to
-    /// production; "" otherwise.
+    /// Why CoderHelm doesn't start it, so a person does: running it again
+    /// could deploy to production, or its turns are used up. "" otherwise.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub held: String,
+    /// Whether CoderHelm may start it isn't known yet: GitHub didn't answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unread: bool,
 }
 
 fn clean(s: &str) -> &str {
     s.trim().trim_end_matches('.')
+}
+
+/// A place by the words that tell it from another: "the acme-infra
+/// repository" and "`acme-infra` repo" are one.
+fn place_key(place: &str) -> String {
+    const SAID_BESIDE: &[&str] = &[
+        "a",
+        "an",
+        "github",
+        "in",
+        "of",
+        "on",
+        "our",
+        "repo",
+        "repository",
+        "team",
+        "the",
+        "your",
+    ];
+    let lower = place.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty() && !SAID_BESIDE.contains(w))
+        .collect();
+    words.join("-")
+}
+
+/// Whether a line's words tell one failure from another. "Process completed
+/// with exit code 1" ends every failed step.
+fn telling(words: &str) -> bool {
+    const IN_ANY: &[&str] = &[
+        "a",
+        "an",
+        "and",
+        "at",
+        "build",
+        "check",
+        "code",
+        "command",
+        "completed",
+        "elifecycle",
+        "err",
+        "error",
+        "errors",
+        "exit",
+        "exited",
+        "failed",
+        "failure",
+        "for",
+        "in",
+        "is",
+        "job",
+        "log",
+        "make",
+        "more",
+        "non",
+        "npm",
+        "of",
+        "on",
+        "pnpm",
+        "process",
+        "returned",
+        "run",
+        "script",
+        "see",
+        "signal",
+        "status",
+        "step",
+        "test",
+        "tests",
+        "the",
+        "this",
+        "to",
+        "with",
+        "yarn",
+        "zero",
+    ];
+    words
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().any(char::is_alphabetic) && !IN_ANY.contains(w))
+        .take(2)
+        .count()
+        == 2
+}
+
+/// What a check's failure says next to the one the reading was made on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Same {
+    /// The same words.
+    Yes,
+    /// Other words: it fails for another reason.
+    No,
+    /// The reading has no words of its own, or none could be read.
+    CantTell,
 }
 
 impl Cause {
@@ -104,10 +207,15 @@ impl Cause {
         !failing.is_empty() && about
     }
 
-    /// The same cause on another commit has the same key: a person is told
-    /// of it once.
+    /// The same cause has the same key on another commit and in other words:
+    /// a person is told of it once. It is the kind of cause with the place
+    /// the change is made; for a permission, with the permission.
     pub fn key(&self) -> String {
-        format!("{}|{}|{}", self.class.as_str(), self.what, self.place)
+        let at = match self.class {
+            Class::Outside => &self.place,
+            Class::Permission => &self.what,
+        };
+        format!("{}|{}", self.class.as_str(), place_key(at))
     }
 
     /// The place, when it names one.
@@ -175,15 +283,18 @@ impl Cause {
                 format!("Make that change{there}: no code change on this branch fixes it.")
             }
         };
-        let then = if !self.starts_again {
+        let then = if self.unread {
+            "CoderHelm is still reading whether it may run the check again itself, and goes on \
+             when the check passes."
+        } else if !self.starts_again {
             "CoderHelm can't start this check itself. It reads each new result and goes on when \
              the check passes."
         } else if self.class == Class::Permission {
             "CoderHelm runs the check again as soon as the permission is there, and goes on when \
              it passes."
         } else {
-            "CoderHelm runs the check again by itself, about once a day, and goes on when it \
-             passes."
+            "CoderHelm runs the check again by itself, less often as time passes, and goes on \
+             when it passes."
         };
         format!("{todo} {then}")
     }
@@ -234,14 +345,33 @@ pub struct Kept {
     /// it came to). Empty: not read.
     #[serde(default)]
     pub reach_at: String,
+    /// GitHub requests the last reading of it took.
+    #[serde(default)]
+    pub reach_asks: u64,
     /// The check failed for another reason since: the reading is over.
     #[serde(default)]
     pub over: bool,
+    /// The fix loop had one look at this commit's failure, since its words
+    /// can't be compared with the reading's.
+    #[serde(default)]
+    pub looked: bool,
+    /// The commit was given back to the fix loop for a check the reading
+    /// isn't about.
+    #[serde(default)]
+    pub sent: bool,
+    /// The run was long past when the reading was completed.
+    #[serde(default)]
+    pub past: bool,
 }
 
 fn hours(from: &str, now: &str) -> Option<i64> {
     let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok();
     Some((at(now)? - at(from)?).num_hours())
+}
+
+/// Whether nothing happened since `at` for so long that a run is long past.
+pub fn long_past(at: &str, now: &str) -> bool {
+    hours(at, now).is_some_and(|h| h >= PAST_DAYS * 24)
 }
 
 impl Kept {
@@ -295,6 +425,19 @@ impl Kept {
         hours(&self.rerun_at, now).is_some_and(|h| h < RERUN_HOURS)
     }
 
+    /// Why CoderHelm starts the check no more, whatever it could deploy:
+    /// its turns are used up and the last one ended, or the run is long
+    /// past. "" otherwise.
+    pub fn stopped(&self, now: &str) -> String {
+        if self.past {
+            format!("nothing happened here for more than {PAST_DAYS} days")
+        } else if !self.runs.is_empty() && self.reruns >= MAX_RERUNS && !self.rerunning(now) {
+            format!("it ran it again {MAX_RERUNS} times and stopped trying")
+        } else {
+            String::new()
+        }
+    }
+
     /// Whether where a re-run could deploy is to be read.
     pub fn reach_due(&self, now: &str) -> bool {
         self.can_start() && hours(&self.reach_at, now).is_none_or(|h| h >= REACH_HOURS)
@@ -302,7 +445,7 @@ impl Kept {
 
     /// Whether the check has something to start again, and turns left.
     pub fn can_start(&self) -> bool {
-        !self.runs.is_empty() && self.reruns < MAX_RERUNS
+        !self.past && !self.runs.is_empty() && self.reruns < MAX_RERUNS
     }
 
     /// Whether the check is run again now. `granted`: for a permission,
@@ -329,22 +472,37 @@ impl Kept {
         hours(last, now).is_none_or(|h| h >= gap)
     }
 
-    /// Whether `failing` with `log` is this same red again. A failure whose
-    /// words can't be compared is taken as the same: its checks are.
-    pub fn same_red(&self, failing: &[String], log: &str) -> bool {
-        if failing.is_empty() || !failing.iter().all(|f| self.cause.checks.contains(f)) {
-            return false;
-        }
-        let words = |l: &str| {
-            crate::red_reach::sig(l)
-                .trim_start_matches("# ")
-                .to_string()
+    /// The failure's own words, without what fits any failure.
+    fn words(&self) -> Option<&str> {
+        // An excerpt joins a few lines: the first that says something.
+        let mut lines = self.sig.trim_start_matches("# ").split(" / ");
+        lines.find(|l| telling(l))
+    }
+
+    /// Whether the reading has words another failure can be compared with.
+    pub fn has_words(&self) -> bool {
+        self.words().is_some()
+    }
+
+    /// Whether the failure `log` is of says the words the reading was made
+    /// on. An empty or general one on either side can't tell.
+    pub fn same(&self, log: &str) -> Same {
+        let Some(was) = self.words() else {
+            return Same::CantTell;
         };
-        let was = self.sig.trim_start_matches("# ");
-        let lines: Vec<String> = log.lines().map(words).filter(|l| !l.is_empty()).collect();
-        // An excerpt joins a few lines: its first is compared.
-        let first = was.split(" / ").next().unwrap_or(was);
-        was.is_empty() || lines.is_empty() || lines.iter().any(|l| l.contains(first))
+        let lines: Vec<String> = log.lines().map(crate::red_reach::sig).collect();
+        if lines.iter().any(|l| l.contains(was)) {
+            Same::Yes
+        } else if lines.iter().any(|l| telling(l)) {
+            Same::No
+        } else {
+            Same::CantTell
+        }
+    }
+
+    /// Whether every check of `failing` is one the reading is about.
+    pub fn is_about(&self, failing: &[String]) -> bool {
+        !failing.is_empty() && failing.iter().all(|f| self.cause.checks.contains(f))
     }
 }
 
@@ -416,7 +574,9 @@ mod tests {
             .next()
             .contains("An organization owner grants `actions:write`"));
         assert!(p.next().contains("as soon as the permission is there"));
-        assert!(!p.next().contains("once a day"));
+        for t in [c.next(), p.next()] {
+            assert!(!t.contains("once a day"), "{t}");
+        }
         let h = p.person_only().unwrap();
         assert_eq!(h.code(), "grant");
         assert!(h.line().contains("`actions:write` on the GitHub App"));
@@ -533,12 +693,101 @@ mod tests {
     #[test]
     fn a_rerun_that_fails_differently_is_another_red() {
         let k = kept(&outside());
-        let red = vec!["e2e / tabs".to_string()];
         let same = "2030-01-01T02:09:00.1234567Z Error: 2 tabs expected, 1 shown\n";
-        assert!(k.same_red(&red, same));
-        assert!(!k.same_red(&red, "Error: cannot find module cart\n"));
-        assert!(!k.same_red(&["unit".into()], same));
-        assert!(!k.same_red(&[], same));
+        assert_eq!(k.same(same), Same::Yes);
+        assert_eq!(k.same("Error: cannot find module cart\n"), Same::No);
+        assert!(k.is_about(&["e2e / tabs".into()]));
+        assert!(!k.is_about(&["e2e / tabs".into(), "unit".into()]));
+        assert!(!k.is_about(&[]));
+    }
+
+    #[test]
+    fn words_that_fit_any_failure_are_never_the_same() {
+        let of = |error: &str| {
+            let k = Kept::of(&outside(), "E2E", error, HEAD, "2030-01-01T00:00:00Z");
+            k.unwrap()
+        };
+        let any = "##[error]Process completed with exit code 1.";
+        for error in ["", any, "npm error code ELIFECYCLE", "404"] {
+            let k = of(error);
+            assert!(!k.has_words(), "{error}");
+            for log in ["", any, "Error: 2 tabs expected, 1 shown"] {
+                assert_eq!(k.same(log), Same::CantTell, "{error} {log}");
+            }
+        }
+        // The reading has words and the log says nothing of its own.
+        let k = of("Error: 2 tabs expected, 1 shown");
+        assert!(k.has_words());
+        assert_eq!(k.same(""), Same::CantTell);
+        assert_eq!(k.same(any), Same::CantTell);
+        // The words come after a general line.
+        let k = of("Process completed with exit code 1 / Error: 2 tabs expected, 1 shown");
+        assert_eq!(k.same("Error: 2 tabs expected, 1 shown"), Same::Yes);
+    }
+
+    #[test]
+    fn one_cause_in_other_words_has_one_key() {
+        let of = |what: &str, place: &str| {
+            let (what, place) = (what.to_string(), place.to_string());
+            kept(&Reach::Outside { what, place }).cause.key()
+        };
+        let one = of("keep `panel` in the cache key", "the acme-infra repository");
+        assert_eq!(one, of("add `panel` to the key", "`acme-infra` repo."));
+        assert_ne!(
+            one,
+            of("keep `panel` in the cache key", "the acme-web repository")
+        );
+        let may = |grant: &str, what: &str| {
+            let (grant, what) = (grant.to_string(), what.to_string());
+            kept(&Reach::Permission { grant, what }).cause.key()
+        };
+        assert_eq!(
+            may("actions:write", "start it"),
+            may("actions: write", "re-run it")
+        );
+        assert_ne!(
+            may("actions:write", "start it"),
+            may("packages:write", "start it")
+        );
+    }
+
+    #[test]
+    fn once_the_turns_are_used_up_the_check_is_the_persons() {
+        let mut k = kept(&outside());
+        let now = "2030-02-01T00:00:00Z";
+        assert_eq!(k.stopped(now), "");
+        k.reruns = MAX_RERUNS;
+        k.rerun_at = "2030-01-31T23:00:00Z".into();
+        assert_eq!(k.stopped(now), "", "the last one may still be on");
+        k.rerun_at = "2030-01-31T00:00:00Z".into();
+        k.cause.held = k.stopped(now);
+        let t = k.cause.next();
+        assert!(t.contains("then run the check again on GitHub"), "{t}");
+        assert!(t.contains("stopped trying"), "{t}");
+        assert!(!t.contains("by itself"), "{t}");
+        assert_eq!(crate::rendered::person_text(&t), None, "{t}");
+    }
+
+    #[test]
+    fn a_run_that_is_long_past_is_left_as_it_is() {
+        assert!(!long_past("2030-01-01T00:00:00Z", "2030-01-07T23:00:00Z"));
+        assert!(long_past("2030-01-01T00:00:00Z", "2030-01-08T00:00:00Z"));
+        assert!(!long_past("", "2030-01-08T00:00:00Z"));
+        let mut k = kept(&outside());
+        k.past = true;
+        let now = "2030-01-09T00:00:00Z";
+        assert!(!k.due(now, Some(true)) && !k.reach_due(now));
+        assert!(k.stopped(now).contains("nothing happened here"));
+    }
+
+    #[test]
+    fn a_reading_not_made_yet_promises_nothing() {
+        let mut c = kept(&outside()).cause;
+        c.starts_again = false;
+        c.unread = true;
+        let t = c.next();
+        assert!(t.contains("still reading whether it may"), "{t}");
+        assert!(!t.contains("can't start"), "{t}");
     }
 
     #[test]

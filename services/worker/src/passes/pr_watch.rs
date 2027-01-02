@@ -1883,6 +1883,12 @@ pub async fn settle_merged(state: &WorkerState, c: &Candidate) -> bool {
     }
 }
 
+/// GitHub requests a look at `c` may make: its own, and those that read
+/// where a check could deploy before it is run again.
+pub fn look_requests(c: &Candidate) -> u64 {
+    LOOK_REQUESTS + super::outside_wait::asks(c)
+}
+
 /// Finished runs with a pull request, changed inside the watch window: each
 /// pull request is looked at, least recently looked at first.
 pub async fn sweep(state: &WorkerState) -> SweepReport {
@@ -1933,7 +1939,8 @@ pub async fn sweep(state: &WorkerState) -> SweepReport {
         if report.looked_at >= SWEEP_MAX_LOOKS {
             break;
         }
-        if !budget.allows(state, c.installation_id, LOOK_REQUESTS).await {
+        let need = look_requests(&c);
+        if !budget.allows(state, c.installation_id, need).await {
             continue;
         }
         if let std::collections::hash_map::Entry::Vacant(v) = clients.entry(c.installation_id) {

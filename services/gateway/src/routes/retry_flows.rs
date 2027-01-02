@@ -124,6 +124,14 @@ impl World {
         .map_err(|no| no.status)
     }
 
+    /// Re-review, as the page presses it.
+    async fn re_review(&self) -> Result<(), StatusCode> {
+        let who = Extension(self.claims());
+        let at = Path(RUN.to_string());
+        let pressed = super::api::re_review_run(State(self.state.clone()), who, at).await;
+        pressed.map(|_| ())
+    }
+
     /// Start over, as the page presses it: the status and the answer.
     async fn start_over(&self) -> (StatusCode, Value) {
         let who = Extension(self.claims());
@@ -214,6 +222,23 @@ async fn retry_of_a_run_the_guard_stopped_takes_up_its_plan_and_branch() {
     assert_eq!(w.status().await, "retried");
     assert_eq!(w.retry().await, Err(StatusCode::BAD_REQUEST));
     assert_eq!(w.f.store.sent().len(), 1, "a second run was queued");
+}
+
+/// A press of Re-review says nothing in words, so its message says that a
+/// person asked: the fix loop always works on that.
+#[tokio::test]
+async fn a_re_review_says_that_a_person_asked() {
+    let w = World::with_run_stopped_in("review").await;
+    assert_eq!(w.re_review().await, Ok(()));
+    let sent = w.f.store.sent();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    match serde_json::from_str(&sent[0]).unwrap() {
+        common::messages::WorkerMessage::Feedback(m) => {
+            assert!(m.by_person);
+            assert!(m.review_body.is_empty() && m.comments.is_empty());
+        }
+        other => panic!("not a feedback message: {other:?}"),
+    }
 }
 
 /// A run that ended with its CI fix held goes back to that round, and its

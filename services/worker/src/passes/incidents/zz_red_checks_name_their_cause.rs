@@ -7,8 +7,9 @@
 //! was read on and no others. The person is told once, no stall alert is
 //! raised, and CoderHelm runs the check again itself without spending a fix
 //! round when it fails the same way. A check that could deploy to production,
-//! or doesn't say where it goes, is never started: the person is told that it
-//! is theirs to run after the change.
+//! or isn't known to be harmless, is never started: the person is told that it
+//! is theirs to run after the change. A failure that isn't that cause's own,
+//! in another job or in other words, always gets to the fix loop.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -134,11 +135,6 @@ fn the_person_is_told_once_and_no_stall_is_raised() {
     let mut moved = kept();
     moved.cause.head = "c0ffee".into();
     assert_eq!(moved.cause.key(), kept().cause.key());
-    let tend = fn_src(
-        include_str!("../outside_wait.rs"),
-        "\npub(crate) async fn tend(",
-    );
-    assert!(tend.contains("claim(state, c, TOLD_FIELD, &key)"));
 }
 
 /// Every standing through the stall detector and the time it counts as
@@ -195,9 +191,22 @@ const MOVED: &str = "c0ffee0011112222333344445555666677778888";
 const BASE: &str = "b1b2b3b4b5b6b7b8b9b0b1b2b3b4b5b6b7b8b9b0";
 const FAILS: &str = "Error: 2 tabs expected, 1 shown";
 const TESTS: &str = "name: E2E\non: pull_request\njobs:\n  tabs:\n    steps:\n      - uses: actions/checkout@v4\n      - run: npm run e2e\n";
+/// A second job of the check's workflow.
+const CART: &str = "  cart:\n    steps:\n      - run: npm run cart\n";
+const CART_FAILS: &str = "Error: cannot find module cart";
+/// The pull request's merge with its base.
+const MERGE: &str = "a0a1a2a3a4a5a6a7a8a9a0a1a2a3a4a5a6a7a8a9";
 const OUT: &str =
     "  out:\n    needs: tabs\n    environment: production\n    steps:\n      - run: make out\n";
-const REPORT: &str = "name: Report\non:\n  workflow_run:\n    workflows: [E2E]\njobs:\n  report:\n    steps:\n      - run: node report.js\n";
+const REPORT: &str = "name: Report\non:\n  workflow_run:\n    workflows: [E2E]\njobs:\n  report:\n    runs-on: ubuntu-latest\n    steps:\n      - run: node report.js\n";
+
+/// Another red check of the commit.
+struct Red {
+    name: &'static str,
+    job: u64,
+    run: u64,
+    log: String,
+}
 
 /// GitHub as the watch finds it: pull request 42, red on its one check.
 struct World {
@@ -213,6 +222,11 @@ struct World {
     pull: Value,
     then: Option<Value>,
     log: String,
+    /// What else is red, and the workflow file as another ref has it.
+    more: Vec<Red>,
+    at_ref: Option<(&'static str, String)>,
+    /// What GitHub doesn't answer now: how those paths end.
+    down: Option<&'static str>,
     /// GitHub has a production deployment of the check's run.
     deployed: bool,
     event: &'static str,
@@ -243,10 +257,28 @@ fn answer(w: &mut World, method: &str, path: &str, sent: &[u8]) -> (u16, Value) 
         let at = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
         return (201, json!({"token": "t", "expires_at": at}));
     }
+    if w.down.is_some_and(|d| p.ends_with(d)) {
+        return (500, json!({"message": "Server Error"}));
+    }
     let job = format!(
         "https://github.com/fernway/{}/actions/runs/7/job/70",
         w.repo
     );
+    let red = |name: &str, job: u64, run: u64| {
+        let at = format!(
+            "https://github.com/fernway/{}/actions/runs/{run}/job/{job}",
+            w.repo
+        );
+        json!({"id": job, "name": name, "status": "completed", "conclusion": "failure",
+               "started_at": "2030-01-01T00:00:00Z", "completed_at": "2030-01-01T00:05:00Z",
+               "html_url": at, "details_url": at,
+               "app": {"slug": "github-actions", "id": 15368}, "output": {}})
+    };
+    let listed = |name: &str, job: u64| {
+        json!({"id": job, "name": name, "run_attempt": 1, "status": "completed",
+               "conclusion": "failure",
+               "steps": [{"name": "Run npm run e2e", "number": 2, "conclusion": "failure"}]})
+    };
     let file = |t: &str| {
         use base64::Engine;
         let b = base64::engine::general_purpose::STANDARD.encode(t);
@@ -269,28 +301,36 @@ fn answer(w: &mut World, method: &str, path: &str, sent: &[u8]) -> (u16, Value) 
         }
         ("GET", ["commits", .., "check-runs"]) => (
             200,
-            json!({"total_count": 1, "check_runs": [
-                {"id": 70, "name": "tabs", "status": "completed", "conclusion": "failure",
-                 "started_at": "2030-01-01T00:00:00Z", "completed_at": "2030-01-01T00:05:00Z",
-                 "html_url": job,
-                 "details_url": job,
-                 "app": {"slug": "github-actions", "id": 15368}, "output": {}}]}),
+            json!({"total_count": 1 + w.more.len(), "check_runs":
+                std::iter::once(red("tabs", 70, 7))
+                    .chain(w.more.iter().map(|m| red(m.name, m.job, m.run)))
+                    .collect::<Vec<Value>>()}),
         ),
         ("GET", ["actions", "runs"]) => (
             200,
             json!({"workflow_runs": [
                 {"id": 7, "name": "E2E", "event": w.event, "path": ".github/workflows/e2e.yml",
                  "head_sha": HEAD, "head_branch": "coderhelm/tabs", "status": "completed",
+                 "conclusion": "failure"},
+                {"id": 8, "name": "Unit", "event": w.event, "path": ".github/workflows/unit.yml",
+                 "head_sha": HEAD, "head_branch": "coderhelm/tabs", "status": "completed",
                  "conclusion": "failure"}]}),
         ),
-        ("GET", ["actions", "runs", "7", "jobs"]) => (
-            200,
-            json!({"total_count": 1, "jobs": [
-                {"id": 70, "name": "tabs", "run_attempt": 1, "status": "completed",
-                 "conclusion": "failure",
-                 "steps": [{"name": "Run npm run e2e", "number": 2, "conclusion": "failure"}]}]}),
-        ),
+        ("GET", ["actions", "runs", run, "jobs"]) => {
+            let of = w.more.iter().filter(|m| m.run.to_string() == *run);
+            let mut all: Vec<Value> = of.map(|m| listed(m.name, m.job)).collect();
+            if *run == "7" {
+                all.insert(0, listed("tabs", 70));
+            }
+            (200, json!({"total_count": all.len(), "jobs": all}))
+        }
         ("GET", ["actions", "jobs", "70", "logs"]) => (200, json!(w.log)),
+        ("GET", ["actions", "jobs", id, "logs"]) => {
+            match w.more.iter().find(|m| m.job.to_string() == *id) {
+                Some(m) => (200, json!(m.log)),
+                None => (404, json!({"message": "Not Found"})),
+            }
+        }
         ("POST", ["actions", "runs", _, "rerun-failed-jobs"]) => (201, json!({})),
         ("GET", ["contents", ".github", "workflows"]) => {
             if let Some(then) = w.then.take() {
@@ -302,10 +342,14 @@ fn answer(w: &mut World, method: &str, path: &str, sent: &[u8]) -> (u16, Value) 
                 .collect();
             (200, json!(all))
         }
-        ("GET", ["contents", ".github", "workflows", "e2e.yml"]) => match &w.flow {
-            Some(f) => (200, file(f)),
-            None => (500, json!({"message": "Server Error"})),
-        },
+        ("GET", ["contents", ".github", "workflows", "e2e.yml"]) => {
+            let other = w.at_ref.as_ref();
+            let there = other.filter(|(at, _)| path.ends_with(&format!("ref={at}")));
+            match there.map(|(_, f)| f).or(w.flow.as_ref()) {
+                Some(f) => (200, file(f)),
+                None => (404, json!({"message": "Not Found"})),
+            }
+        }
         ("GET", ["contents", ".github", "workflows", f]) => {
             match w.others.iter().find(|(n, _)| n == f) {
                 Some((_, yaml)) => (200, file(yaml)),
@@ -352,6 +396,8 @@ fn answer(w: &mut World, method: &str, path: &str, sent: &[u8]) -> (u16, Value) 
 }
 
 struct Shop {
+    /// Its GitHub installation, this stand-in's own.
+    installation: u64,
     aws: crate::fake_aws::Fake,
     state: WorkerState,
     world: Arc<Mutex<World>>,
@@ -362,7 +408,9 @@ impl Shop {
     async fn new(flow: &str) -> Shop {
         let aws = crate::fake_aws::start().await;
         static NAMED: AtomicUsize = AtomicUsize::new(0);
-        let repo = format!("shop-{}", NAMED.fetch_add(1, Ordering::Relaxed));
+        let n = NAMED.fetch_add(1, Ordering::Relaxed);
+        let repo = format!("shop-{n}-");
+        let installation = 8_814_000 + n as u64;
         let world = Arc::new(Mutex::new(World {
             repo: repo.clone(),
             flow: Some(flow.into()),
@@ -370,6 +418,9 @@ impl Shop {
             pull: pull(HEAD, "open", false),
             then: None,
             log: format!("2030-01-01T00:04:00.0000000Z {FAILS}\n"),
+            more: vec![],
+            at_ref: None,
+            down: None,
             deployed: false,
             event: "pull_request",
             comments: vec![],
@@ -412,7 +463,7 @@ impl Shop {
                     "pr_url",
                     json!(format!("https://github.com/fernway/{repo}/pull/42")),
                 ),
-                ("installation_id", json!(7)),
+                ("installation_id", json!(installation)),
                 ("ci_end", json!(CI_END_OUTSIDE)),
                 ("ci_cause", json!(run_note(&reach(), "E2E", false))),
                 ("watch_ci_head", json!(HEAD)),
@@ -421,7 +472,12 @@ impl Shop {
                 ("updated_at", json!(now.to_rfc3339())),
             ],
         );
-        Shop { aws, state, world }
+        Shop {
+            installation,
+            aws,
+            state,
+            world,
+        }
     }
 
     fn w(&self) -> std::sync::MutexGuard<'_, World> {
@@ -459,8 +515,46 @@ impl Shop {
         candidate_of(&got.item.unwrap()).unwrap()
     }
 
+    /// Writes a field of the run.
+    async fn set(&self, field: &str, value: &str) {
+        let s = |v: &str| AttributeValue::S(v.into());
+        self.state
+            .dynamo
+            .update_item()
+            .table_name("runs")
+            .key("team_id", s(TEAM))
+            .key("run_id", s(RUN))
+            .update_expression("SET #f = :v")
+            .expression_attribute_names("#f", field)
+            .expression_attribute_values(":v", s(value))
+            .send()
+            .await
+            .unwrap();
+    }
+
+    /// Changes the reading the run keeps.
+    async fn reread(&self, change: impl FnOnce(&mut Kept)) {
+        let mut k = self.kept();
+        change(&mut k);
+        self.set(FIELD, &k.to_json()).await;
+    }
+
+    /// The comments are gone from the pull request, for a process that
+    /// remembers none.
+    fn comments_are_gone(&self) {
+        let mut w = self.w();
+        w.comments.clear();
+        crate::passes::conversation::forget_threads_of(&w.repo);
+    }
+
+    /// Times the commit was sent to the fix loop.
+    fn sent(&self) -> usize {
+        let all = self.aws.store.sent();
+        all.iter().filter(|m| m.contains("\"feedback\"")).count()
+    }
+
     async fn look_at(&self, c: &Candidate) {
-        let github = pr_watch::client(&self.state, 7).unwrap();
+        let github = pr_watch::client(&self.state, self.installation).unwrap();
         Box::pin(pr_watch::look(&self.state, &github, c)).await;
     }
 
@@ -501,27 +595,50 @@ impl Shop {
         // The whole of it, not cut.
         assert!(told[0].contains(todo) && told[0].contains(why), "{told:#?}");
         assert_eq!(self.kept().reruns, 0, "no turn is spent");
+        // Where it goes was read once, not on every look.
+        assert!(self.asked("contents/.github/workflows") <= 1, "{why}");
         // Once for good: taken off the pull request, it is not said again.
-        self.w().comments.clear();
+        self.comments_are_gone();
         self.look().await;
         assert_eq!(self.told().len(), 1, "{why}");
     }
 
     /// The checks' event, as the fix loop gets it.
     async fn ci_failed(&self) {
+        self.fix_asked(false).await;
+    }
+
+    async fn fix_asked(&self, by_person: bool) {
         let msg = FeedbackMessage {
             team_id: TEAM.into(),
             run_id: RUN.into(),
-            installation_id: 7,
+            installation_id: self.installation,
             repo_owner: "fernway".into(),
             repo_name: self.w().repo.clone(),
             pr_number: 42,
+            by_person,
             ..Default::default()
         };
         // What comes of a round that did begin is not this test's.
         let ended = Box::pin(feedback::run(&self.state, msg)).await;
-        let read = self.asked("actions/jobs/70/logs");
-        assert_eq!(read, 1, "{ended:?}: {:#?}", self.w().asked);
+        let read = self.asked("/logs");
+        assert!(read > 0, "{ended:?}: {:#?}", self.w().asked);
+    }
+
+    /// The fix rounds the run was given.
+    fn rounds(&self) -> u64 {
+        self.row()["auto_fix_pushes"].as_u64().unwrap_or(0)
+    }
+}
+
+/// Another red check, in the workflow run `run`.
+fn cart(run: u64, log: &str) -> Red {
+    let log = format!("2030-01-01T00:04:00.0000000Z {log}\n");
+    Red {
+        name: "cart",
+        job: 80,
+        run,
+        log,
     }
 }
 
@@ -663,5 +780,263 @@ fn the_same_failure_spends_no_fix_round_and_another_ends_the_reading() {
         assert!(p.kept().over);
         p.look().await;
         assert_ne!(p.standing().code, CODE);
+    });
+}
+
+/// One comment for a cause and its place: not one more when the first is
+/// gone, when the words change, or when another cause came between.
+#[test]
+fn the_person_is_told_once_whatever_the_words() {
+    deep(|| async {
+        let p = Shop::new(&format!("{TESTS}{OUT}")).await;
+        p.look().await;
+        assert_eq!(p.told().len(), 1);
+        let words = |what: &'static str, place: &'static str| {
+            move |k: &mut Kept| {
+                k.cause.what = what.into();
+                k.cause.place = place.into();
+            }
+        };
+        for what in [
+            "keep `panel` in the CDN cache key",
+            "add the `panel` query to the cache key",
+            "stop the CDN from dropping `panel`",
+        ] {
+            p.comments_are_gone();
+            p.reread(words(what, "`fernway-infra` repo")).await;
+            p.look().await;
+            assert!(p.standing().text.contains(what));
+            assert_eq!(p.told().len(), 1, "{what}: {:#?}", p.told());
+        }
+        // Another place is another thing to do, told once too.
+        for (place, told) in [
+            ("the fernway-dns repository", 2),
+            ("the fernway-infra repository", 2),
+            ("the fernway-dns repository", 2),
+        ] {
+            p.comments_are_gone();
+            p.reread(words("keep `flags` in the cache key", place))
+                .await;
+            p.look().await;
+            assert_eq!(p.told().len(), told, "{place}: {:#?}", p.told());
+        }
+    });
+}
+
+/// The workflow file a pull request's run has is the one of its merge.
+#[test]
+fn the_base_can_add_a_way_to_production() {
+    deep(|| async {
+        let p = Shop::new(TESTS).await;
+        p.w().pull["merge_commit_sha"] = json!(MERGE);
+        p.w().at_ref = Some((MERGE, format!("{TESTS}{OUT}")));
+        p.is_held_back("could deploy to production (`out`)").await;
+        // GitHub has no merge of it: the base as it is now.
+        let p = Shop::new(TESTS).await;
+        p.w().at_ref = Some(("main", format!("{TESTS}{OUT}")));
+        p.is_held_back("could deploy to production (`out`)").await;
+    });
+}
+
+/// GitHub not answering says nothing of where a check goes: nobody is told
+/// that it could deploy, nothing starts, and the next look reads it.
+#[test]
+fn a_read_that_fails_for_the_moment_is_made_again() {
+    deep(|| async {
+        for down in [
+            "/deployments",
+            "/actions/runs/7/jobs",
+            "/workflows/e2e.yml",
+            "/contents/.github/workflows",
+            "/workflows/report.yml",
+        ] {
+            let p = Shop::new(TESTS).await;
+            p.w().down = Some(down);
+            for _ in 0..3 {
+                p.look().await;
+            }
+            assert_eq!(p.reruns(), 0, "{down}");
+            assert!(p.told().is_empty(), "{down}: {:#?}", p.told());
+            let k = p.kept();
+            assert_eq!((k.cause.held.as_str(), k.reruns), ("", 0), "{down}");
+            let s = p.standing();
+            assert!(s.next.contains("still reading whether"), "{}", s.next);
+            p.w().down = None;
+            p.look().await;
+            p.look().await;
+            assert_eq!((p.reruns(), p.told().len()), (1, 1), "{down}");
+        }
+    });
+}
+
+/// A job that is broken by the change is never parked with the one beside
+/// it that waits on something outside the code.
+#[test]
+fn only_the_jobs_that_say_the_words_wait() {
+    deep(|| async {
+        let flow = format!("{TESTS}{CART}");
+        // In the same workflow, and in another one.
+        for run in [7, 8] {
+            let p = Shop::new(&flow).await;
+            p.w().more = vec![cart(run, CART_FAILS)];
+            p.look().await;
+            assert_eq!(p.kept().cause.checks, ["tabs"], "run {run}");
+            assert_ne!(p.standing().code, CODE, "run {run}");
+            // The fix loop gets the commit, once.
+            p.look().await;
+            p.look().await;
+            assert_eq!((p.sent(), p.reruns()), (1, 0), "run {run}");
+            assert!(p.told().is_empty());
+            p.ci_failed().await;
+            assert_eq!(p.rounds(), 1, "run {run}");
+            assert!(p.asked("actions/jobs/80/logs") > 0, "run {run}");
+        }
+        // Both say the words: both wait.
+        let p = Shop::new(&flow).await;
+        p.w().more = vec![cart(7, FAILS)];
+        p.look().await;
+        let mut checks = p.kept().cause.checks;
+        checks.sort();
+        assert_eq!(checks, ["cart", "tabs"]);
+        assert_eq!((p.standing().code.as_str(), p.sent()), (CODE, 0));
+        // Then one of them fails for another reason.
+        p.w().more = vec![cart(7, CART_FAILS)];
+        p.ci_failed().await;
+        assert_eq!(p.rounds(), 1);
+        assert!(p.kept().over);
+    });
+}
+
+const ANY: &str = "##[error]Process completed with exit code 1.";
+
+#[test]
+fn a_cause_that_cant_be_told_from_another_is_not_claimed() {
+    deep(|| async {
+        let p = Shop::new(&format!("{TESTS}{CART}")).await;
+        p.w().more = vec![cart(7, CART_FAILS)];
+        p.reread(|k| k.sig = common::red_reach::sig(ANY)).await;
+        for _ in 0..3 {
+            p.look().await;
+        }
+        assert!(p.kept().over);
+        assert_ne!(p.standing().code, CODE);
+        assert_eq!((p.sent(), p.reruns()), (1, 0));
+        assert!(p.told().is_empty());
+    });
+}
+
+/// Words that fit any failure are not the same failure: the fix loop looks
+/// once at the commit before the check waits on.
+#[test]
+fn a_failure_without_words_of_its_own_gets_one_look() {
+    deep(|| async {
+        for sig in ["", ANY] {
+            let p = Shop::new(TESTS).await;
+            p.reread(|k| k.sig = common::red_reach::sig(sig)).await;
+            p.look().await;
+            p.ci_failed().await;
+            assert_eq!(p.rounds(), 1, "{sig}");
+            assert!(p.kept().looked && !p.kept().over, "{sig}");
+
+            let p = Shop::new(TESTS).await;
+            p.reread(|k| {
+                k.sig = common::red_reach::sig(sig);
+                k.looked = true;
+            })
+            .await;
+            p.look().await;
+            p.ci_failed().await;
+            assert_eq!(p.rounds(), 0, "{sig}");
+        }
+    });
+}
+
+#[test]
+fn a_persons_press_is_worked_on_also_when_the_failure_is_the_same() {
+    deep(|| async {
+        let p = Shop::new(TESTS).await;
+        p.look().await;
+        p.fix_asked(true).await;
+        assert_eq!(p.rounds(), 1);
+        assert!(!p.kept().over);
+    });
+}
+
+#[test]
+fn after_the_last_turn_a_person_is_told_to_start_it() {
+    deep(|| async {
+        let p = Shop::new(TESTS).await;
+        p.look().await;
+        assert_eq!(p.told().len(), 1);
+        p.reread(|k| {
+            k.reruns = common::outside_cause::MAX_RERUNS;
+            k.rerun_at = k.at.clone();
+        })
+        .await;
+        p.look().await;
+        p.look().await;
+        assert_eq!(p.reruns(), 0);
+        let next = p.standing().next;
+        assert!(
+            next.contains("then run the check again on GitHub"),
+            "{next}"
+        );
+        let told = p.told();
+        assert_eq!(told.len(), 2, "{told:#?}");
+        assert!(told[1].contains("stopped trying"), "{told:#?}");
+    });
+}
+
+/// A run that ended long before its reading was completed is named and left
+/// as it is, until something happens on it.
+#[test]
+fn a_run_that_is_long_past_is_named_and_left() {
+    deep(|| async {
+        let ago = |days: i64| (chrono::Utc::now() - chrono::Duration::days(days)).to_rfc3339();
+        let p = Shop::new(TESTS).await;
+        p.set("updated_at", &ago(8)).await;
+        for _ in 0..3 {
+            p.look().await;
+        }
+        assert_eq!((p.reruns(), p.told().len(), p.sent()), (0, 0, 0));
+        let s = p.standing();
+        assert_eq!(s.code, CODE);
+        assert!(s.next.contains("nothing happened here"), "{}", s.next);
+        p.set("updated_at", &ago(0)).await;
+        p.look().await;
+        p.look().await;
+        assert_eq!((p.reruns(), p.told().len()), (1, 1));
+        // Another red beside it starts no round either.
+        let p = Shop::new(&format!("{TESTS}{CART}")).await;
+        p.w().more = vec![cart(7, CART_FAILS)];
+        p.set("updated_at", &ago(8)).await;
+        for _ in 0..3 {
+            p.look().await;
+        }
+        assert_eq!((p.reruns(), p.told().len(), p.sent()), (0, 0, 0));
+    });
+}
+
+/// The sweep's budget is asked for what a look really reads.
+#[test]
+fn a_look_that_reads_where_a_check_goes_asks_for_more() {
+    deep(|| async {
+        let p = Shop::new(TESTS).await;
+        let plain = pr_watch::LOOK_REQUESTS;
+        assert!(pr_watch::look_requests(&p.read().await) >= plain + 30);
+        p.w().others = (0..40)
+            .map(|i| {
+                let name: &'static str = Box::leak(format!("w{i}.yml").into_boxed_str());
+                (name, REPORT.replace("[E2E]", "[Other]"))
+            })
+            .collect();
+        p.look().await;
+        // Its turn is due now: as many as the last reading took.
+        assert!(pr_watch::look_requests(&p.read().await) > plain + 40);
+        let now = chrono::Utc::now().to_rfc3339();
+        p.reread(|k| k.rerun_at = now).await;
+        assert_eq!(pr_watch::look_requests(&p.read().await), plain);
+        let none = candidate_of(&run("", "")).unwrap();
+        assert_eq!(pr_watch::look_requests(&none), plain);
     });
 }

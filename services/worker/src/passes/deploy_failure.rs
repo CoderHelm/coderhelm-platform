@@ -35,6 +35,7 @@
 //! be broken needs it ready, and it waits for a person anyway.
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicU64;
 
 use common::deploy_stats::{self as ds, Env, Reach, Starts};
 use common::messages::{HealthCheckMessage, RanAgain};
@@ -399,6 +400,38 @@ pub(super) struct At<'a> {
     /// A pull request's check, whose silent jobs' steps are read
     /// (`deploy_stats::check_reach`).
     pub check: bool,
+    /// That pull request; 0 for a merge.
+    pub pull: u64,
+    /// Counts the GitHub requests the reading makes.
+    pub asks: Option<&'a AtomicU64>,
+}
+
+/// GitHub didn't answer for the moment: that says nothing of where a check
+/// goes, and it is asked again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct NotNow;
+
+/// Whether a failed read is GitHub's trouble of the moment (a 5xx, its rate
+/// limit, no answer). A file that isn't there, or a permission the app
+/// lacks, is an answer.
+pub(super) fn for_a_moment(e: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    let m = e.to_string();
+    let status = |s: &str| m.starts_with(&format!("GitHub API error {s}"));
+    crate::clients::github::outside_wait(e).is_some()
+        || status("5")
+        || status("429")
+        || (status("403") && m.to_ascii_lowercase().contains("rate limit"))
+}
+
+/// What a read gave; `None`: it can't be read.
+fn answered<T>(
+    read: Result<T, Box<dyn std::error::Error + Send + Sync>>,
+) -> Result<Option<T>, NotNow> {
+    match read {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if for_a_moment(&*e) => Err(NotNow),
+        Err(_) => Ok(None),
+    }
 }
 
 impl<'a> At<'a> {
@@ -410,6 +443,14 @@ impl<'a> At<'a> {
             sha: &msg.merge_sha,
             base: &msg.base_branch,
             check: false,
+            pull: 0,
+            asks: None,
+        }
+    }
+
+    fn asked(&self, requests: usize) {
+        if let Some(n) = self.asks {
+            n.fetch_add(requests as u64, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -502,7 +543,7 @@ async fn where_to(
             .find(|(id, _)| *id == run.id)
             .map(|(_, j)| j.as_slice())
             .unwrap_or(&[]);
-        let called = called(github, &here, &yaml).await;
+        let (called, _) = called(github, &here, &yaml).await;
         let (own, reach) = ds::rerun_reach(&as_run(run), &yaml, ran, &called, &setting);
         if matches!(reach, Reach::Unknown(_)) && out.settles.is_none() {
             let file = path.rsplit('/').next().unwrap_or("");
@@ -549,9 +590,15 @@ async fn where_to(
 
 /// The workflow files `yaml` calls, and those they call, by path. One that
 /// can't be read is left out, which `rerun_reach` takes as not known. For a
-/// check, this repository's own actions too, by folder.
-async fn called(github: &GitHubClient, here: &At<'_>, yaml: &str) -> HashMap<String, String> {
+/// check, this repository's own actions too, by folder. With whether one is
+/// missing only for the moment.
+async fn called(
+    github: &GitHubClient,
+    here: &At<'_>,
+    yaml: &str,
+) -> (HashMap<String, String>, bool) {
     let (owner, repo) = (here.owner, here.repo);
+    let mut later = false;
     let mut out = HashMap::new();
     let next = |y: &str| -> Vec<(String, bool)> {
         let own = if here.check {
@@ -573,33 +620,44 @@ async fn called(github: &GitHubClient, here: &At<'_>, yaml: &str) -> HashMap<Str
             false => vec![path.clone()],
         };
         for file in files {
-            if let Ok(y) = github.read_file(owner, repo, &file, here.sha).await {
-                open.extend(next(&y));
-                out.insert(path.clone(), y);
-                break;
+            here.asked(1);
+            match github.read_file(owner, repo, &file, here.sha).await {
+                Ok(y) => {
+                    open.extend(next(&y));
+                    out.insert(path.clone(), y);
+                    break;
+                }
+                Err(e) => later |= for_a_moment(&*e),
             }
         }
         asked.push(path);
     }
-    out
+    (out, later)
 }
 
 /// The jobs of a run's newest attempt; none when GitHub doesn't give all of
 /// them, since a part says nothing of the rest.
-pub(super) async fn jobs_of(
+pub(super) async fn jobs_of(github: &GitHubClient, at: (&str, &str), run: u64) -> Vec<Value> {
+    jobs_now(github, at, run).await.unwrap_or_default()
+}
+
+/// [`jobs_of`], or that GitHub didn't answer for the moment.
+async fn jobs_now(
     github: &GitHubClient,
     (owner, repo): (&str, &str),
     run: u64,
-) -> Vec<Value> {
+) -> Result<Vec<Value>, NotNow> {
     let path = format!("/repos/{owner}/{repo}/actions/runs/{run}/jobs?filter=latest&per_page=100");
-    let Ok(Some(v)) = github.get_granted("actions", &path).await else {
-        return Vec::new();
+    let Some(Some(v)) = answered(github.get_granted("actions", &path).await)? else {
+        return Ok(Vec::new());
     };
     let all = v["jobs"].as_array().cloned().unwrap_or_default();
-    match v["total_count"].as_u64().unwrap_or(0) > all.len() as u64 {
-        true => Vec::new(),
-        false => all,
-    }
+    Ok(
+        match v["total_count"].as_u64().unwrap_or(0) > all.len() as u64 {
+            true => Vec::new(),
+            false => all,
+        },
+    )
 }
 
 /// The step a listed job failed at; empty when GitHub names none.
@@ -612,19 +670,28 @@ pub(super) fn failed_step(job: &Value) -> String {
         .unwrap_or_default()
 }
 
+/// The repository's other workflows, when they can't be read.
+const OTHERS: &str = "the repository's other workflows";
+
 /// The workflows that start when `name` finishes, and those after them:
 /// the first job there that is not known to stay out of production.
-async fn chained(state: &WorkerState, github: &GitHubClient, here: &At<'_>, name: &str) -> Reach {
+async fn chained(
+    state: &WorkerState,
+    github: &GitHubClient,
+    here: &At<'_>,
+    name: &str,
+) -> Result<Reach, NotNow> {
     const DIR: &str = ".github/workflows";
     let (owner, repo) = (here.owner, here.repo);
-    let unread = || Reach::Unknown("the repository's other workflows".to_string());
+    let unread = || Ok(Reach::Unknown(OTHERS.to_string()));
+    here.asked(2);
     // GitHub starts them from the default branch's files.
-    let at_ref = match github.get_default_branch(owner, repo).await {
-        Ok(b) if b == here.base => here.sha.to_string(),
-        Ok(b) => b,
-        Err(_) => return unread(),
+    let at_ref = match answered(github.get_default_branch(owner, repo).await)? {
+        Some(b) if b == here.base => here.sha.to_string(),
+        Some(b) => b,
+        None => return unread(),
     };
-    let Ok(entries) = github.list_directory(owner, repo, DIR, &at_ref).await else {
+    let Some(entries) = answered(github.list_directory(owner, repo, DIR, &at_ref).await)? else {
         return unread();
     };
     let mut files = Vec::new();
@@ -632,9 +699,10 @@ async fn chained(state: &WorkerState, github: &GitHubClient, here: &At<'_>, name
         .iter()
         .filter(|e| e.name.ends_with(".yml") || e.name.ends_with(".yaml"))
     {
-        match github.read_file(owner, repo, &e.path, &at_ref).await {
-            Ok(y) => files.push((e.path.clone(), y)),
-            Err(_) => return unread(),
+        here.asked(1);
+        match answered(github.read_file(owner, repo, &e.path, &at_ref).await)? {
+            Some(y) => files.push((e.path.clone(), y)),
+            None => return unread(),
         }
     }
     let setting = here.setting(state).await;
@@ -647,9 +715,9 @@ async fn chained(state: &WorkerState, github: &GitHubClient, here: &At<'_>, name
                 Starts::No => continue,
                 Starts::Unread => {
                     let file = path.rsplit('/').next().unwrap_or(path);
-                    return Reach::Unknown(format!(
+                    return Ok(Reach::Unknown(format!(
                         "the workflow file {file} can't be read, so it"
-                    ));
+                    )));
                 }
                 // GitHub calls a workflow with no name by its path.
                 Starts::Yes(n) if n.is_empty() => path.clone(),
@@ -662,11 +730,15 @@ async fn chained(state: &WorkerState, github: &GitHubClient, here: &At<'_>, name
                     sha: &at_ref,
                     ..*here
                 };
-                inner.extend(called(github, &there, yaml).await);
+                let (more, later) = called(github, &there, yaml).await;
+                if later {
+                    return Err(NotNow);
+                }
+                inner.extend(more);
             }
             match here.reach(&run, yaml, &[], &inner, &setting).1 {
                 Reach::NotProduction => {}
-                other => return other,
+                other => return Ok(other),
             }
             if !names.contains(&next) {
                 names.push(next);
@@ -674,7 +746,7 @@ async fn chained(state: &WorkerState, github: &GitHubClient, here: &At<'_>, name
         }
         at += 1;
     }
-    Reach::NotProduction
+    Ok(Reach::NotProduction)
 }
 
 // ── Running it again ───────────────────────────────────────────────────
@@ -708,26 +780,30 @@ fn held_back(reach: &Reach) -> Option<String> {
 /// held back, by the same reading a failed deploy gets before its jobs run
 /// again: the failed jobs, those that wait on them, and the workflows that
 /// start when one finishes. `None`: all of it stays out of production.
-/// Whatever can't be read holds it back.
+/// Whatever can't be read holds it back; while GitHub doesn't answer for the
+/// moment nothing is known ([`NotNow`]).
 pub(super) async fn check_held_back(
     state: &WorkerState,
     github: &GitHubClient,
     here: &At<'_>,
     runs: &[u64],
-) -> Option<String> {
-    let unknown = |what: &str| held_back(&Reach::Unknown(what.to_string()));
-    let Ok(there) = github
-        .list_workflow_runs_for_sha(here.owner, here.repo, here.sha)
-        .await
-    else {
+) -> Result<Option<String>, NotNow> {
+    let (owner, repo) = (here.owner, here.repo);
+    let unknown = |what: &str| Ok(held_back(&Reach::Unknown(what.to_string())));
+    here.asked(2);
+    let there = github
+        .list_workflow_runs_for_sha(owner, repo, here.sha)
+        .await;
+    let Some(there) = answered(there)? else {
         return unknown("GitHub's list of the commit's workflow runs can't be read, so it");
     };
-    let Ok(deployments) = github
-        .deployments_with_statuses(here.owner, here.repo, here.sha)
-        .await
-    else {
+    let deployments = github
+        .deployments_with_statuses(owner, repo, here.sha)
+        .await;
+    let Some(deployments) = answered(deployments)? else {
         return unknown("GitHub's record of the deployments can't be read, so it");
     };
+    here.asked(deployments.len());
     let setting = here.setting(state).await;
     for id in runs {
         let found = there.iter().find(|r| r["id"].as_u64() == Some(*id));
@@ -743,27 +819,64 @@ pub(super) async fn check_held_back(
             return unknown("the check runs another branch's workflow file, so it");
         }
         if recorded_live(run.id, &deployments) {
-            return held_back(&Reach::Production(run.name));
+            return Ok(held_back(&Reach::Production(run.name)));
         }
         let path = run.path.split('@').next().unwrap_or("");
-        let Ok(yaml) = github
-            .read_file(here.owner, here.repo, path, here.sha)
-            .await
-        else {
+        here.asked(2);
+        let Some(yaml) = answered(github.read_file(owner, repo, path, here.sha).await)? else {
             return unknown("the check's workflow file can't be read, so it");
         };
-        let ran = jobs_of(github, (here.owner, here.repo), run.id).await;
-        let files = called(github, here, &yaml).await;
-        let reach = here.reach(&as_run(&run), &yaml, &ran, &files, &setting).1;
-        let why = match held_back(&reach) {
-            None => held_back(&chained(state, github, here, &run.name).await),
-            why => why,
+        let ran = jobs_now(github, (owner, repo), run.id).await?;
+        // A pull request's run has the files of its merge with the base.
+        let merged = match run.event.as_str() {
+            "pull_request" => merged_file(github, here, path).await?,
+            _ => None,
         };
-        if why.is_some() {
-            return why;
+        // The same text may still use files the base changed.
+        let merged = merged
+            .filter(|(_, y)| *y != yaml || !ds::calls(y).is_empty() || !ds::actions(y).is_empty());
+        let mut versions = vec![(here.sha.to_string(), yaml)];
+        versions.extend(merged);
+        for (sha, yaml) in &versions {
+            let at = At { sha, ..*here };
+            let (files, later) = called(github, &at, yaml).await;
+            if later {
+                return Err(NotNow);
+            }
+            let reach = here.reach(&as_run(&run), yaml, &ran, &files, &setting).1;
+            if let Some(why) = held_back(&reach) {
+                return Ok(Some(why));
+            }
+        }
+        if let Some(why) = held_back(&chained(state, github, here, &run.name).await?) {
+            return Ok(Some(why));
         }
     }
-    None
+    Ok(None)
+}
+
+/// The workflow file as the pull request's merge with its base has it, and
+/// the commit it is at: GitHub's own merge, else the base as it is now.
+/// `None` when it is in neither.
+async fn merged_file(
+    github: &GitHubClient,
+    here: &At<'_>,
+    path: &str,
+) -> Result<Option<(String, String)>, NotNow> {
+    let (owner, repo) = (here.owner, here.repo);
+    here.asked(2);
+    let Some(p) = answered(github.get_pull_request(owner, repo, here.pull).await)? else {
+        return Ok(None);
+    };
+    for at in [&p["merge_commit_sha"], &p["base"]["ref"]] {
+        let Some(at) = at.as_str().filter(|a| !a.is_empty()) else {
+            continue;
+        };
+        if let Some(y) = answered(github.read_file(owner, repo, path, at).await)? {
+            return Ok(Some((at.to_string(), y)));
+        }
+    }
+    Ok(None)
 }
 
 /// The setting that says where a workflow deploys, for a team whose files
@@ -803,7 +916,9 @@ async fn run_again(
         return Again::No(why);
     }
     for r in &runs {
-        if let Some(why) = held_back(&chained(state, github, &At::merge(msg), &r.name).await) {
+        let after = chained(state, github, &At::merge(msg), &r.name).await;
+        let after = after.unwrap_or_else(|NotNow| Reach::Unknown(OTHERS.to_string()));
+        if let Some(why) = held_back(&after) {
             return Again::No(why);
         }
     }

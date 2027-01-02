@@ -623,6 +623,7 @@ pub fn examples() -> Vec<Standing> {
             checks: vec!["e2e / tabs".into()],
             starts_again: true,
             held: String::new(),
+            unread: false,
         }),
         ci_ended: true,
         ..red()

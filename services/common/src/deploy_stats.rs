@@ -495,15 +495,16 @@ struct InnerJob {
     speaks: bool,
     /// The workflow it stands for can't be read.
     unread: bool,
-    /// Nothing it runs releases anything ([`only_checks`]); read only when a
-    /// check is asked about.
+    /// It is known to release nothing ([`Checked::harmless`]); read only
+    /// when a check is asked about.
     checks: bool,
 }
 
-/// Words that say something is released, in a name, a command or an action.
+/// Words that say something is released, in a name, a command or an action;
+/// so does one that starts with `deploy` or `publish`.
 const RELEASES: &[&str] = &[
     "promote",
-    "publish",
+    "redeploy",
     "ship",
     "rollout",
     "rollback",
@@ -512,24 +513,30 @@ const RELEASES: &[&str] = &[
     "destroy",
 ];
 /// Commands that reach a place outside the run whatever their words say.
+#[rustfmt::skip]
 const REACHES: &[&str] = &[
-    "ansible", "argocd", "aws", "az", "gcloud", "gsutil", "helm", "heroku", "kubectl", "netlify",
-    "pulumi", "push", "rsync", "scp", "ssh", "vercel",
+    "amplify", "ansible", "argocd", "aws", "az", "cap", "capistrano", "cdk", "copilot", "doctl",
+    "eas", "eb", "ecs", "fastlane", "firebase", "fly", "flyctl", "gcloud", "goreleaser", "gsutil",
+    "helm", "helmfile", "heroku", "kamal", "kubectl", "netlify", "nomad", "opentofu", "pulumi",
+    "push", "railway", "rsync", "sam", "scp", "serverless", "sftp", "skaffold", "skopeo", "sls",
+    "ssh", "sst", "surge", "terraform", "terragrunt", "tofu", "twine", "vercel", "wrangler",
 ];
-/// What a job's token may write that can release, or start what does.
-const RELEASE_GRANTS: &[&str] = &[
-    "actions",
-    "contents",
-    "deployments",
-    "id-token",
-    "packages",
-    "pages",
+/// What a job's token may write without being able to release, or to start
+/// what does. Any other write grant may.
+const HARMLESS_GRANTS: &[&str] = &[
+    "checks",
+    "discussions",
+    "issues",
+    "pull-requests",
+    "security-events",
+    "statuses",
 ];
 
 fn releases(text: &str) -> bool {
-    words(text)
-        .iter()
-        .any(|w| w.starts_with("deploy") || RELEASES.contains(&w.as_str()))
+    words(text).iter().any(|w| {
+        let starts = ["deploy", "publish"].iter().any(|r| w.starts_with(r));
+        starts || RELEASES.contains(&w.as_str())
+    })
 }
 
 /// Whether a name says its job releases something.
@@ -577,50 +584,79 @@ pub fn actions(yaml: &str) -> Vec<String> {
     out
 }
 
-/// Whether no step releases anything, its own actions' steps too (`files`:
-/// by folder). One that isn't there can't be read, so it may.
-fn steps_only_check(
-    steps: Option<&serde_yaml::Value>,
-    files: &HashMap<String, String>,
-    deep: usize,
-) -> bool {
-    let text = |s: &serde_yaml::Value, k: &str| {
-        let v = s.get(k).and_then(|v| v.as_str());
-        v.unwrap_or("").to_string()
-    };
-    let steps = steps.and_then(|s| s.as_sequence());
-    steps.into_iter().flatten().all(|s| {
-        if releases(&text(s, "name")) || command_releases(&text(s, "run")) {
-            return false;
-        }
-        let uses = text(s, "uses");
-        if let Some(own) = uses.strip_prefix("./") {
-            let file = files.get(own.trim_end_matches('/'));
-            let Some(doc) = file
-                .filter(|_| deep < CALLS_DEEP)
-                .and_then(|y| serde_yaml::from_str::<serde_yaml::Value>(y).ok())
-            else {
-                return false;
-            };
-            let runs = doc.get("runs");
-            return !says_release(own)
-                && runs.is_some()
-                && !names_a_release_secret(&doc)
-                && steps_only_check(runs.and_then(|r| r.get("steps")), files, deep + 1);
-        }
-        let pushes = match s.get("with").and_then(|w| w.get("push")) {
-            None | Some(serde_yaml::Value::Null) => false,
-            Some(v) => v.as_bool() != Some(false) && v.as_str() != Some("false"),
-        };
-        let action = uses.split('@').next().unwrap_or("");
-        // Signing in to a cloud, or a release by another name.
-        let reaches = ["credentials", "login", "auth"];
-        !pushes
-            && !says_release(action)
-            && !words(action).iter().any(|w| {
-                reaches.contains(&w.as_str()) || (w != "push" && REACHES.contains(&w.as_str()))
-            })
+/// Every text in `v`, keys too.
+fn texts(v: &serde_yaml::Value, out: &mut Vec<String>) {
+    match v {
+        serde_yaml::Value::String(t) => out.push(t.clone()),
+        serde_yaml::Value::Sequence(l) => l.iter().for_each(|x| texts(x, out)),
+        serde_yaml::Value::Mapping(m) => m.iter().for_each(|(k, x)| {
+            texts(k, out);
+            texts(x, out);
+        }),
+        serde_yaml::Value::Tagged(t) => texts(&t.value, out),
+        _ => {}
+    }
+}
+
+/// The expressions (`${{ }}`) in `v`, lowercased, the run's own token
+/// always as `github.token`.
+fn expressions(v: &serde_yaml::Value) -> Vec<String> {
+    let mut all = Vec::new();
+    texts(v, &mut all);
+    all.iter()
+        .flat_map(|t| t.split("${{").skip(1))
+        .map(|e| e.split("}}").next().unwrap_or(e).to_ascii_lowercase())
+        .map(|e| {
+            e.replace("secrets.github_token", "github.token")
+                .replace("secrets['github_token']", "github.token")
+        })
+        .collect()
+}
+
+/// Whether `v` reads a secret. The run's own token is none: what it may do
+/// is in the permissions.
+fn reads_a_secret(v: &serde_yaml::Value) -> bool {
+    expressions(v)
+        .iter()
+        .any(|e| words(e).iter().any(|w| w == "secrets"))
+}
+
+/// Whether `v` reads the run's own token, or all of `github` with it.
+fn reads_the_token(v: &serde_yaml::Value) -> bool {
+    expressions(v).iter().any(|e| {
+        let e: String = e.chars().filter(|c| !c.is_whitespace()).collect();
+        ["github.token", "github[", "(github)"]
+            .iter()
+            .any(|t| e.contains(t))
     })
+}
+
+/// Whether `v` names production or a release: each text with its key, so
+/// `push: true` and `RAILS_ENV: production` say it, and a switch that is off
+/// says nothing. Conditions and references to other files aren't read.
+fn names_a_release(v: &serde_yaml::Value) -> bool {
+    fn says(t: &str) -> bool {
+        command_releases(t) || strictest_env(t) == Some(Env::Production)
+    }
+    match v {
+        serde_yaml::Value::String(t) => says(t),
+        serde_yaml::Value::Sequence(l) => l.iter().any(names_a_release),
+        serde_yaml::Value::Tagged(t) => names_a_release(&t.value),
+        serde_yaml::Value::Mapping(m) => m.iter().any(|(k, x)| {
+            let key = k.as_str().unwrap_or("");
+            if matches!(key, "if" | "id" | "uses" | "needs" | "permissions") {
+                return false;
+            }
+            let off = match x {
+                serde_yaml::Value::Null => true,
+                serde_yaml::Value::Bool(b) => !b,
+                serde_yaml::Value::String(t) => matches!(t.trim(), "" | "false"),
+                _ => false,
+            };
+            !off && (says(key) || names_a_release(x))
+        }),
+        _ => false,
+    }
 }
 
 /// Whether a secret it reads is named for a release or for production.
@@ -633,29 +669,248 @@ fn names_a_release_secret(v: &serde_yaml::Value) -> bool {
     })
 }
 
-/// Whether a job of a workflow file only checks: no name, step, action,
-/// permission or secret of it says it releases anything. The file is the
-/// evidence; a job that names an `environment:` is read by that instead.
-fn only_checks(yaml: &str, key: &str, files: &HashMap<String, String>) -> bool {
-    let doc: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap_or_default();
-    let Some(job) = doc.get("jobs").and_then(|j| j.get(key)) else {
-        return false;
+/// What a job's token may do.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Token {
+    /// No `permissions:` says it: the repository's default, which may be
+    /// everything.
+    #[default]
+    Unsaid,
+    /// Nothing that releases.
+    Harmless,
+    /// It can release, or start what does.
+    Releases,
+}
+
+impl Token {
+    fn of(permissions: &serde_yaml::Value) -> Token {
+        let harmless = match permissions {
+            serde_yaml::Value::Mapping(m) => m.iter().all(|(k, v)| {
+                matches!(v.as_str(), Some("read" | "none"))
+                    || k.as_str().is_some_and(|k| HARMLESS_GRANTS.contains(&k))
+            }),
+            v => v.as_str() == Some("read-all"),
+        };
+        match harmless {
+            true => Token::Harmless,
+            false => Token::Releases,
+        }
+    }
+}
+
+/// Whether a job runs on a machine of GitHub's own, and on no other. One of
+/// the team's may reach anything from where it stands.
+fn hosted(job: &serde_yaml::Value) -> bool {
+    let label = |l: &str| {
+        let mut parts = l.split('-');
+        let known = matches!(parts.next(), Some("ubuntu" | "windows" | "macos"));
+        let version = parts.next().is_some_and(|v| {
+            v == "latest" || (!v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == '.'))
+        });
+        known && version && parts.all(|p| matches!(p, "arm" | "intel" | "large" | "xlarge"))
     };
-    let name = job.get("name").and_then(|n| n.as_str()).unwrap_or("");
-    let may_write = match job.get("permissions").or_else(|| doc.get("permissions")) {
-        Some(serde_yaml::Value::Mapping(m)) => m.iter().any(|(k, v)| {
-            v.as_str() == Some("write") && k.as_str().is_some_and(|k| RELEASE_GRANTS.contains(&k))
-        }),
-        Some(v) => v.as_str() == Some("write-all"),
-        None => false,
+    // `${{ matrix.os }}`: every value it can take.
+    let each = |name: &str| {
+        let matrix = job.get("strategy").and_then(|s| s.get("matrix"));
+        let list = matrix
+            .and_then(|m| m.get(name))
+            .and_then(|l| l.as_sequence());
+        let more = matrix
+            .and_then(|m| m.get("include"))
+            .and_then(|l| l.as_sequence());
+        let more = more.into_iter().flatten().filter_map(|i| i.get(name));
+        let all: Vec<&serde_yaml::Value> = list.into_iter().flatten().chain(more).collect();
+        !all.is_empty() && all.iter().all(|v| v.as_str().is_some_and(label))
     };
-    !may_write
-        && !says_release(key)
-        && !says_release(name)
-        && !names_a_release_secret(job)
-        && !doc.get("env").is_some_and(names_a_release_secret)
-        && job.get("steps").is_some_and(|s| s.is_sequence())
-        && steps_only_check(job.get("steps"), files, 0)
+    let one = |l: &str| match l.strip_prefix("${{").and_then(|e| e.strip_suffix("}}")) {
+        Some(e) => e.trim().strip_prefix("matrix.").is_some_and(each),
+        None => label(l),
+    };
+    match job.get("runs-on") {
+        Some(serde_yaml::Value::String(l)) => one(l.trim()),
+        Some(serde_yaml::Value::Sequence(l)) => {
+            l.len() == 1 && l[0].as_str().is_some_and(|l| one(l.trim()))
+        }
+        _ => false,
+    }
+}
+
+/// The steps a job runs, those of this repository's own actions with them,
+/// and those actions' files. `None` when one can't be read.
+fn every_step(
+    steps: Option<&serde_yaml::Value>,
+    files: &HashMap<String, String>,
+    deep: usize,
+) -> Option<(Vec<serde_yaml::Value>, Vec<serde_yaml::Value>)> {
+    let (mut all, mut docs) = (Vec::new(), Vec::new());
+    for s in steps?.as_sequence()? {
+        all.push(s.clone());
+        let own = s.get("uses").and_then(|u| u.as_str());
+        let Some(own) = own.and_then(|u| u.strip_prefix("./")) else {
+            continue;
+        };
+        let file = files
+            .get(own.trim_end_matches('/'))
+            .filter(|_| deep < CALLS_DEEP)?;
+        let doc: serde_yaml::Value = serde_yaml::from_str(file).ok()?;
+        let runs = doc.get("runs")?;
+        if runs.get("steps").is_some() {
+            let (more, deeper) = every_step(runs.get("steps"), files, deep + 1)?;
+            all.extend(more);
+            docs.extend(deeper);
+        }
+        docs.push(doc);
+    }
+    Some((all, docs))
+}
+
+/// The action a step uses, without its version: "" for one of this
+/// repository, which is read by its own steps, and for a step that uses none.
+fn action_of(step: &serde_yaml::Value) -> &str {
+    let uses = step.get("uses").and_then(|u| u.as_str()).unwrap_or("");
+    match uses.starts_with("./") {
+        true => "",
+        false => uses.split('@').next().unwrap_or(""),
+    }
+}
+
+/// Whether an action signs in somewhere, or releases by its own name.
+fn action_releases(action: &str) -> bool {
+    let signs_in = ["credentials", "login", "auth"];
+    says_release(action)
+        || words(action).iter().any(|w| {
+            signs_in.contains(&w.as_str()) || (w != "push" && REACHES.contains(&w.as_str()))
+        })
+}
+
+/// What a job has from the jobs that call its workflow.
+#[derive(Debug, Clone, Default)]
+struct Above {
+    token: Token,
+    /// They give it secrets.
+    secrets: bool,
+    /// They name production or a release, in what they hand over.
+    named: bool,
+}
+
+/// One job of a workflow file, read for a check's re-run.
+struct Checked<'a> {
+    key: &'a str,
+    job: serde_yaml::Value,
+    /// What the workflow file sets for every job.
+    env: serde_yaml::Value,
+    token: Token,
+    above: &'a Above,
+    files: &'a HashMap<String, String>,
+}
+
+impl<'a> Checked<'a> {
+    fn of(
+        yaml: &str,
+        key: &'a str,
+        above: &'a Above,
+        files: &'a HashMap<String, String>,
+    ) -> Option<Checked<'a>> {
+        let doc: serde_yaml::Value = serde_yaml::from_str(yaml).ok()?;
+        let job = doc.get("jobs")?.get(key)?.clone();
+        let said = job.get("permissions").or_else(|| doc.get("permissions"));
+        Some(Checked {
+            key,
+            token: said.map_or(above.token, Token::of),
+            env: doc.get("env").cloned().unwrap_or_default(),
+            job,
+            above,
+            files,
+        })
+    }
+
+    /// What the jobs of a workflow it calls have from it.
+    fn below(&self) -> Above {
+        let handed = self.job.get("with");
+        Above {
+            token: self.token,
+            secrets: self.above.secrets || self.job.get("secrets").is_some(),
+            named: self.above.named
+                || self.job.get("secrets").is_some_and(names_a_release)
+                || handed.is_some_and(names_a_release),
+        }
+    }
+
+    /// Whether it is known to release nothing. A job that didn't run before
+    /// (`failed` is false) must have no power to. The failed ones start with
+    /// every push to the pull request anyway, so for them it is enough that
+    /// nothing in them names production or a release.
+    fn harmless(&self, failed: bool) -> bool {
+        let Some((steps, docs)) = every_step(self.job.get("steps"), self.files, 0) else {
+            return false;
+        };
+        self.without_power(&steps, &docs) || (failed && self.names_nothing(&steps, &docs))
+    }
+
+    /// No secret, no place, no grant that releases, and a machine of
+    /// GitHub's. Where no `permissions:` says what its token may do, nothing
+    /// in it gets that token but GitHub's own actions, and no command of it
+    /// releases: a checkout leaves the token where git finds it.
+    fn without_power(&self, steps: &[serde_yaml::Value], docs: &[serde_yaml::Value]) -> bool {
+        let all = || [&self.job, &self.env].into_iter().chain(docs);
+        let token = match self.token {
+            Token::Releases => false,
+            Token::Harmless => true,
+            Token::Unsaid => {
+                let given = |s: &serde_yaml::Value| {
+                    let action = action_of(s);
+                    !action.is_empty()
+                        && (!action.starts_with("actions/")
+                            || action == "actions/github-script"
+                            || says_release(action))
+                };
+                let runs = |s: &serde_yaml::Value| {
+                    let run = s.get("run").and_then(|r| r.as_str());
+                    run.is_some_and(command_releases)
+                };
+                !all().any(reads_the_token) && !steps.iter().any(|s| given(s) || runs(s))
+            }
+        };
+        token
+            && hosted(&self.job)
+            && self.job.get("environment").is_none()
+            && !self.above.secrets
+            && !all().any(reads_a_secret)
+    }
+
+    /// Nothing in it names production or a release, it has no grant that
+    /// releases, and no action nobody here knows gets a secret.
+    fn names_nothing(&self, steps: &[serde_yaml::Value], docs: &[serde_yaml::Value]) -> bool {
+        let name = self.job.get("name").and_then(|n| n.as_str()).unwrap_or("");
+        let secret = reads_a_secret(&self.env)
+            || self.job.get("env").is_some_and(reads_a_secret)
+            || self.above.secrets;
+        // An action that is a program of its own is not read.
+        let program = |d: &serde_yaml::Value| d.get("runs").and_then(|r| r.get("steps")).is_none();
+        let unknown = |s: &serde_yaml::Value| {
+            let action = action_of(s);
+            let known = ["", "actions", "github"].contains(&action.split('/').next().unwrap_or(""));
+            let own = s.get("uses").is_some() && action.is_empty() && docs.iter().any(program);
+            (!known || own) && (secret || reads_a_secret(s))
+        };
+        let own = |s: &serde_yaml::Value| {
+            let uses = s.get("uses").and_then(|u| u.as_str()).unwrap_or("");
+            uses.starts_with("./") && says_release(uses)
+        };
+        self.token != Token::Releases
+            && !self.above.named
+            && !says_release(name)
+            && !says_release(self.key)
+            && ![&self.job, &self.env]
+                .into_iter()
+                .any(|v| names_a_release(v) || names_a_release_secret(v))
+            && !docs
+                .iter()
+                .any(|d| names_a_release_secret(d) || d.get("runs").is_some_and(names_a_release))
+            && !steps
+                .iter()
+                .any(|s| own(s) || action_releases(action_of(s)) || unknown(s))
+    }
 }
 
 /// Whether GitHub's name for a job is `def`'s own with its expressions
@@ -674,10 +929,19 @@ fn filled_in(def: &JobDef, ran: &str) -> bool {
     regex::Regex::new(&re).is_ok_and(|re| re.is_match(ran))
 }
 
-/// The jobs that run when `def`, a job of `yaml`, does. `check`: whether
-/// each only checks is read too.
+/// What is asked of a workflow file's jobs.
+struct Asked<'a> {
+    yaml: &'a str,
+    /// For a check, each job's steps are read too ([`Checked`]).
+    check: bool,
+    /// The jobs of the file that failed, as GitHub names them.
+    failed: Vec<String>,
+    above: Above,
+}
+
+/// The jobs that run when `def`, a job of `of.yaml`, does.
 fn steps_of(
-    (yaml, check): (&str, bool),
+    of: &Asked<'_>,
     def: &JobDef,
     only: bool,
     called: &HashMap<String, String>,
@@ -685,13 +949,24 @@ fn steps_of(
     callers: &[String],
 ) -> Vec<InnerJob> {
     let own = vec![def.name.clone(), def.key.clone()];
+    let failed: Vec<&String> = of
+        .failed
+        .iter()
+        .filter(|n| is_job(def, n) || (of.check && filled_in(def, n)))
+        .collect();
+    let read = match of.check {
+        true => Checked::of(of.yaml, &def.key, &of.above, files),
+        false => None,
+    };
     let step = InnerJob {
         speaks: only || own.iter().any(|n| says_deploy(n)),
+        checks: read
+            .as_ref()
+            .is_some_and(|r| r.harmless(!failed.is_empty())),
         own,
         callers: callers.to_vec(),
         environment: def.environment.clone(),
         unread: false,
-        checks: check && only_checks(yaml, &def.key, files),
     };
     let Some(path) = called.get(&def.key) else {
         return vec![step];
@@ -719,8 +994,18 @@ fn steps_of(
     let callers = [callers, &step.own].concat();
     let deeper = called_files(yaml);
     let alone = jobs.len() == 1 && step.speaks;
+    let of = Asked {
+        yaml,
+        check: of.check,
+        // GitHub names a called job after the one that calls it.
+        failed: failed
+            .iter()
+            .filter_map(|n| Some(n.split_once(" / ")?.1.to_string()))
+            .collect(),
+        above: read.map(|r| r.below()).unwrap_or_default(),
+    };
     jobs.iter()
-        .flat_map(|d| steps_of((yaml, check), d, alone, &deeper, files, &callers))
+        .flat_map(|d| steps_of(&of, d, alone, &deeper, files, &callers))
         .collect()
 }
 
@@ -843,10 +1128,13 @@ pub fn rerun_reach(
 }
 
 /// [`rerun_reach`] for a check of an open pull request. A job that says
-/// nothing of where it goes is most often a test there, so its steps are
-/// read: one that only checks ([`only_checks`]) stays out of production.
-/// Everything else is read the same way. `files` holds this repository's own
-/// actions too, by folder ([`actions`]).
+/// nothing of where it goes is most often a test there, so it is read: one
+/// that is known to release nothing ([`Checked::harmless`]) stays out of
+/// production. That asks more of the jobs that wait on a failed one, and of
+/// a workflow that starts after (`ran` empty), than of the failed ones,
+/// which every push to the pull request starts. Everything else is read the
+/// same way, and what isn't known to be harmless is not. `files` holds this
+/// repository's own actions too, by folder ([`actions`]).
 pub fn check_reach(
     run: &Value,
     yaml: &str,
@@ -928,6 +1216,16 @@ fn reach_of(
     };
     // Each job of the file with where the ones it stands for go.
     let called = called_files(yaml);
+    let of = Asked {
+        yaml,
+        check,
+        failed: ran
+            .iter()
+            .filter(|j| outcome(&ended(j)) == Some("failed"))
+            .map(name)
+            .collect(),
+        above: Above::default(),
+    };
     let goes: Vec<(&JobDef, Vec<Goes>)> = jobs
         .iter()
         .map(|def| {
@@ -942,7 +1240,7 @@ fn reach_of(
                 };
                 return (def, vec![there]);
             }
-            let steps = steps_of((yaml, check), def, jobs.len() == 1, &called, files, &[]);
+            let steps = steps_of(&of, def, jobs.len() == 1, &called, files, &[]);
             (def, steps.iter().map(|s| step_env(s, place)).collect())
         })
         .collect();
@@ -2274,7 +2572,8 @@ jobs:
         let failed = [("unit", "failure")];
         for plain in [
             "    steps:\n      - uses: actions/checkout@v4\n      - run: npm test\n",
-            "    steps:\n      - run: cargo test --release\n        env:\n          NODE_ENV: production\n",
+            "    steps:\n      - run: cargo test --release\n        env:\n          NODE_ENV: test\n          DEPLOY: false\n",
+            "    steps:\n      - uses: acme/report@v1\n        with:\n          path: out\n",
             "    steps:\n      - uses: ./.github/actions/setup\n      - run: npm test\n",
             "    permissions:\n      contents: read\n    steps:\n      - run: npm test\n        env:\n          KEY: ${{ secrets.NPM_TOKEN }}\n",
             "    steps:\n      - uses: docker/build-push-action@v6\n        with:\n          push: false\n",
@@ -2297,6 +2596,18 @@ jobs:
             "    steps:\n      - run: make it\n        env:\n          KEY: ${{ secrets.PROD_KEY }}\n",
             "    permissions:\n      id-token: write\n    steps:\n      - run: make it\n",
             "    permissions: write-all\n    steps:\n      - run: make it\n",
+            "    permissions:\n      models: write\n    steps:\n      - run: make it\n",
+            "    steps:\n      - uses: cloudflare/wrangler-action@v3\n",
+            "    steps:\n      - run: npx serverless invoke\n",
+            "    steps:\n      - run: make prod\n",
+            "    steps:\n      - run: ./migrate.sh production\n",
+            "    steps:\n      - run: bin/rails db:migrate\n        env:\n          RAILS_ENV: production\n",
+            "    env:\n      TARGET: production\n    steps:\n      - run: make it\n",
+            "    steps:\n      - uses: acme/run@v1\n        with:\n          stack: web-prod\n",
+            "    steps:\n      - uses: acme/run@v1\n        with:\n          command: terraform plan\n",
+            "    steps:\n      - uses: acme/run@v1\n        with:\n          key: ${{ secrets.ACME_KEY }}\n",
+            "    env:\n      KEY: ${{ secrets.ACME_KEY }}\n    steps:\n      - uses: acme/run@v1\n",
+            "    runs-on: [self-hosted, production]\n    steps:\n      - run: make it\n",
             "    environment: ${{ inputs.where }}\n    steps:\n      - run: npm test\n",
             "    uses: acme/shared/.github/workflows/test.yml@v1\n",
         ] {
@@ -2329,6 +2640,114 @@ jobs:
             actions(&job("    steps:\n      - uses: ./.github/actions/setup\n")),
             [".github/actions/setup"]
         );
+    }
+
+    /// A job that didn't run before starts only when it has no power to
+    /// release, whatever its words say or leave out.
+    #[test]
+    fn what_did_not_run_before_needs_to_have_no_power() {
+        let run = json!({"name": "Checks", "path": ".github/workflows/checks.yml"});
+        let mut files = HashMap::new();
+        for (name, steps) in [
+            ("plain", "    - run: npm ci\n"),
+            (
+                "keyed",
+                "    - run: ./x\n      env:\n        K: ${{ secrets.K }}\n",
+            ),
+            ("away", "    - uses: acme/run@v1\n"),
+        ] {
+            let yaml = format!("runs:\n  using: composite\n  steps:\n{steps}");
+            files.insert(format!(".github/actions/{name}"), yaml);
+        }
+        let none = HashMap::new();
+        let unit = "jobs:\n  unit:\n    steps:\n      - run: npm test\n";
+        let reach = |top: &str, after: &str| {
+            let yaml = format!("{top}{unit}  after:\n    needs: unit\n{after}");
+            check_reach(&run, &yaml, &listed(&[("unit", "failure")]), &files, &none).1
+        };
+        let on = "    runs-on: ubuntu-latest\n";
+        let read = "    permissions:\n      contents: read\n      checks: write\n";
+        let steps = "    steps:\n      - run: make it\n";
+        for ok in [
+            // All checks passed.
+            format!("{on}    if: always()\n    steps:\n      - run: test \"${{{{ needs.unit.result }}}}\" = success\n"),
+            format!("{on}    steps:\n      - uses: actions/checkout@v4\n      - run: npm test\n"),
+            format!("{on}    steps:\n      - uses: ./.github/actions/plain\n"),
+            format!("{on}{read}    steps:\n      - uses: acme/run@v1\n        with:\n          token: ${{{{ secrets.GITHUB_TOKEN }}}}\n"),
+            format!("    runs-on: ${{{{ matrix.os }}}}\n    strategy:\n      matrix:\n        os: [ubuntu-24.04, macos-latest]\n{steps}"),
+            // The strict reading knows where it goes.
+            format!("    environment: staging\n{steps}"),
+        ] {
+            assert_eq!(reach("", &ok), Reach::NotProduction, "{ok}");
+        }
+        for not in [
+            // Nothing says where it runs, or it is a machine of the team's.
+            steps.to_string(),
+            format!("    runs-on: self-hosted\n{steps}"),
+            format!("    runs-on: [ubuntu-latest, big]\n{steps}"),
+            format!("    runs-on: ${{{{ matrix.os }}}}\n    strategy:\n      matrix:\n        os: [ubuntu-latest, vault]\n{steps}"),
+            // A secret, in any place it can see.
+            format!("{on}    steps:\n      - run: make it\n        env:\n          K: ${{{{ secrets.K }}}}\n"),
+            format!("{on}    steps:\n      - run: make it\n        env:\n          K: ${{{{ toJSON(secrets) }}}}\n"),
+            format!("{on}{read}    steps:\n      - uses: ./.github/actions/keyed\n"),
+            format!("{on}    steps:\n      - uses: ./.github/actions/gone\n"),
+            // A grant that releases, or the repository's default.
+            format!("{on}    permissions:\n      contents: write\n{steps}"),
+            format!("{on}    permissions: write-all\n{steps}"),
+            format!("{on}    steps:\n      - uses: acme/run@v1\n"),
+            format!("{on}    steps:\n      - uses: ./.github/actions/away\n"),
+            format!("{on}    steps:\n      - uses: actions/github-script@v7\n"),
+            format!("{on}    steps:\n      - run: gh api x\n        env:\n          GH_TOKEN: ${{{{ github.token }}}}\n"),
+            format!("{on}    steps:\n      - uses: actions/checkout@v4\n      - run: git push --tags\n"),
+        ] {
+            let r = reach("", &not);
+            assert_eq!(r, Reach::Unknown("after".into()), "{not}");
+        }
+        // What the whole file sets counts for each job of it.
+        let plain = format!("{on}{steps}");
+        assert_eq!(reach("env:\n  A: b\n", &plain), Reach::NotProduction);
+        let keyed = reach("env:\n  K: ${{ secrets.K }}\n", &plain);
+        assert_eq!(keyed, Reach::Unknown("after".into()));
+        let wide = reach("permissions: write-all\n", &plain);
+        assert!(matches!(wide, Reach::Unknown(_)), "{wide:?}");
+        // The same file starting from the beginning: no job of it ran.
+        let after = format!("jobs:\n  after:\n    steps:\n      - run: make it\n        env:\n          K: ${{{{ secrets.K }}}}\n{on}");
+        let chained = check_reach(&run, &after, &[], &files, &none).1;
+        assert!(matches!(chained, Reach::Unknown(_)), "{chained:?}");
+        let failed = listed(&[("after", "failure")]);
+        let own = check_reach(&run, &after, &failed, &files, &none).1;
+        assert_eq!(own, Reach::NotProduction);
+    }
+
+    /// A called workflow's jobs have what the calling job gives them, and
+    /// only the one of them that failed counts as such.
+    #[test]
+    fn a_called_check_has_what_its_caller_gives_it() {
+        let run = json!({"name": "Checks", "path": ".github/workflows/checks.yml"});
+        let none = HashMap::new();
+        let reach = |caller: &str, inner: &str, ran: &[(&str, &str)]| {
+            let yaml = format!("jobs:\n  call:\n    uses: ./{CALLED}\n{caller}");
+            let files = HashMap::from([(CALLED.to_string(), format!("jobs:\n{inner}"))]);
+            check_reach(&run, &yaml, &listed(ran), &files, &none).1
+        };
+        const CALLED: &str = ".github/workflows/unit.yml";
+        let unit = "  unit:\n    steps:\n      - run: npm test\n";
+        let ran = [("call / unit", "failure")];
+        assert_eq!(reach("", unit, &ran), Reach::NotProduction);
+        let then = |more: &str| {
+            format!("{unit}  sum:\n    needs: unit\n{more}    steps:\n      - run: npm run sum\n")
+        };
+        let hosted = then("    runs-on: ubuntu-latest\n");
+        assert_eq!(reach("", &hosted, &ran), Reach::NotProduction);
+        for (caller, inner) in [
+            ("    secrets: inherit\n", hosted.as_str()),
+            ("    permissions: write-all\n", hosted.as_str()),
+            ("    with:\n      target: production\n", unit),
+            ("", &then("")),
+        ] {
+            let r = reach(caller, inner, &ran);
+            assert!(matches!(r, Reach::Unknown(_)), "{caller}{inner}: {r:?}");
+        }
     }
 
     const CALLS: &str = "name: Deploy\non: push\njobs:\n  deploy-staging:\n    uses: ./.github/workflows/release.yml\n";

@@ -64,6 +64,12 @@ fn cache(key: &str, view: View) {
     }
 }
 
+/// The threads of `repo` are read again, as in a process that just started.
+#[cfg(test)]
+pub(crate) fn forget_threads_of(repo: &str) {
+    CACHE.lock().unwrap().retain(|k, _| !k.contains(repo));
+}
+
 /// What was just written, in the cached view.
 fn remember(key: &str, id: &str, meta: &Meta) {
     if let Ok(mut c) = CACHE.lock() {

@@ -2209,6 +2209,10 @@ pub struct FeedbackMessage {
     /// run yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub said: Vec<Said>,
+    /// A person asked for this round with no words of their own (they pressed
+    /// a button): it is worked on also when the same event would not be.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_person: bool,
 }
 
 /// One comment a round on an open pull request is for.
