@@ -66,6 +66,7 @@ Team comes from the session only. 404 from an older backend means "not served ye
 ```
 `from` entries: `coderhelm`, `ci`, `queue`, `nobody`, `person:<login>`, `team:<org>/<slug>`, `author`.
 `rule`: `repo_rule` | `codeowners` | `required_check` | `team_rule` | `branch_rule` | null.
+`next.code` is the state's code, or for CoderHelm's own pull request the code of its merge standing (`merge_standing::CODES`). `checks_wait_outside` comes with the state `checks_failing`: only something outside the code turns the check green, `text` names it and says what to do, and `from` is who asked for the change.
 `turn`: "you" when the viewer's login is in `from` (or is the author on an author turn).
 
 ### States (exactly one per PR, first match wins)

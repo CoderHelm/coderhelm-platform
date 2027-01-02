@@ -10636,7 +10636,7 @@
             ]
           },
           "code": {
-            "description": "Stable code: `merged`, `closed`, `reviewing`, `fixing_review`,\n`review_changes_requested`, `checks_running`, `checks_failing`,\n`conflict`, `draft`, `auto_merge_off`, `needs_person_approval`,\n`repo_requires_person_review`, `building_plan`, `plan_needs_access`\nor `merging`.",
+            "description": "Stable code: `merged`, `closed`, `reviewing`, `fixing_review`,\n`review_changes_requested`, `checks_running`, `checks_failing`,\n`checks_wait_outside` (a failing check that only something outside\nthe code turns green: `text` names it, `next` says what to do),\n`conflict`, `conflict_refused`, `draft`, `auto_merge_off`, `needs_person_approval`,\n`repo_requires_person_review`, `building_plan`, `plan_needs_access`\nor `merging`.",
             "examples": [
               "auto_merge_off"
             ],

@@ -258,6 +258,14 @@ pub const CORPUS: &[Shape<'static>] = &[
         hold: None,
         standing: "auto_merge_off",
     },
+    Shape {
+        name: "a check that waits on something outside the code",
+        status: "completed",
+        ci_last: "failed",
+        ci_wait: false,
+        hold: None,
+        standing: crate::outside_cause::CODE,
+    },
 ];
 
 #[cfg(test)]

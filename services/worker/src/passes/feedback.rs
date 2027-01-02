@@ -512,6 +512,24 @@ pub async fn run(
     } else {
         Default::default()
     };
+    // The red this run ended on, which only something outside the code turns
+    // green: nothing here to fix. What a person asks is always worked on.
+    let ci_logs = if comments.is_empty()
+        && msg.review_body.trim().is_empty()
+        && super::outside_wait::same_red(
+            state,
+            &github,
+            (&msg.team_id, &msg.run_id),
+            (&msg.repo_owner, &msg.repo_name, msg.pr_number),
+            &failing_checks,
+            &ci_logs,
+        )
+        .await
+    {
+        String::new()
+    } else {
+        ci_logs
+    };
     let mut ci_failure_block = if ci_logs.is_empty() {
         String::new()
     } else {

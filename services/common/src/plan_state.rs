@@ -394,6 +394,40 @@ fn one_line(s: &str, max: usize) -> String {
     crate::truncate_str(&s, max).to_string()
 }
 
+/// What a person is asked when a finished run's pull request waits on one:
+/// the item's kind, the ask and why.
+fn person_ask(s: &crate::merge_standing::Standing, n: u64) -> (&'static str, String, String) {
+    let text = s.text.clone();
+    match s.code.as_str() {
+        "auto_merge_off" => ("merge", format!("Merge pull request #{n}"), text),
+        "conflict_refused" => (
+            "review",
+            format!("Resolve the conflict on pull request #{n}"),
+            text,
+        ),
+        "plan_needs_access" => (
+            "review",
+            format!("Grant the access the plan of pull request #{n} needs"),
+            text,
+        ),
+        crate::outside_cause::CODE => {
+            let permission = s
+                .outside
+                .as_ref()
+                .filter(|c| c.class == crate::outside_cause::Class::Permission);
+            (
+                "checks",
+                match permission {
+                    Some(c) => format!("Grant `{}` to CoderHelm's GitHub App", c.what),
+                    None => format!("Make the change the checks on pull request #{n} wait on"),
+                },
+                format!("{text} {}", s.next),
+            )
+        }
+        _ => ("approval", format!("Approve pull request #{n}"), text),
+    }
+}
+
 /// The chip for one pull request of a run.
 pub fn chip(run: &RunFacts, pr: &PrFacts) -> PrChip {
     let merged = pr.outcome == "merged"
@@ -402,7 +436,9 @@ pub fn chip(run: &RunFacts, pr: &PrFacts) -> PrChip {
         !merged && (pr.outcome == "closed" || (run.prs.len() <= 1 && run.pr_outcome == "closed"));
     let code = run.standing.as_ref().map(|s| s.code.as_str()).unwrap_or("");
     let draft = code == "draft";
-    let checks = if code == "checks_failing" || (code.is_empty() && run.ci_last == "failed") {
+    let checks = if matches!(code, "checks_failing" | crate::outside_cause::CODE)
+        || (code.is_empty() && run.ci_last == "failed")
+    {
         "failed"
     } else if code == "checks_running" || run.status == "awaiting_ci" {
         "running"
@@ -713,18 +749,9 @@ pub fn task_view(task: &TaskFacts, runs: &[RunFacts], waits_on: Option<&str>) ->
         "completed" | "success" => match (&open, r.closed_pr()) {
             (Some(pr), _) => match r.standing.as_ref().filter(|s| s.needs_person) {
                 Some(s) => {
-                    let kind = if s.code == "auto_merge_off" {
-                        "merge"
-                    } else {
-                        "approval"
-                    };
-                    let ask = if kind == "merge" {
-                        format!("Merge pull request #{}", pr.number)
-                    } else {
-                        format!("Approve pull request #{}", pr.number)
-                    };
+                    let (kind, ask, detail) = person_ask(s, pr.number);
                     set(&mut v, TaskState::NeedsYou, ask.clone());
-                    v.needs = Some(needs(kind, ask, s.text.clone(), pr.url.clone(), "open_pr"));
+                    v.needs = Some(needs(kind, ask, detail, pr.url.clone(), "open_pr"));
                 }
                 None => {
                     let detail = r

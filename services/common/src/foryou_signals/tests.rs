@@ -392,6 +392,31 @@ fn checks_failing_on_a_coderhelm_pull_request_can_be_given_to_coderhelm() {
     assert!(go(&w, "theo").returned.is_empty());
 }
 
+#[test]
+fn a_check_only_something_outside_turns_green_says_what_and_offers_no_fix() {
+    let mut w = World {
+        mains: vec![],
+        ..world()
+    };
+    let mut r = rec("acme/web", 79, "coderhelm[bot]");
+    fail(&mut r, "e2e / tabs");
+    w.recs.push(r);
+    let mut rw = row("acme/web", 79, "coderhelm[bot]", "checks_failing", "you");
+    rw.for_person = Some("mara".into());
+    rw.next.code = crate::outside_cause::CODE.into();
+    rw.next.text = "`E2E` waits on a change outside this repository: keep the cache key.".into();
+    assert_eq!(
+        crate::foryou::pr_group(&rw, "mara"),
+        Some(crate::foryou::PrGroup::Returned)
+    );
+    w.rows.push(rw);
+    let s = go(&w, "mara");
+    assert_eq!(keys(&s.returned), ["pr:acme/web#79"]);
+    let item = &s.returned[0];
+    assert!(item["why"].as_str().unwrap().contains("keep the cache key"));
+    assert!(!offers(item, "fix"), "no code change fixes it");
+}
+
 // ── 4. Merge main ───────────────────────────────────────────────────────────
 
 #[test]
@@ -828,6 +853,8 @@ fn a_blocked_merge_reads_the_standing_the_watch_stored() {
         approvals: 0,
         blocked_why: Some(Blocked::Approvals { needed: 1 }),
         file: String::new(),
+        outside: None,
+        ended: false,
     };
     let runs = std::collections::HashMap::from([(
         "run-1".to_string(),

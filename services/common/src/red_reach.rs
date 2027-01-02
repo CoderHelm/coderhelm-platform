@@ -49,6 +49,12 @@ pub const CI_END_OUTSIDE: &str = "needs_outside";
 /// lacks.
 pub const CI_END_PERMISSION: &str = "needs_permission";
 
+/// The place of an outside change whose round named none.
+pub const ELSEWHERE: &str = "outside this repository";
+
+/// The place of a failure the default branch has too.
+pub const DEFAULT_BRANCH: &str = "the default branch";
+
 /// Whether a `ci_end` is one of this module's endings, which let a run be
 /// completed with the check red and the step named before merge.
 pub fn ends_done(ci_end: &str) -> bool {
@@ -187,7 +193,7 @@ pub fn after_round(red: &Red, account: &str) -> Reach {
                 Reach::Outside {
                     what: crate::truncate_str(&what, 300).to_string(),
                     place: if place.is_empty() {
-                        "outside this repository".to_string()
+                        ELSEWHERE.to_string()
                     } else {
                         crate::truncate_str(&place, 160).to_string()
                     },
@@ -219,7 +225,7 @@ pub fn after_round(red: &Red, account: &str) -> Reach {
         },
         None if red.red_on_default => Reach::Outside {
             what: format!("`{}` fails the same way on the default branch", red.check),
-            place: "the default branch".to_string(),
+            place: DEFAULT_BRANCH.to_string(),
         },
         None => Reach::Here {
             why: "the round changed no code and wrote no verdict".to_string(),
@@ -379,7 +385,8 @@ pub fn section(reach: &Reach, check: &str) -> Option<String> {
             "- CoderHelm read the failure, changed no code for it, and stopped its CI fix rounds \
              here instead of retrying the same approach."
                 .to_string(),
-            "- Once that change is made, re-run the check: it needs no code change here."
+            "- Once that change is made, CoderHelm runs the check again by itself when it can, \
+             and goes on when it passes: it needs no code change here."
                 .to_string(),
             "The pull request is ready for review. It isn't merged while this check fails."
                 .to_string(),
@@ -397,7 +404,8 @@ pub fn section(reach: &Reach, check: &str) -> Option<String> {
             ),
             format!(
                 "- Grant `{grant}` to the app once (it holds for every run), or do that step by \
-                 hand, then re-run the check."
+                 hand. CoderHelm runs the check again by itself when it can, and goes on when it \
+                 passes."
             ),
             "The pull request is ready for review. It isn't merged while this check fails."
                 .to_string(),
@@ -431,6 +439,34 @@ pub fn run_note(reach: &Reach, check: &str, earlier: bool) -> String {
             }
         ),
     }
+}
+
+/// The check and the reading a [`run_note`] says; `None` for any other
+/// text.
+pub fn of_note(note: &str) -> Option<(String, Reach)> {
+    let end = [
+        "CoderHelm's CI fix round changed no code",
+        "An earlier run on this ticket read this same failure",
+    ]
+    .iter()
+    .filter_map(|h| note.find(&format!(". {h}")))
+    .min()?;
+    let (check, rest) = note[..end].strip_prefix('`')?.split_once("` ")?;
+    let reach = if let Some(b) = rest.strip_prefix("waits on a change outside this repository: ") {
+        let (what, place) = b.strip_suffix(')')?.rsplit_once(" (where: ")?;
+        Reach::Outside {
+            what: what.into(),
+            place: place.into(),
+        }
+    } else {
+        let b = rest.strip_prefix("needs the GitHub permission `")?;
+        let (grant, what) = b.split_once('`')?;
+        Reach::Permission {
+            grant: grant.into(),
+            what: what.trim_start().trim_start_matches("to ").into(),
+        }
+    };
+    Some((check.into(), reach))
 }
 
 #[cfg(test)]
@@ -593,6 +629,59 @@ mod tests {
         assert_eq!(many.len(), MAX_READINGS);
         let again = readings_from_json(&with_reading(all.clone(), kept));
         assert_eq!(again.len(), 1);
+    }
+
+    #[test]
+    fn the_runs_sentence_reads_back_to_the_same_reading() {
+        for reach in [
+            Reach::Outside {
+                what: "empty the (shared) bucket".into(),
+                place: "staging".into(),
+            },
+            Reach::Permission {
+                grant: "actions:write".into(),
+                what: "start the job".into(),
+            },
+            Reach::Permission {
+                grant: "actions:write".into(),
+                what: String::new(),
+            },
+        ] {
+            for earlier in [true, false] {
+                let note = run_note(&reach, "Deploy Staging", earlier);
+                assert_eq!(
+                    of_note(&note),
+                    Some(("Deploy Staging".to_string(), reach.clone())),
+                    "{note}"
+                );
+            }
+        }
+        assert_eq!(of_note("Error: 2 tabs expected"), None);
+        assert_eq!(
+            of_note(&run_note(&Reach::Here { why: "x".into() }, "c", false)),
+            None
+        );
+    }
+
+    #[test]
+    fn nobody_is_asked_to_run_the_check_again() {
+        for reach in [
+            Reach::Outside {
+                what: "empty the bucket".into(),
+                place: "staging".into(),
+            },
+            Reach::Permission {
+                grant: "actions:write".into(),
+                what: String::new(),
+            },
+        ] {
+            let s = section(&reach, "Deploy Staging").unwrap();
+            assert!(!s.contains("re-run the check"), "{s}");
+            assert!(
+                s.contains("CoderHelm runs the check again by itself"),
+                "{s}"
+            );
+        }
     }
 
     #[test]

@@ -38,6 +38,13 @@ pub struct Facts {
     /// Checks failing on the head (names), and whether any still runs.
     pub failing: Vec<String>,
     pub checks_running: bool,
+    /// What outside the code the head's red check waits on, as the run
+    /// kept it, and whether a re-run CoderHelm started is on. It counts only
+    /// while [`Cause::holds`](crate::outside_cause::Cause::holds).
+    pub outside: Option<crate::outside_cause::Cause>,
+    pub rerunning: bool,
+    /// CoderHelm's fix rounds on the head's red checks have ended.
+    pub ci_ended: bool,
     /// The pull request conflicts with its base.
     pub conflict: bool,
     /// CoderHelm refused to merge the base in, and the refusal stands: the
@@ -82,9 +89,10 @@ pub struct ConflictRefused {
 pub struct Standing {
     /// Stable code: `merged`, `closed`, `reviewing`, `fixing_review`,
     /// `review_changes_requested`, `checks_running`, `checks_failing`,
-    /// `conflict`, `conflict_refused`, `draft`, `auto_merge_off`,
-    /// `needs_person_approval`,
-    /// `repo_requires_person_review`, `merging`.
+    /// `checks_wait_outside`, `conflict`, `conflict_refused`, `draft`,
+    /// `auto_merge_off`, `needs_person_approval`,
+    /// `repo_requires_person_review`, `building_plan`, `plan_needs_access`,
+    /// `merging` ([`CODES`]).
     pub code: String,
     /// What is true now, one sentence.
     pub text: String,
@@ -111,7 +119,36 @@ pub struct Standing {
     /// on any later read.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub file: String,
+    /// What the red check waits on (`checks_wait_outside`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside: Option<crate::outside_cause::Cause>,
+    /// CoderHelm's own work on what this standing names has ended: nothing
+    /// that reads it may promise more of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ended: bool,
 }
+
+/// Every code a standing can have. A new one is added here, to
+/// [`examples`], and to every reader (`standing_readers` walks them).
+pub const CODES: &[&str] = &[
+    "merged",
+    "closed",
+    "building_plan",
+    "conflict_refused",
+    "conflict",
+    crate::outside_cause::CODE,
+    "checks_failing",
+    "fixing_review",
+    "review_changes_requested",
+    "reviewing",
+    "checks_running",
+    "draft",
+    "plan_needs_access",
+    "auto_merge_off",
+    "needs_person_approval",
+    "repo_requires_person_review",
+    "merging",
+];
 
 fn is_zero(n: &u32) -> bool {
     *n == 0
@@ -164,7 +201,19 @@ impl Standing {
             approvals: 0,
             blocked_why: None,
             file: String::new(),
+            outside: None,
+            ended: false,
         }
+    }
+
+    fn with_ended(mut self) -> Standing {
+        self.ended = true;
+        self
+    }
+
+    fn with_outside(mut self, cause: &crate::outside_cause::Cause) -> Standing {
+        self.outside = Some(cause.clone());
+        self
     }
 
     fn with_file(mut self, path: &str) -> Standing {
@@ -245,6 +294,7 @@ impl Standing {
             )
             .ok(),
             "plan_needs_access" => admit(Want::Grant(Grantor::OrgOwner), &self.text).ok(),
+            crate::outside_cause::CODE => self.outside.as_ref()?.person_only(),
             "conflict_refused" => admit(Want::ProductDecision, &conflict_question(&self.file)).ok(),
             _ => None,
         }
@@ -340,8 +390,21 @@ fn decide_raw(repo: &str, f: &Facts) -> Standing {
             none(),
         );
     }
+    if let Some(c) = f
+        .outside
+        .as_ref()
+        .filter(|c| c.holds(&f.head, &f.failing, f.checks_running, f.rerunning))
+    {
+        let link = match c.class {
+            crate::outside_cause::Class::Permission => app_access_url(repo),
+            crate::outside_cause::Class::Outside => none(),
+        };
+        return Standing::new(crate::outside_cause::CODE, c.text(), &c.next(), true, link)
+            .with_outside(c)
+            .with_ended();
+    }
     if !f.failing.is_empty() && !f.checks_running {
-        return Standing::new(
+        let s = Standing::new(
             "checks_failing",
             format!(
                 "Checks fail on `{}`: {}.",
@@ -353,10 +416,16 @@ fn decide_raw(repo: &str, f: &Facts) -> Standing {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-            "CoderHelm fixes them, or says on the pull request why they are not this change's.",
+            if f.ci_ended {
+                "CoderHelm's fix rounds on this commit have ended, and the pull request says \
+                 what they found. A new push is read again."
+            } else {
+                "CoderHelm fixes them, or says on the pull request why they are not this change's."
+            },
             false,
             none(),
         );
+        return if f.ci_ended { s.with_ended() } else { s };
     }
     if f.reviewer_on {
         match &f.own_verdict {
@@ -392,6 +461,7 @@ fn decide_raw(repo: &str, f: &Facts) -> Standing {
                         false,
                         none(),
                     )
+                    .with_ended()
                 };
             }
             // No verdict, or one on an older commit: never shown as the
@@ -509,6 +579,125 @@ fn decide_raw(repo: &str, f: &Facts) -> Standing {
         false,
         none(),
     )
+}
+
+/// One of every standing, as [`decide`] makes it, for the tests that walk
+/// every code through every reader.
+pub fn examples() -> Vec<Standing> {
+    use crate::outside_cause::{Cause, Class};
+    let head = "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432".to_string();
+    let base = || Facts {
+        head: head.clone(),
+        reviewer_on: true,
+        own_verdict: Some(("APPROVE".into(), head.clone())),
+        auto_merge: true,
+        ..Default::default()
+    };
+    let red = || Facts {
+        failing: vec!["e2e / tabs".into()],
+        ..base()
+    };
+    let waits = |class, what: &str, place: &str| Facts {
+        outside: Some(Cause {
+            head: head.clone(),
+            check: "E2E".into(),
+            class,
+            what: what.into(),
+            place: place.into(),
+            checks: vec!["e2e / tabs".into()],
+            starts_again: true,
+        }),
+        ci_ended: true,
+        ..red()
+    };
+    let asked = || Some(("REQUEST_CHANGES".to_string(), head.clone()));
+    let all = vec![
+        Facts {
+            merged: true,
+            ..base()
+        },
+        Facts {
+            closed: true,
+            ..base()
+        },
+        Facts {
+            plan_owed: vec!["acme/api".into()],
+            ..base()
+        },
+        Facts {
+            conflict: true,
+            conflict_refused: Some(ConflictRefused {
+                path: "web/cart.ts".into(),
+                why: "both sides changed the same lines".into(),
+            }),
+            ..base()
+        },
+        Facts {
+            conflict: true,
+            ..base()
+        },
+        waits(
+            Class::Outside,
+            "keep `panel` in the CDN cache key",
+            "the acme-infra repository",
+        ),
+        waits(Class::Permission, "actions:write", "start the preview"),
+        // Words that name what CoderHelm owns: nobody is asked.
+        waits(
+            Class::Outside,
+            "add the preview host to the network allowlist",
+            "the sandbox",
+        ),
+        red(),
+        Facts {
+            ci_ended: true,
+            ..red()
+        },
+        Facts {
+            own_verdict: asked(),
+            working: true,
+            ..base()
+        },
+        Facts {
+            own_verdict: asked(),
+            ..base()
+        },
+        Facts {
+            own_verdict: None,
+            ..base()
+        },
+        Facts {
+            checks_running: true,
+            ..base()
+        },
+        Facts {
+            draft: true,
+            ..base()
+        },
+        Facts {
+            plan_person: crate::person_only::admit(
+                crate::person_only::Want::Grant(crate::person_only::Grantor::OrgOwner),
+                "write access to acme/api for the CoderHelm GitHub app",
+            )
+            .ok(),
+            ..base()
+        },
+        Facts {
+            auto_merge: false,
+            ..base()
+        },
+        Facts {
+            require_human_approval: true,
+            ..base()
+        },
+        Facts {
+            blocked_by_rules: true,
+            approvals_required: 1,
+            ..base()
+        },
+        base(),
+    ];
+    all.iter().map(|f| decide("acme/web", f)).collect()
 }
 
 #[cfg(test)]

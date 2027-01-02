@@ -97,7 +97,16 @@ fn waiting(i: &Inputs) -> Option<String> {
              round runs on them)."
         ),
         "checks_running" => format!("Waiting on: the checks still running on {n}."),
+        "checks_failing" if s.ended => format!(
+            "Waiting on: a new push to {n} (CoderHelm's fix rounds on its failing checks have \
+             ended; the pull request says what they found)."
+        ),
         "checks_failing" => format!("Waiting on: CoderHelm's fix for the failing checks on {n}."),
+        // The cause names something CoderHelm owns: nobody is asked.
+        crate::outside_cause::CODE => format!(
+            "Waiting on: the failing check on {n} to pass, which no code change there fixes. {}",
+            s.text
+        ),
         "conflict" => format!("Waiting on: CoderHelm resolving the conflict on {n}."),
         "draft" => format!("Waiting on: {n} leaving draft (its description says why at the top)."),
         "merging" => format!("Nothing: {n} is approved and CoderHelm merges it."),
@@ -122,6 +131,17 @@ fn person_line(s: &Standing, n: &str) -> String {
         "repo_requires_person_review" => format!(
             "Needs a person: the branch rules on {n} require an approving review from a person, or another rule GitHub enforces (repo rule)."
         ),
+        crate::outside_cause::CODE => match &s.outside {
+            Some(c) if c.class == crate::outside_cause::Class::Permission => format!(
+                "Needs the GitHub permission `{}` on CoderHelm's app before the checks on {n} can \
+                 pass.",
+                c.what
+            ),
+            _ => format!(
+                "Needs a change outside the code before the checks on {n} can pass. {}",
+                s.text
+            ),
+        },
         "auto_merge_off" => {
             format!("Needs a person on your team to merge {n} (auto-merge is off for this repo).")
         }
@@ -151,6 +171,7 @@ fn readiness(i: &Inputs) -> Option<String> {
                     | "closed"
                     | "draft"
                     | "checks_failing"
+                    | crate::outside_cause::CODE
                     | "checks_running"
                     | "conflict"
                     | "conflict_refused"

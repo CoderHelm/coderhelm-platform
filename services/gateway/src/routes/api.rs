@@ -1181,7 +1181,9 @@ pub(crate) fn draft_hold_of(item: &run_search::Item) -> Option<RunDraftHold> {
 pub struct RunMergeStanding {
     /// Stable code: `merged`, `closed`, `reviewing`, `fixing_review`,
     /// `review_changes_requested`, `checks_running`, `checks_failing`,
-    /// `conflict`, `draft`, `auto_merge_off`, `needs_person_approval`,
+    /// `checks_wait_outside` (a failing check that only something outside
+    /// the code turns green: `text` names it, `next` says what to do),
+    /// `conflict`, `conflict_refused`, `draft`, `auto_merge_off`, `needs_person_approval`,
     /// `repo_requires_person_review`, `building_plan`, `plan_needs_access`
     /// or `merging`.
     #[schema(example = "auto_merge_off")]

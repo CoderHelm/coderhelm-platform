@@ -273,10 +273,15 @@ pub mod knowledge;
 pub mod repo_ci;
 // Reading the team's repositories for Chat (overview, files, search).
 pub mod outbound_text;
+/// A red check only something outside the code turns green: the cause, the
+/// commit and the checks it holds for, who acts, and when it is run again.
+pub mod outside_cause;
 /// Whether a text names a repository, by its full or its short name.
 pub mod repo_named;
 pub mod repo_reach;
 pub mod repo_read;
+#[cfg(test)]
+mod standing_readers;
 // The test that every model call site is a metered helper
 pub mod ci_cover;
 /// The lines a pull request carries about its own CI, true for its head.

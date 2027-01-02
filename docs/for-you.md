@@ -43,7 +43,7 @@ What changed that concerns one person, built by `common::foryou_signals::compute
 | `security_sla` | Needs a fix | the repository's owners for an alert or security pull request past its deadline (`pr_overview::Sla`), and the person such a pull request waits on | Open alert or pull request |
 | `sprint_risk` | Needs a fix | the assignee, in the last two days of the sprint, with no pull request naming the ticket | Give to CoderHelm (good or maybe fit), else Open ticket |
 | `re_review` | Reviews | the reviewer whose review is on an older head after the author pushed; says what changed since (commits and files, read from GitHub's compare for at most five) | Review the changes |
-| `checks_failing` | Returned to you | the author, only for checks failing on the head they last pushed, and not flaky, and not what main fails | Open failing check; more: Ask CoderHelm to fix (CoderHelm's own pull request) |
+| `checks_failing` | Returned to you | the author, only for checks failing on the head they last pushed, and not flaky, and not what main fails | Open failing check; more: Ask CoderHelm to fix (CoderHelm's own pull request). A check only something outside the code turns green (`next.code` `checks_wait_outside`) says what that is and what to do, and offers no fix |
 | `needs_merge_main` | Returned to you | the author, for a conflict, or a base that moved 10 or more commits under files the pull request changes; names the files (`drift_files`) | Update from main |
 | `approval_dismissed` | Returned to you | the author; says who approves again | Open pull request |
 | `ready_to_merge` | Returned to you | the author, when the repository needs a person to merge | Open pull request; more: Merge |
