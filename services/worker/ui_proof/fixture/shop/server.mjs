@@ -134,18 +134,21 @@ const server = createServer(async (req, res) => {
     res.writeHead(code, { 'content-type': 'application/json' });
     return res.end('{}');
   }
-  // The first of it at once and the rest twelve seconds later, every time.
-  const late = (type, first, rest) => {
+  // The first of it at once and the rest `secs` later, every time. The driver
+  // gives a page's load ten seconds and a quiet network three, and a check
+  // ten. So the feed's answer comes once its check has missed, and the teas'
+  // script after the press would have been made but before its check is over.
+  const late = (secs, type, first, rest) => {
     res.writeHead(200, { 'content-type': type });
     res.write(first);
-    setTimeout(() => res.end(rest), 12000);
+    setTimeout(() => res.end(rest), secs * 1000);
   };
   if (FULL && path === '/news') {
     const [first, rest] = page('News', '<h1>The news</h1><!--rest--><p>A new tea is in</p>').split('<!--rest-->');
-    return late('text/html; charset=utf-8', first, rest);
+    return late(12, 'text/html; charset=utf-8', first, rest);
   }
-  if (FULL && path === '/data/feed.json') return late('application/json', '{', '}');
-  if (FULL && path === '/teas.js') return late('text/javascript', '/* the teas */', "document.querySelector('#add').addEventListener('click', () => { document.querySelector('#s').textContent = 'The tea is added'; });");
+  if (FULL && path === '/data/feed.json') return late(20, 'application/json', '{', '}');
+  if (FULL && path === '/teas.js') return late(18, 'text/javascript', '/* the teas */', "document.querySelector('#add').addEventListener('click', () => { document.querySelector('#s').textContent = 'The tea is added'; });");
   if (FULL && (path === '/visits' || path === '/pickup')) { res.writeHead(302, { location: path === '/visits' ? '/hello' : '/who' }); return res.end(); }
   if (FULL && path === '/account') { res.writeHead(302, { location: '/welcome' }); return res.end(); }
   const cookie = req.headers.cookie || '';

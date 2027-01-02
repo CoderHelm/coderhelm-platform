@@ -1976,7 +1976,7 @@ export async function runLeg(env, sc, side, sidx, { totalEnd, share }, head) {
   leg.secs = d.secs;
   env.typed.push(...d.typed);
   leg.assertions = d.asserts.map((a) => ({ says: a.says, held: a.held || '', passed: a.passed, error: a.error || '', desktop: rel(a.frame), desktop_full: rel(a.full), phone: '', phone_full: '', phone_passed: null, dropped: a.dropped || '', film_from: 0, film_at: 0 }));
-  if (d.hidden) env.dropped.push(`the recording of "${sc.criterion}" on ${sideWords(cfg, side.name)}: ${d.hidden}, and such a page is never shown`);
+  if (d.hidden) env.dropped.push(`the recording of "${sc.criterion}" on ${sideWords(cfg, side.name)}: ${d.hidden}, so it wasn't kept`);
   if (d.trace) {
     const size = statSync(join(dir, d.trace)).size;
     if (size > cfg.trace_max) {
@@ -2008,7 +2008,7 @@ export async function runLeg(env, sc, side, sidx, { totalEnd, share }, head) {
   const film = async () => {
     if (sc.film && !d.film) leg.no_video = "the browser's pictures couldn't be recorded";
     if (d.film && d.hidden) {
-      leg.no_video = `${d.hidden}, and such a page is never shown`;
+      leg.no_video = `${d.hidden}, so what was recorded wasn't kept`;
       rmSync(join(dir, 'film-raw'), { recursive: true, force: true });
       return;
     }

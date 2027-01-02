@@ -654,7 +654,8 @@ fn a_page_behind_a_link_is_built_before_it_is_timed(shop: &Shop) {
 }
 
 /// The first of a page, or of the answer it waits for, comes at once and the
-/// rest later than a step may take: a quiet answer isn't a finished one.
+/// rest later than a step may take, for the answer later than opening the page
+/// and looking for it take together: a quiet answer isn't a finished one.
 fn a_page_whose_rest_comes_late_is_waited_for(shop: &Shop) {
     let (news, feed) = ("The news tell of the tea", "The shop tells of the kettles");
     let asks = criteria(&[news, feed]);
@@ -670,7 +671,8 @@ fn a_page_whose_rest_comes_late_is_waited_for(shop: &Shop) {
     }
 }
 
-/// The button is there twelve seconds before the script that makes it work.
+/// The button is there eighteen seconds before the script that makes it work:
+/// the page counts as open by then, and a press would meet nothing.
 fn a_press_waits_for_the_script_of_the_page(shop: &Shop) {
     let asks = criteria(&["The tea can be added"]);
     let answer = json!({"scenarios": [{"criterion": 1, "steps": [

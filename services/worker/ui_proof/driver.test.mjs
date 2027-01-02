@@ -627,7 +627,7 @@ test('a sign-in drawn over a page that was fine a moment ago is no failure, and 
   assert.match(missed.error, /asked to sign in/);
   for (const w of ['desktop', 'desktop_full', 'phone', 'phone_full']) assert.equal(missed[w], '', w);
   assert.match(missed.dropped, /asked to sign in/);
-  assert.match(r.leg.no_video, /asked to sign in/);
+  assert.equal(r.leg.no_video, "the page asked to sign in, so what was recorded wasn't kept");
   assert.equal(r.leg.video + r.leg.trace, '');
   assert.ok(r.env.dropped.some((d) => /asked to sign in/.test(d)));
   assert.ok(r.files.length === 4 && r.files.every((f) => /a0-/.test(f)), r.files.join());
