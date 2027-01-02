@@ -409,6 +409,21 @@ async fn one_look_while(
     let ask = json!({"by": "ana@fernway.example", "at": "2026-06-02T10:00:00Z"}).to_string();
     if off {
         row.push((common::ui_proof::ASK_FIELD, json!(ask)));
+    } else {
+        // The criteria's own tests were run on this head before, so what goes
+        // to the coder now is the UI proof's.
+        let done = common::e2e_proof::Proof {
+            criterion: "The cart shows one total line".into(),
+            record: common::ci_repro::Record {
+                head: HEAD.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        row.push((
+            common::e2e_proof::FIELD,
+            json!(common::e2e_proof::to_json(&[done])),
+        ));
     }
     aws.store.put("runs", &row);
     // The sandbox hands out what the driver wrote.
