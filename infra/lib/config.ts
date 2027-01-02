@@ -72,6 +72,30 @@ export interface HybridConfig {
   zoneId?: string;
 }
 
+/**
+ * What stands in front of the hosted deployment's API and chat streams
+ * (split layout; docs/edge-protection.md). Everything is off by default, and
+ * each step is its own deploy.
+ */
+export interface EdgeConfig {
+  /**
+   * The web ACL (lib/edge/firewall.ts): `idle` exists but is attached to
+   * nothing, `count` measures what it would refuse, `block` refuses it.
+   * Going back is one step at a time: block, count, idle, off.
+   */
+  firewall?: "off" | "idle" | "count" | "block";
+  /**
+   * CloudFront in front of the API's domain: `standby` creates it while the
+   * domain still points at API Gateway, `live` points the domain at it.
+   */
+  apiFront?: "none" | "standby" | "live";
+  /**
+   * The key CloudFront adds for the gateway (lib/edge/front-door.ts):
+   * `observe` logs a request without it, `enforce` refuses it.
+   */
+  originLock?: "off" | "observe" | "enforce";
+}
+
 export interface CoderhelmConfig {
   $schema?: string;
   /** The 12-digit AWS account to deploy to. */
@@ -205,6 +229,8 @@ export interface CoderhelmConfig {
     /** A built dashboard (static export) to upload. The installer fills it in. */
     assetDir?: string;
   };
+  /** split only. */
+  edge?: EdgeConfig;
   /**
    * Updates (single-origin only). The updater runs in this account: it
    * checks for releases hourly, emails admins about them, and applies them
@@ -259,6 +285,7 @@ export interface CoderhelmConfig {
 /** The values the stacks use, derived once from the config. */
 export interface ResolvedConfig {
   raw: CoderhelmConfig;
+  edge: Required<EdgeConfig>;
   account: string;
   region: string;
   stage: string;
@@ -583,6 +610,23 @@ export function validateConfig(c: unknown): string[] {
       if (layout === "split" && u.enabled) p.push('updates.enabled: only for layout "single-origin" (the hosted deployment deploys from CI)');
     }
   }
+  if (cfg.edge !== undefined) {
+    const e = cfg.edge as Record<string, unknown> | null;
+    if (typeof e !== "object" || e === null) p.push('edge: an object such as {"firewall": "count"}');
+    else {
+      const allowed: Record<string, string[]> = { firewall: ["off", "idle", "count", "block"], apiFront: ["none", "standby", "live"], originLock: ["off", "observe", "enforce"] };
+      for (const [k, v] of Object.entries(e)) {
+        if (!allowed[k]) p.push(`edge.${k}: not a setting`);
+        else if (!allowed[k].includes(String(v))) p.push(`edge.${k}: one of ${allowed[k].join(", ")}`);
+      }
+      if (layout !== "split") p.push('edge: only for layout "split" (a self-hosted install adds the firewall in AWS: docs/self-host/firewall.md)');
+      if (cfg.region !== "us-east-1") p.push("edge: CloudFront's firewall and certificates live in us-east-1, so the deployment has to be there");
+      if ((e.apiFront ?? "none") !== "none" && !(cfg.split?.zone && cfg.split?.apiDomain)) p.push("edge.apiFront: needs split.zone and split.apiDomain");
+      // The gateway's limits per caller read the caller's address, which only the key vouches for.
+      if (e.apiFront === "live" && (e.originLock ?? "off") === "off") p.push('edge.apiFront: "live" needs edge.originLock "observe" first');
+      if (e.originLock === "enforce" && e.apiFront !== "live") p.push('edge.originLock: "enforce" needs edge.apiFront "live", or every call to the API would be refused');
+    }
+  }
   if (cfg.access !== undefined) {
     const a = cfg.access as Record<string, unknown> | null;
     if (typeof a !== "object" || a === null) p.push('access: an object such as {"mode": "hardened", "owner": "launch", "id": "1a2b3c4d"}');
@@ -655,6 +699,7 @@ export function resolveConfig(cfg: CoderhelmConfig, opts: { skipValidation?: boo
 
   return {
     raw: cfg,
+    edge: { firewall: cfg.edge?.firewall ?? "off", apiFront: cfg.edge?.apiFront ?? "none", originLock: cfg.edge?.originLock ?? "off" },
     account: cfg.account,
     region: cfg.region,
     stage: cfg.stage,

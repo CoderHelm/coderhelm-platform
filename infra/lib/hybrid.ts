@@ -29,6 +29,7 @@ import * as targets from "aws-cdk-lib/aws-route53-targets";
 import * as apigwv2 from "aws-cdk-lib/aws-apigatewayv2";
 import { Construct } from "constructs";
 import { ResolvedConfig } from "./config";
+import { originKeyHeader } from "./edge/front-door";
 import { hostedKeyPolicy, KEY_PENDING_WINDOW } from "./key-policy";
 
 /** contract/reserved_names.json, shared with the gateway (common::hybrid::names). */
@@ -131,6 +132,8 @@ export interface HybridProps {
   cfg: ResolvedConfig;
   httpApi: apigwv2.HttpApi;
   gatewayFunction: lambda.Function;
+  /** The firewall for the fallback site (lib/edge), when it is attached. */
+  webAclArn?: string;
 }
 
 /** The role tag that lets a role use CoderHelm's signing key. */
@@ -180,9 +183,10 @@ export class Hybrid extends Construct {
       comment: `${cfg.prefix} {name}.${h.zone} fallback page`,
       domainNames: [`*.${h.zone}`],
       certificate: cert,
+      webAclId: props.webAclArn,
       minimumProtocolVersion: cloudfront.SecurityPolicyProtocol.TLS_V1_2_2021,
       defaultBehavior: {
-        origin: new origins.HttpOrigin(apiHost, { protocolPolicy: cloudfront.OriginProtocolPolicy.HTTPS_ONLY }),
+        origin: new origins.HttpOrigin(apiHost, { protocolPolicy: cloudfront.OriginProtocolPolicy.HTTPS_ONLY, customHeaders: originKeyHeader(this, cfg) }),
         viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
         allowedMethods: cloudfront.AllowedMethods.ALLOW_GET_HEAD,
         cachePolicy: cache,
