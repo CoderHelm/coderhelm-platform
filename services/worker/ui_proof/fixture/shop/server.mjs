@@ -89,12 +89,27 @@ const PAGES = {
   // Its one link leads to a page that is built when it is first asked for.
   '/recipes': () => page('Recipes', '<h1>Recipes</h1><a href="/recipes/tea">Iced tea</a>'),
   '/recipes/tea': () => page('Iced tea', '<h1>Steep it cold</h1>'),
+  // What shows comes from an answer that begins at once and ends much later.
+  '/feed': () => page('From the shop', `<h1>From the shop</h1><p id="s"></p><script>${says('s')}fetch('/data/feed.json').then((r) => r.json()).then(() => say('The kettles are back'));</script>`),
+  // Nothing happens on a press before the page's script is there.
+  '/teas': () => page('Teas', '<h1>Teas</h1><button id="add">Add the tea</button><p id="s"></p><script async src="/teas.js"></script>'),
+  // A sign-in beneath a box about cookies, and one that can be passed by.
+  '/hello': () => page('Hello', '<h1>Hello</h1><p hidden>Your last visits</p><form><label for="mail">Email</label><input id="mail" type="email"><label for="pw">Password</label><input id="pw" type="password"><button>Sign in</button></form><div style="position:fixed;inset:0;background:#fff;padding:80px"><p>We use cookies</p><button>Accept</button></div>'),
+  '/who': () => page('Who is it', '<h1>Who is it</h1><form><label for="mail">Email</label><input id="mail" type="email"><label for="pw">Password</label><input id="pw" type="password"><button>Sign in</button></form><a href="/pickup/day">Continue as guest</a>'),
+  '/pickup/day': () => page('Pick up', '<h1>Pick a day</h1>'),
   // A page of the shop with passwords of its own, whose button does nothing.
   '/password': () => page('Your password', `<h1>Change your password</h1><form><label for="now">Current password</label><input id="now" type="password"><label for="next">New password</label><input id="next" type="password" autocomplete="new-password"><button type="button">Save</button></form>${variant === 'saved' ? '<p>Your password is changed</p>' : ''}`),
   '/returns': () => page('Returns', `<h1>Returns</h1>${'<p>How to send it back</p>'.repeat(60)}<script>setTimeout(() => { location.href = '/welcome'; }, 3000);</script>`),
   // What is private: in the text, in a field, in a part that comes later and
-  // has a style of its own, and a secret in a marked block.
-  '/profile': () => page('Profile', `<h1>Your profile</h1><p>Written to jane.doe@shopmail.io</p><label for="f">Contact</label><input id="f" value="jane.doe@shopmail.io"><p data-private>${process.env.SHOP_SECRET || 'KELP4821MOSS'}</p>${'<p>A line of the page</p>'.repeat(50)}<div id="late"></div><script>setTimeout(() => { document.querySelector('#late').attachShadow({ mode: 'open' }).innerHTML = '<p data-private>KELP4821MOSS</p>'; }, 2500);</script>`),
+  // has a style of its own, in a closed part that sets its styles itself, and
+  // a secret in a marked block.
+  '/profile': () => page('Profile', `<h1>Your profile</h1><div id="card"></div><script>{
+    const part = document.querySelector('#card').attachShadow({ mode: 'closed' });
+    const own = new CSSStyleSheet();
+    own.replaceSync('p{color:#222;font-size:22px}');
+    part.adoptedStyleSheets = [own];
+    part.innerHTML = '<p>Member card</p><p data-private>KELP4821MOSS</p>';
+  }</script><p>Written to jane.doe@shopmail.io</p><label for="f">Contact</label><input id="f" value="jane.doe@shopmail.io"><p data-private>${process.env.SHOP_SECRET || 'KELP4821MOSS'}</p>${'<p>A line of the page</p>'.repeat(50)}<div id="late"></div><script>setTimeout(() => { document.querySelector('#late').attachShadow({ mode: 'open' }).innerHTML = '<p data-private>KELP4821MOSS</p>'; }, 2500);</script>`),
 };
 
 const built = new Map();
@@ -119,6 +134,19 @@ const server = createServer(async (req, res) => {
     res.writeHead(code, { 'content-type': 'application/json' });
     return res.end('{}');
   }
+  // The first of it at once and the rest twelve seconds later, every time.
+  const late = (type, first, rest) => {
+    res.writeHead(200, { 'content-type': type });
+    res.write(first);
+    setTimeout(() => res.end(rest), 12000);
+  };
+  if (FULL && path === '/news') {
+    const [first, rest] = page('News', '<h1>The news</h1><!--rest--><p>A new tea is in</p>').split('<!--rest-->');
+    return late('text/html; charset=utf-8', first, rest);
+  }
+  if (FULL && path === '/data/feed.json') return late('application/json', '{', '}');
+  if (FULL && path === '/teas.js') return late('text/javascript', '/* the teas */', "document.querySelector('#add').addEventListener('click', () => { document.querySelector('#s').textContent = 'The tea is added'; });");
+  if (FULL && (path === '/visits' || path === '/pickup')) { res.writeHead(302, { location: path === '/visits' ? '/hello' : '/who' }); return res.end(); }
   if (FULL && path === '/account') { res.writeHead(302, { location: '/welcome' }); return res.end(); }
   const cookie = req.headers.cookie || '';
   const send = (code, html, headers = {}) => {

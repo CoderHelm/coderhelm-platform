@@ -198,12 +198,13 @@ The causes were in the loop, not only in prompt wording:
    the pages behind its links where their address can be read. A check that
    misses while the app's own server still owes the page an answer waits for
    it once, inside its own share of the proof's time; a press is never made
-   twice. A film, and an answer that began and went quiet, aren't waited for;
-   a request that is never answered at all can't be told from a page still
-   being built, so a check that misses beside it couldn't be made. The driver records which
-   hosts a
-   page asked and never heard from, sockets and event streams included: a
-   check that doesn't pass on such a page is "couldn't check" with those hosts
+   twice, and waits for the scripts the page is still getting. A film isn't
+   waited for. An answer a script asked for that began and went quiet is, once;
+   after that it counts as one the page keeps open. The page itself and its
+   scripts never do. A request that is never answered at all can't be told from
+   a page still being built, so a check that misses beside it couldn't be made.
+   The driver records which hosts a page asked and never heard from, sockets
+   and event streams included: a check that doesn't pass on such a page is "couldn't check" with those hosts
    named, never "failed". The sandbox's proxy marks its own refusals
    (`X-CoderHelm-Egress`), since a browser shows one of a plain http request
    like any site's answer. A video starts with the first picture that has something on it,
@@ -241,8 +242,12 @@ The causes were in the loop, not only in prompt wording:
    field of its own (a checkout, a registration, a changed password) isn't
    one, nor is a page where an earlier check of the scenario passed while the
    same form was on it. Unsure, the check couldn't be made and the look isn't
-   kept. A scenario that comes to such a page keeps no picture, video or
-   trace of it. A video that is
+   kept. A scenario that comes to such a page, if only on its way to another,
+   keeps no picture, video or trace of it; one whose own address it was
+   written to open is the page under test. A closed shadow root written
+   in a page's HTML can't be reached from outside, so what is private in it
+   isn't painted over; an email address in a picture of it is still found by
+   the OCR. A video that is
    missing says why (`Leg::no_video`). What is private is painted over before
    every picture, and only media the results name leave the sandbox. The
    setting is read again when the proof is there; turned off, what was made

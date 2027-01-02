@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { readyPort, hitsIn, scrub, bareUrl, zipTexts, maskCss, joinPath, parts, reservedEmail, timeline, onVideo, chapterFile, STILL_MS, CHAPTER_MS, unreachedHost, missingWords, UNANSWERED_MS, changedAt, noFilm, MIN_FILM_MS, sessionValues, keepsTrace, heldBy, askedOf, compareBroke, unproven, hasVerdict, asksToSignIn, formKind, aheadOf, handOut, watchNetwork, signsInItself, attempt, longerWait, shareEnd, warmTime, runLeg } from './driver.mjs';
+import { readyPort, hitsIn, scrub, bareUrl, zipTexts, maskCss, joinPath, parts, reservedEmail, timeline, onVideo, chapterFile, STILL_MS, CHAPTER_MS, unreachedHost, missingWords, UNANSWERED_MS, changedAt, noFilm, MIN_FILM_MS, sessionValues, keepsTrace, heldBy, askedOf, compareBroke, unproven, hasVerdict, asksToSignIn, formKind, aheadOf, handOut, watchNetwork, signsInItself, attempt, longerWait, shareEnd, warmTime, runLeg, kindOf } from './driver.mjs';
 
 const patterns = {
   email: String.raw`[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}`,
@@ -238,10 +238,21 @@ test('a film, an answer gone quiet and a wait made before hold no check up', asy
     assert.deepEqual(net.waiting(), ['GET /feed']);
     made.page.emit('response', { request: () => feed, url: feed.url, headers: () => ({}), status: () => 200 });
     assert.deepEqual(net.waiting(), ['GET /feed'], 'it just began');
+    // The page itself and a script of it, begun and gone quiet.
+    for (const [path, type] of [['/news', 'document'], ['/app.js', 'script']]) {
+      const r = made.begin(path, type);
+      made.page.emit('response', { request: () => r, url: r.url, headers: () => ({}), status: () => 200 });
+    }
     Date.now = () => real() + UNANSWERED_MS + 1;
-    assert.deepEqual(net.waiting(), []);
+    // The rest of it may still be made: it is waited for once.
+    assert.deepEqual(net.waiting(), ['GET /feed', 'GET /news', 'GET /app.js']);
+    net.waited();
+    assert.deepEqual(net.waiting(), ['GET /news', 'GET /app.js']);
+    assert.deepEqual(net.scripts(), ['GET /app.js']);
+    made.page.emit('requestfinished', made.begin('/other.js', 'script'));
+    assert.equal(net.scripts().length, 1);
     made.begin('/data.json', 'fetch');
-    assert.deepEqual(net.waiting(), ['GET /data.json'], 'never answered: still being built');
+    assert.deepEqual(net.waiting().slice(2), ['GET /data.json'], 'never answered: still being built');
   } finally { Date.now = real; }
 });
 
@@ -283,6 +294,19 @@ test('what the fields on a page say it is', () => {
   assert.equal(kind([]), 'none');
 });
 
+test('what is drawn over a page hides no sign-in, and a sign-in over a page is one', () => {
+  const g = (more) => ({ passwords: 0, fresh: false, names: 0, others: 0, aside: false, says: [], ...more });
+  const page = (groups, front) => kindOf({ title: 'Fernway', heading: '', lang: 'en', ways: false, groups, front: front && { heading: '', groups: front } });
+  const login = g({ names: 1, passwords: 1, says: ['Sign in'] });
+  const checkout = g({ names: 1, others: 3, says: ['Pay'] });
+  // Under a cookie banner, and under a newsletter that asks for an email.
+  assert.equal(page([login, g({ says: ['Accept'] })], [g({ says: ['Accept'] })]), 'sign_in');
+  assert.equal(page([login, g({ names: 1, says: ['Subscribe'] })], [g({ names: 1, says: ['Subscribe'] })]), 'sign_in');
+  assert.equal(page([checkout, login], [login]), 'sign_in', 'over a checkout');
+  assert.equal(page([checkout, login]), 'app', 'beside it, it is an offer');
+  assert.equal(page([checkout], [g({ says: ['Accept'] })]), 'app');
+});
+
 test('one rule says whether a page asks to sign in, for a scenario and for a look', () => {
   const ask = (more) => asksToSignIn({ asked: '/cart', at: '/cart', ...more });
   assert.equal(ask({}), 'no');
@@ -301,6 +325,13 @@ test('one rule says whether a page asks to sign in, for a scenario and for a loo
   // By name alone: in doubt only where the browser was sent.
   assert.equal(ask({ form: 'name' }), 'no');
   assert.equal(ask({ at: '/hello', sent: true, form: 'name' }), 'unsure');
+  // A page below the one that was asked for is still that one.
+  assert.equal(ask({ at: '/cart/contact', sent: true, form: 'name' }), 'no');
+  assert.equal(ask({ at: '/cart/contact', sent: true, form: 'own_act' }), 'no');
+  assert.equal(ask({ at: '/cart/contact', sent: true, form: 'sign_in' }), 'yes');
+  assert.equal(ask({ at: '/cart/contact', sent: true, form: 'unsure' }), 'unsure');
+  assert.equal(ask({ at: '/cartons', sent: true, form: 'name' }), 'unsure');
+  assert.equal(ask({ asked: '/', at: '/hello', sent: true, form: 'name' }), 'unsure', 'everything is below the first page');
   // Where a check of the scenario passed, it is the page, until it moves or
   // a sign-in is drawn on it.
   const passed = (form) => ({ at: '/cart', form });
@@ -450,8 +481,10 @@ test('what a check looks for is real when the code or the page holds it', () => 
 /** A browser with no pictures: pages are kept as what is on them, and a press
  *  does what the page says. `site`: each path's page: its `form`, `texts`,
  *  `buttons` (what a press does to the page) and how its answer comes. */
-function madeUp(site) {
+function madeUp(site, slowTry = 0) {
   const pressed = [];
+  // How each press, and each try before it, was asked for.
+  const tries = [];
   const scripts = [];
   const own = 'http://localhost:5173';
   const context = {
@@ -500,6 +533,8 @@ function madeUp(site) {
       fill: async () => {},
       pressSequentially: async () => {},
       click: async (o = {}) => {
+        tries.push(o);
+        if (o.trial && slowTry) await new Promise((ok) => setTimeout(ok, slowTry));
         if (!there(name)) throw new Error(`waiting for ${name}: timed out`);
         if (o.trial || !on.buttons[name]) return;
         pressed.push(`${name} on ${url.slice(own.length)}`);
@@ -525,7 +560,7 @@ function madeUp(site) {
   });
   frame.evaluate = async () => ({ title: 'Fernway', heading: '', lang: 'en', ways: false, size: 1, groups: on.form ? [on.form] : [] });
   context.newPage = async () => page;
-  return { context, page, pressed, scripts, begin, answer, own };
+  return { context, page, pressed, tries, scripts, begin, answer, show, own };
 }
 
 const LOGIN = { passwords: 1, fresh: false, names: 1, others: 0, aside: false, says: ['Sign in'] };
@@ -671,4 +706,94 @@ test('a socket that ended with no answer to its handshake never reached its host
   // The app's own is the app's doing.
   fails(socket('localhost:5173'), 'Establishing a tunnel via proxy server failed.');
   assert.deepEqual([...net.unreached()].sort(), ['live.example', 'other.example', 'silent.example']);
+});
+
+test('the rest of a page that comes late is waited for', async () => {
+  const late = (made, env) => {
+    env.cfg.warm_ms = 9000;
+    const { goto } = made.page;
+    made.page.goto = async (u) => {
+      const r = await goto(u);
+      const rest = made.begin('/orders.json', 'fetch');
+      made.page.emit('response', { request: () => rest, url: rest.url, headers: () => ({}), status: () => 200 });
+      // Well past the time after which an answer counts as quiet.
+      setTimeout(() => { made.show('/orders/all'); made.page.emit('requestfinished', rest); }, UNANSWERED_MS + 2500);
+      return r;
+    };
+  };
+  const site = { '/orders': { texts: ['Your orders'] }, '/orders/all': { texts: ['Teapot'] } };
+  const { leg } = await ranOn(site, [{ do: 'goto', path: '/orders' }, sees('Teapot')], late);
+  assert.equal(leg.assertions[0].passed, true, JSON.stringify(leg));
+  assert.equal(leg.assertions[0].phone_passed, true);
+});
+
+test('a sign-in a scenario only passes through is on no video, and what comes after it has its picture', async () => {
+  const site = {
+    '/checkout': { texts: ['Who is there?'], form: LOGIN, buttons: { 'Continue as guest': ({ go }) => go('/checkout/day') } },
+    '/checkout/day': { texts: ['Choose a day'] },
+  };
+  const { leg, files } = await ranOn(site, [{ do: 'goto', path: '/checkout' }, click('Continue as guest'), sees('Choose a day')]);
+  const [day] = leg.assertions;
+  assert.equal(day.passed, true, JSON.stringify(leg));
+  assert.ok(day.desktop && day.phone && !day.dropped);
+  assert.match(leg.no_video, /asked to sign in/);
+  assert.equal(leg.video + leg.trace, '');
+  assert.ok(files.length === 4 && files.every((f) => /a0-/.test(f)), files.join());
+  // A check that passes on the sign-in itself has no picture of it.
+  const on = await ranOn(site, [{ do: 'goto', path: '/checkout' }, sees('Who is there?'), sees('Who is there?')]);
+  for (const a of on.leg.assertions) assert.ok(a.passed && !a.desktop && !a.phone && /asked to sign in/.test(a.dropped), JSON.stringify(a));
+  assert.deepEqual(on.files, []);
+});
+
+test('a press waits for the scripts of the page, and one made without them proves nothing', async () => {
+  const steps = [{ do: 'goto', path: '/one' }, click('Add'), sees('It is added')];
+  const page = (comes) => {
+    let ready = false;
+    let come = () => {};
+    const site = { '/one': { texts: [], buttons: { Add: ({ draw }) => (ready ? draw({ texts: ['It is added'] }) : come()) } } };
+    return ranOn(site, steps, (made, env) => {
+      env.cfg.warm_ms = 2000;
+      const { goto } = made.page;
+      made.page.goto = async (u) => {
+        ready = false;
+        const r = await goto(u);
+        const script = made.begin('/app.js', 'script');
+        come = () => { ready = true; made.answer(script); };
+        if (comes) setTimeout(come, comes);
+        return r;
+      };
+    });
+  };
+  const late = await page(900);
+  assert.equal(late.leg.assertions[0].passed, true, JSON.stringify(late.leg));
+  assert.equal(late.pressed.length, 2);
+  // Here it only comes once the press was made.
+  const never = await page(0);
+  assert.equal(never.leg.assertions[0].passed, null, JSON.stringify(never.leg));
+  assert.deepEqual(never.leg.waiting, ['GET /app.js']);
+});
+
+test('the press itself has time enough, whatever the try before it took', async () => {
+  const made = madeUp({ '/one': { texts: [], buttons: { Continue: () => {} } } }, 250);
+  const net = await watchNetwork(made.context, made.page, { url: made.own, local: true });
+  await made.page.goto(`${made.own}/one`);
+  assert.equal(await attempt({ page: made.page, net, s: click('Continue'), act: {}, base: made.own, time: 260 }), '');
+  const [tried, done] = made.tries;
+  assert.ok(tried.trial && !done.trial && done.timeout >= 2000, JSON.stringify(made.tries));
+});
+
+test('a page that came and still gets its rest is not asked for again', async () => {
+  const made = madeUp({ '/news': { texts: ['News'] } });
+  const net = await watchNetwork(made.context, made.page, { url: made.own, local: true });
+  let asked = 0;
+  let whole = false;
+  const { goto } = made.page;
+  made.page.goto = async (u) => { asked += 1; return goto(u); };
+  made.page.waitForLoadState = async () => { if (!whole) throw new Error('Timeout 100ms exceeded.'); };
+  const act = {};
+  const go = () => attempt({ page: made.page, net, s: { do: 'goto', path: '/news' }, act, base: made.own, time: 100 });
+  assert.match(await go(), /Timeout/);
+  whole = true;
+  assert.equal(await go(), '');
+  assert.equal(asked, 1);
 });

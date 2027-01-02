@@ -388,7 +388,7 @@ fn the_whole_proof_in_a_real_browser() {
     let shop = Shop::open();
     // A proof kept of the same head, for the case that looks at it later.
     let films = std::cell::RefCell::new(None);
-    let cases: [(&str, &dyn Fn()); 10] = [
+    let cases: [(&str, &dyn Fn()); 13] = [
         ("a video asked for with nothing to check", &|| {
             layout_alone_gets_a_look_that_claims_nothing(&shop)
         }),
@@ -406,6 +406,15 @@ fn the_whole_proof_in_a_real_browser() {
         }),
         ("a page behind a link", &|| {
             a_page_behind_a_link_is_built_before_it_is_timed(&shop)
+        }),
+        ("a page whose rest comes late", &|| {
+            a_page_whose_rest_comes_late_is_waited_for(&shop)
+        }),
+        ("a press before the script is there", &|| {
+            a_press_waits_for_the_script_of_the_page(&shop)
+        }),
+        ("a sign-in on the way", &|| {
+            a_sign_in_on_the_way_is_on_no_picture(&shop)
         }),
         ("a sign-in drawn over the page", &|| {
             a_sign_in_drawn_over_the_page_is_none_of_it(&shop)
@@ -644,6 +653,62 @@ fn a_page_behind_a_link_is_built_before_it_is_timed(shop: &Shop) {
     }
 }
 
+/// The first of a page, or of the answer it waits for, comes at once and the
+/// rest later than a step may take: a quiet answer isn't a finished one.
+fn a_page_whose_rest_comes_late_is_waited_for(shop: &Shop) {
+    let (news, feed) = ("The news tell of the tea", "The shop tells of the kettles");
+    let asks = criteria(&[news, feed]);
+    let heading = |name: &str| json!({"do": "expect", "target": {"by": "role", "role": "heading", "name": name}, "says": "The page opens"});
+    let answer = json!({"scenarios": [
+        {"criterion": 1, "steps": [goes("/news"), heading("The news"), sees("A new tea is in", "The news show")]},
+        {"criterion": 2, "steps": [goes("/feed"), heading("From the shop"), sees("The kettles are back", "It shows")]}
+    ]});
+    let made = shop.prove("new", &asks, answer, None, 1);
+    for asked in [news, feed] {
+        let c = made.ran(asked);
+        assert_eq!(c.verdict(), Verdict::AlreadyTrue, "{c:?}");
+    }
+}
+
+/// The button is there twelve seconds before the script that makes it work.
+fn a_press_waits_for_the_script_of_the_page(shop: &Shop) {
+    let asks = criteria(&["The tea can be added"]);
+    let answer = json!({"scenarios": [{"criterion": 1, "steps": [
+        goes("/teas"), presses("Add the tea"), sees("The tea is added", "It is added")
+    ]}]});
+    let made = shop.prove("new", &asks, answer, None, 1);
+    let tea = made.ran("The tea can be added");
+    assert_eq!(tea.verdict(), Verdict::AlreadyTrue, "{tea:?}");
+}
+
+/// A sign-in beneath a box about cookies is one, and one the scenario only
+/// passes by is on no video and in no trace; what comes after it is shown.
+fn a_sign_in_on_the_way_is_on_no_picture(shop: &Shop) {
+    let (visits, pickup) = ("The visits are listed", "A day can be picked");
+    let asks = criteria(&[visits, pickup]);
+    let answer = json!({"scenarios": [
+        {"criterion": 1, "steps": [goes("/visits"), sees("Your last visits", "The visits show"), sees("Your visits", "They are named")]},
+        {"criterion": 2, "film": true, "steps": [
+            goes("/pickup"),
+            {"do": "click", "target": {"by": "role", "role": "link", "name": "Continue as guest"}},
+            sees("Pick a day", "The days show")
+        ]}
+    ]});
+    let made = shop.prove("broken", &asks, answer, None, 1);
+    made.ran(visits);
+    made.open(visits, "asked to sign in");
+    let day = made.ran(pickup);
+    assert_eq!(day.verdict(), Verdict::AlreadyTrue, "{day:?}");
+    for leg in [&day.head, &day.base] {
+        assert!(leg.no_video.contains("asked to sign in"), "{leg:?}");
+        assert!(!leg.assertions[0].desktop.is_empty(), "{leg:?}");
+    }
+    assert!(!made.out.is_empty());
+    for name in &made.out {
+        assert!(name.contains("s1/") && name.contains("/a0-"), "{name}");
+    }
+}
+
 /// The page was fine, and then a press draws the sign-in over it: what comes
 /// after couldn't be checked, and no picture, video or trace shows it.
 fn a_sign_in_drawn_over_the_page_is_none_of_it(shop: &Shop) {
@@ -747,6 +812,8 @@ fn what_is_private_is_masked_in_a_look(shop: &Shop, films: Option<&Made>) {
         let film = shop.reads(&made.media.join(&leg.video));
         let shot = shop.reads(&made.media.join(&leg.assertions[0].desktop));
         assert!(film.contains("Your profile"), "{film}");
+        // The closed part with styles of its own was on it.
+        assert!(film.contains("card"), "{film}");
         // The OCR may read "A line" as one word.
         assert!(shot.contains("line of the page"), "{shot}");
         for text in [film, shot] {
