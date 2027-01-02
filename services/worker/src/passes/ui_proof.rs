@@ -950,7 +950,12 @@ impl<'a> Rest<'a> {
         }
         let mut search = scenario::Search::new(wanted, self.touched);
         if let Some(Some(all)) = &self.read {
-            let mut each = |path: &str, text: &str| search.file(path, text);
+            // A timer fires up to a millisecond late: no file is read past it.
+            let mut each = |path: &str, text: &str| {
+                if tokio::time::Instant::now() < end {
+                    search.file(path, text)
+                }
+            };
             let looked = all.visit_slowly(&mut each);
             if tokio::time::timeout_at(end, looked).await.is_err() {
                 warn!(
@@ -2413,11 +2418,11 @@ mod tests {
             assert!(matches!(written[0], scenario::Written::Ok(_)));
             written
         };
-        for (time, last) in [(SEARCH_TIME, true), (std::time::Duration::ZERO, false)] {
+        for (time, held) in [(SEARCH_TIME, true), (std::time::Duration::ZERO, false)] {
             let mut rest = Rest::of(&gh, ("fernway", "shop", "abc"), &none);
             rest.time = time;
             rest.read = Some(crate::clients::repo_snapshot::RepoSnapshot::from_tarball(&all).ok());
-            for (text, held) in [("Tea sampler", true), ("Gift wrap", last)] {
+            for text in ["Tea sampler", "Gift wrap"] {
                 let mut code = scenario::Code::default();
                 code.elsewhere = rest.search(&code, &steps(text)).await;
                 assert_eq!(
