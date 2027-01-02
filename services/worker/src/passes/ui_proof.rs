@@ -2421,7 +2421,7 @@ mod tests {
                 let mut code = scenario::Code::default();
                 code.elsewhere = rest.search(&code, &steps(text)).await;
                 assert_eq!(
-                    code.holds(scenario::On::Head, text),
+                    code.holds(common::ui_proof::code::On::Head, text),
                     held,
                     "{text}, {time:?}"
                 );
