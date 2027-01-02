@@ -176,6 +176,20 @@ impl RepoSnapshot {
         }
     }
 
+    /// The same, letting other work go on between files: for a visit that
+    /// does much with each, and may be stopped on the way.
+    pub async fn visit_slowly(&self, f: &mut (dyn FnMut(&str, &str) + Send)) {
+        let files = self.files.read().await;
+        let mut paths: Vec<&String> = files.keys().collect();
+        paths.sort();
+        for p in paths {
+            if let Some(FileEntry::Text(t)) = files.get(p) {
+                f(p, t);
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+
     /// Full text content, if the file is indexed.
     pub async fn read_file(&self, path: &str) -> Option<String> {
         let files = self.files.read().await;

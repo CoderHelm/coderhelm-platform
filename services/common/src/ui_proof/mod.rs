@@ -55,6 +55,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod code;
+pub mod decision;
 pub mod driver;
 pub mod expo;
 pub mod media;
@@ -62,7 +64,13 @@ pub mod present;
 pub mod redact;
 pub mod scenario;
 pub mod screens;
+pub mod verdict;
 
+pub use decision::Decision;
+pub use verdict::{Broke, Failure, Held, Other, Verdict};
+
+#[cfg(test)]
+mod browser;
 #[cfg(test)]
 mod tests;
 
@@ -115,6 +123,25 @@ pub const FOLLOW_DAYS: i64 = 14;
 /// Steps a scenario has at least and at most.
 pub const MIN_STEPS: usize = 3;
 pub const MAX_STEPS: usize = 12;
+
+/// A criterion without the list mark and the checkbox it was written with.
+pub fn plain(text: &str) -> &str {
+    let mut t = text.trim();
+    loop {
+        let next = ["- ", "* ", "[ ]", "[]", "[x]", "[X]"]
+            .iter()
+            .find_map(|m| t.strip_prefix(m));
+        match next {
+            Some(rest) => t = rest.trim_start(),
+            None => return t,
+        }
+    }
+}
+
+/// [`plain`] on the way in: a proof kept from before reads clean too.
+fn read_plain<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(plain(&String::deserialize(d)?).to_string())
+}
 
 /// Proofs one pull request may have.
 pub fn max_per_pr(required: bool) -> u32 {
@@ -169,8 +196,9 @@ pub const PACKAGES: &[&str] = &["tesseract.js@7.0.0", "@tesseract.js-data/eng@1.
 /// Installed too when a scenario is filmed.
 pub const ENCODER: &str = "@ffmpeg-installer/ffmpeg@1.1.0";
 
-/// The reading's version: a state of an older one is made again.
-pub const READER: u32 = 2;
+/// The reading's version. A result of an older one stands, read by the rules
+/// of this one; only a failure is made again ([`State::doubted`]).
+pub const READER: u32 = 3;
 
 // ── where each side runs ─────────────────────────────────────────────────
 
@@ -274,6 +302,9 @@ pub struct Assertion {
     pub phone_full: String,
     /// The same assertion on the phone-width run.
     pub phone_passed: Option<bool>,
+    /// Where what it looks for was found: without it, a check that didn't
+    /// pass says nothing ([`Failure`]).
+    pub held: Held,
     /// Why a frame of it was dropped by the redaction ("an email address
     /// still showed after masking"), "" when none was.
     pub dropped: String,
@@ -291,6 +322,14 @@ pub struct Leg {
     pub ran: bool,
     /// Left out on purpose: the team proves only the pull request.
     pub skipped: bool,
+    /// The page it opened last did open.
+    pub opened: bool,
+    /// The hosts the page asks that the sandbox couldn't reach.
+    pub unreached: Vec<String>,
+    /// What the app's own server had not answered when a check missed.
+    pub waiting: Vec<String>,
+    /// What it answered with an error of its own.
+    pub broke: Vec<Broke>,
     /// Why it didn't run, or was cut, one line.
     pub why: String,
     pub assertions: Vec<Assertion>,
@@ -298,6 +337,8 @@ pub struct Leg {
     pub video: String,
     /// The video's length in seconds.
     pub film_secs: f32,
+    /// Why there is no video of a run that was to be filmed, one line.
+    pub no_video: String,
     /// The GIF of a simulator's deciding moment; "" when there is none.
     pub gif: String,
     /// The Playwright trace (zip).
@@ -341,6 +382,7 @@ impl Leg {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CriterionProof {
+    #[serde(deserialize_with = "read_plain")]
     pub criterion: String,
     pub page: String,
     /// The scenario's steps in words, for the run page.
@@ -351,87 +393,93 @@ pub struct CriterionProof {
     pub why: String,
 }
 
-/// What one criterion's proof came to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Verdict {
-    /// Passes on the head and failed on the base: the change shows.
-    Shown,
-    /// Passes on the head and on the base: true before the change too.
-    AlreadyTrue,
-    /// Passes on the head; the base was left out on purpose.
-    Works,
-    /// Passes on the head; the base couldn't be run (why).
-    HeadOnly(String),
-    /// Fails on the head: the change doesn't do it yet (what failed).
-    Fails(String),
-    /// The head couldn't be run, or not all of it (why).
-    Unverified(String),
-}
-
-impl Verdict {
-    /// Counts as passing for a repository that requires the proof.
-    pub fn passes(&self) -> bool {
-        matches!(
-            self,
-            Verdict::Shown | Verdict::AlreadyTrue | Verdict::Works | Verdict::HeadOnly(_)
-        )
-    }
-}
-
 impl CriterionProof {
-    pub fn verdict(&self) -> Verdict {
-        if !self.why.is_empty() {
-            return Verdict::Unverified(self.why.clone());
-        }
-        if !self.head.ran {
-            return Verdict::Unverified(if self.head.why.is_empty() {
-                "the scenario didn't run on the head".into()
-            } else {
-                self.head.why.clone()
-            });
-        }
-        if let Some(a) = self.head.failed() {
-            let err = crate::truncate_str(a.error.trim(), 200);
-            return Verdict::Fails(if err.is_empty() {
-                format!("\"{}\" failed", a.says)
-            } else {
-                format!("\"{}\" failed: {err}", a.says)
-            });
-        }
-        if let Some(a) = self.head.not_run() {
-            let why = if a.error.is_empty() {
-                self.head.why.as_str()
-            } else {
-                a.error.as_str()
-            };
-            return Verdict::Unverified(format!("\"{}\" wasn't run: {why}", a.says));
-        }
-        if self.head.assertions.is_empty() {
-            return Verdict::Unverified("the scenario asserts nothing".into());
-        }
-        if self.base.skipped {
-            return Verdict::Works;
-        }
-        if !self.base.ran {
-            return Verdict::HeadOnly(if self.base.why.is_empty() {
-                "the base wasn't run".into()
-            } else {
-                self.base.why.clone()
-            });
-        }
-        if self.base.failed().is_some() {
-            Verdict::Shown
-        } else if self.base.passed() {
-            Verdict::AlreadyTrue
-        } else {
-            Verdict::HeadOnly(
-                self.base
-                    .not_run()
-                    .map(|a| format!("\"{}\" wasn't run on the base: {}", a.says, a.error))
-                    .unwrap_or_else(|| "the base run asserted nothing".into()),
-            )
+    /// A video of it was kept, of either side.
+    pub fn filmed(&self) -> bool {
+        !self.head.video.is_empty() || !self.base.video.is_empty()
+    }
+}
+
+/// Every criterion's proof. What is in it is read in this module alone: what
+/// follows from it is [`Decision`]'s to say, what the run page shows is
+/// [`State::rows_to_show`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Proofs(pub(in crate::ui_proof) Vec<CriterionProof>);
+
+impl From<Vec<CriterionProof>> for Proofs {
+    fn from(v: Vec<CriterionProof>) -> Self {
+        Proofs(v)
+    }
+}
+
+impl Proofs {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Adds scenarios that weren't run, and why.
+    pub fn not_run<'a>(
+        mut self,
+        scenarios: impl IntoIterator<Item = &'a scenario::Scenario>,
+        why: &str,
+    ) -> Self {
+        self.0.extend(scenarios.into_iter().map(|s| CriterionProof {
+            criterion: s.criterion.clone(),
+            page: s.page.clone(),
+            steps: s.words(),
+            why: why.to_string(),
+            ..Default::default()
+        }));
+        self
+    }
+
+    /// No browser reached the head: only the team's CI end-to-end `job` did.
+    pub fn checked_by_ci(&mut self, job: &str) {
+        for c in self
+            .0
+            .iter_mut()
+            .filter(|c| !c.head.ran && c.why.is_empty())
+        {
+            c.head.why = format!(
+                "{}; only the CI end-to-end job ({job}) checked the head",
+                c.head.why.trim_end_matches('.')
+            );
         }
     }
+
+    /// The names of every medium of them and of the `look`.
+    pub fn media(&self, look: Option<&CriterionProof>) -> Vec<String> {
+        driver::media_paths(self.0.iter().chain(look))
+    }
+
+    /// Leaves only the media that were `kept`, in the `look` too.
+    pub fn only_kept(&mut self, look: Option<&mut CriterionProof>, kept: &dyn Fn(&str) -> bool) {
+        driver::only_kept(self.0.iter_mut().chain(look), kept);
+    }
+
+    /// A simulator's media at their addresses ([`driver::link`]).
+    pub fn link(&mut self, url_of: &dyn Fn(&str) -> Option<String>) {
+        driver::link(&mut self.0, url_of);
+    }
+}
+
+/// One criterion as the run page shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Row<'a> {
+    pub criterion: &'a str,
+    pub page: &'a str,
+    pub steps: &'a [String],
+    /// `shown`, `already_true`, `head_only`, `fails` or `unverified`.
+    pub verdict: &'static str,
+    /// The same in words.
+    pub words: String,
+    pub head: &'a Leg,
+    pub base: &'a Leg,
 }
 
 /// What the run records about the UI proof of its pull request's head.
@@ -450,6 +498,15 @@ pub struct State {
     /// ("" when the repository's setting did).
     pub video: bool,
     pub asked_by: String,
+    /// Made only because a person asked, in a repository that has UI proof
+    /// off: it shows what it found and does nothing else. No coding round
+    /// starts from it, and the pull request is neither held nor changed
+    /// beyond its own block and check ([`Decision`]).
+    pub alone: bool,
+    /// A look at the changed page, filmed on both sides because a person
+    /// asked for a video and no criterion could be checked. It says nothing
+    /// on whether the change works.
+    pub look: Option<CriterionProof>,
     /// Proofs made for this pull request so far, this one included.
     pub made: u32,
     /// Why nothing was made yet: a limit was reached. "" otherwise.
@@ -479,7 +536,7 @@ pub struct State {
     pub why: String,
     pub head_side: Side,
     pub base_side: Side,
-    pub criteria: Vec<CriterionProof>,
+    pub criteria: Proofs,
     /// What a budget cut, one line each.
     pub cut: Vec<String>,
     /// Frames, videos and traces the redaction dropped, one line each
@@ -499,6 +556,11 @@ pub struct State {
     /// The day the media are deleted (`2027-01-21`); "" when none was kept.
     pub kept_until: String,
     pub reader: u32,
+    /// An older reading said it failed and didn't keep what shows it was the
+    /// change's doing ([`Failure`]), or could run nothing: it is made
+    /// again, once, where the repository's setting makes proofs
+    /// ([`settle`]).
+    pub doubted: bool,
 }
 
 impl State {
@@ -507,17 +569,44 @@ impl State {
     }
 
     pub fn from_json(s: &str) -> Option<State> {
-        serde_json::from_str(s).ok()
+        let mut st: State = serde_json::from_str(s).ok()?;
+        // One that could run nothing at all is no result to keep either.
+        let nothing_ran =
+            st.screen && st.criteria.is_empty() && !st.why.is_empty() && !st.on_simulator();
+        st.doubted |= st.reader < READER
+            && (nothing_ran || st.criteria.0.iter().any(|c| c.head.failed().is_some()));
+        for c in &mut st.criteria.0 {
+            verdict::only_proven(&mut c.head);
+            verdict::only_proven(&mut c.base);
+        }
+        Some(st)
+    }
+
+    /// The criteria for the run page to show. Nothing is decided from these:
+    /// what follows from a proof is [`Decision::of`]'s to say.
+    pub fn rows_to_show(&self) -> Vec<Row<'_>> {
+        self.verdicts()
+            .into_iter()
+            .map(|(c, v)| Row {
+                criterion: &c.criterion,
+                page: &c.page,
+                steps: &c.steps,
+                verdict: v.name(),
+                words: present::verdict_words(&v, self),
+                head: &c.head,
+                base: &c.base,
+            })
+            .collect()
     }
 
     /// Each criterion's verdict.
-    pub fn verdicts(&self) -> Vec<(&CriterionProof, Verdict)> {
-        self.criteria.iter().map(|c| (c, c.verdict())).collect()
+    pub(in crate::ui_proof) fn verdicts(&self) -> Vec<(&CriterionProof, Verdict)> {
+        self.criteria.0.iter().map(|c| (c, c.verdict())).collect()
     }
 
     /// Only the pull request was proved, on purpose.
     pub fn after_only(&self) -> bool {
-        self.criteria.iter().any(|c| c.base.skipped)
+        self.criteria.0.iter().any(|c| c.base.skipped)
     }
 
     /// A hosted simulator ran it ([`expo`]), not a browser: its frames are
@@ -550,7 +639,7 @@ impl State {
             && !self.recording
             && !self.off
             && self.limit.is_empty()
-            && (self.no_screen() || self.criteria.iter().any(|c| c.head.ran))
+            && (self.no_screen() || self.criteria.0.iter().any(|c| c.head.ran))
     }
 
     /// A limit stopped the required proof, and it is to be tried again at a
@@ -571,12 +660,16 @@ impl State {
             return None;
         }
         let label = self.label_missing();
-        let none = self.off || label || !self.limit.is_empty() || self.no_screen();
+        // One a person asked for alone counts only when it passed: nothing
+        // was started from what it found.
+        let short = self.alone && !self.passes();
+        let none = self.off || label || !self.limit.is_empty() || self.no_screen() || short;
         if required && none {
             return Some(State {
                 required,
                 off: false,
                 screen: true,
+                alone: false,
                 why: String::new(),
                 limit: "none was needed until now; CoderHelm makes it next".into(),
                 again_at: now,
@@ -586,6 +679,7 @@ impl State {
         Some(State {
             required,
             screen: self.screen && !label,
+            alone: self.alone && !required,
             ..self.clone()
         })
     }
@@ -594,19 +688,21 @@ impl State {
     /// that made nothing (off, a limit) or never finished: those say nothing
     /// on the app.
     pub fn settled_on_simulator(&self, head: &str) -> bool {
-        self.head == head
-            && self.reader >= expo::READER
-            && !self.off
-            && !self.recording
-            && self.limit.is_empty()
+        self.head == head && !self.doubted && !self.off && !self.recording && self.limit.is_empty()
     }
 
-    /// The criteria that fail on the head.
-    pub fn failing(&self) -> Vec<&CriterionProof> {
-        self.criteria
-            .iter()
-            .filter(|c| matches!(c.verdict(), Verdict::Fails(_)))
-            .collect()
+    /// Every criterion passes on the head.
+    pub(in crate::ui_proof) fn passes(&self) -> bool {
+        !self.criteria.is_empty() && self.criteria.0.iter().all(|c| c.verdict().passes())
+    }
+
+    /// The look at the page, when there is something of it to see and no
+    /// criterion was checked.
+    pub fn looked(&self) -> Option<&CriterionProof> {
+        let open = |v: Verdict| matches!(v, Verdict::Unverified(_));
+        self.look
+            .as_ref()
+            .filter(|l| l.filmed() && self.criteria.0.iter().all(|c| open(c.verdict())))
     }
 
     /// What wasn't verified, `(what, why)` each: criteria the head couldn't
@@ -625,12 +721,23 @@ impl State {
         } else {
             self.base_ref.clone()
         };
-        for c in &self.criteria {
+        for c in &self.criteria.0 {
             match c.verdict() {
                 Verdict::Unverified(w) => out.push((format!("\"{}\"", c.criterion), w)),
                 Verdict::HeadOnly(w) => out.push((format!("\"{}\" on {base}", c.criterion), w)),
                 _ => {}
             }
+        }
+        if let Some(l) = self.look.as_ref().filter(|l| !l.filmed()) {
+            let (head, base) = (&l.head, &l.base);
+            let first = |of: [&String; 2]| of.into_iter().find(|w| !w.is_empty()).cloned();
+            let why = first([&head.why, &base.why])
+                .or_else(|| {
+                    first([&head.no_video, &base.no_video])
+                        .map(|w| format!("there is no video of it: {w}"))
+                })
+                .unwrap_or_else(|| "no video of it was kept".into());
+            out.push((format!("A look at `{}`", l.page), why));
         }
         for c in &self.cut {
             out.push(("Cut short".into(), c.clone()));
@@ -650,11 +757,12 @@ impl State {
         }
     }
 
-    /// The proof is settled for `head`: a reading of this version made it,
-    /// or is making it now (started less than [`RECORDING_SECS`] ago).
+    /// The proof is settled for `head`: it was made, whatever reading made it
+    /// unless that one's failure is in doubt, or is being made now (started
+    /// less than [`RECORDING_SECS`] ago).
     pub fn settled(&self, head: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
         self.head == head
-            && self.reader >= READER
+            && !self.doubted
             && !(self.recording && self.cut_off(now))
             && !(self.required
                 && !self.limit.is_empty()
@@ -673,8 +781,9 @@ impl State {
     /// those with a video on the head or the base.
     pub fn films(&self) -> Vec<(&CriterionProof, f32, f32)> {
         self.criteria
+            .0
             .iter()
-            .filter(|c| !c.head.video.is_empty() || !c.base.video.is_empty())
+            .filter(|c| c.filmed())
             .map(|c| (c, c.head.film_secs, c.base.film_secs))
             .collect()
     }
@@ -682,7 +791,7 @@ impl State {
 
 /// Whether the UI proof of `head` is still to be made: the head's preview
 /// reading is settled (`preview_settled`), and the proof kept (`stored`) is
-/// of another head or an older reading. A change that touches no page is
+/// of another head, or an older reading's failure. A change that touches no page is
 /// settled too: a repository that requires the proof is told so on its
 /// check. A simulator's proof stands whatever this reading's version is: a
 /// browser makes none in its place. `asked`: a person asked for a video of
@@ -718,16 +827,30 @@ pub fn settle(kept: Option<&State>, new: State) -> (State, bool) {
                 .find(|w| !w.is_empty())
                 .cloned()
                 .or_else(|| {
-                    new.criteria.iter().find_map(|c| match c.verdict() {
+                    new.criteria.0.iter().find_map(|c| match c.verdict() {
                         Verdict::Unverified(w) => Some(w),
                         _ => None,
                     })
                 })
                 .unwrap_or_else(|| "nothing could be checked".into());
+            // A look made for the ask is shown beside it: both are kept
+            // under the same commit.
+            let look = (k.media_head() == new.media_head())
+                .then(|| new.look.clone())
+                .flatten();
             (
                 State {
                     not_made: why.trim_end_matches('.').to_string(),
                     made: new.made.max(k.made),
+                    look: look.or_else(|| k.look.clone()),
+                    // What may follow is the setting's to say now, not as it
+                    // was when the kept one was made.
+                    alone: new.alone,
+                    // One whose failure was in doubt was tried again, and
+                    // that is once: it rests until a new push. A limit that
+                    // still holds a merge up was no try.
+                    doubted: k.doubted && new.required && !new.limit.is_empty(),
+                    reader: READER,
                     ..k.clone()
                 },
                 false,
@@ -1019,6 +1142,12 @@ impl Allowed {
     }
 }
 
+/// Whether a proof made for `ask` is the asker's alone ([`State::alone`]):
+/// the repository's own setting would have made none.
+pub fn alone(setting: Option<&crate::preview_access::PreviewAccess>, ask: Option<&Ask>) -> bool {
+    ask.is_some() && allowed(setting, None).is_none()
+}
+
 /// Whether a proof may be made: the repository's setting, or a video for
 /// this pull request alone when a person asked for one. `None`: off.
 pub fn allowed(
@@ -1068,12 +1197,13 @@ pub fn still_good(before: &State, head: &str, asked: bool, screens: &str, video:
     !(asked && before.head == head)
         && !screens.is_empty()
         && before.screens == screens
-        && before.reader >= READER
+        && !before.doubted
         && !before.recording
         && (before.video || !video)
-        && before.criteria.iter().any(|c| c.head.ran)
+        && before.criteria.0.iter().any(|c| c.head.ran)
         && !before
             .criteria
+            .0
             .iter()
             .any(|c| matches!(c.verdict(), Verdict::Fails(_)))
         && crate::ui_proof::media::kept(&before.kept_until)

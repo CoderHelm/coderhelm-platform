@@ -18,6 +18,8 @@
         "head": {
           "ran": true,
           "why": "",
+          "opened": true,
+          "unreached": [],
           "assertions": [
             {
               "says": "The cart opens",
@@ -30,7 +32,8 @@
               "phone_passed": true,
               "dropped": "",
               "film_from": 0,
-              "film_at": 0
+              "film_at": 0,
+              "held": "code"
             },
             {
               "says": "The total shows",
@@ -43,7 +46,8 @@
               "phone_passed": true,
               "dropped": "",
               "film_from": 0,
-              "film_at": 0
+              "film_at": 0,
+              "held": "code"
             },
             {
               "says": "The cart shows one total line",
@@ -56,7 +60,8 @@
               "phone_passed": true,
               "dropped": "",
               "film_from": 0,
-              "film_at": 0
+              "film_at": 0,
+              "held": "code"
             }
           ],
           "video": "",
@@ -69,6 +74,8 @@
         "base": {
           "ran": true,
           "why": "",
+          "opened": true,
+          "unreached": [],
           "assertions": [
             {
               "says": "The cart opens",
@@ -81,7 +88,8 @@
               "phone_passed": true,
               "dropped": "",
               "film_from": 0,
-              "film_at": 0
+              "film_at": 0,
+              "held": "code"
             },
             {
               "says": "The total shows",
@@ -94,7 +102,8 @@
               "phone_passed": true,
               "dropped": "",
               "film_from": 0,
-              "film_at": 0
+              "film_at": 0,
+              "held": "code"
             },
             {
               "says": "The cart shows one total line",
@@ -107,7 +116,8 @@
               "phone_passed": false,
               "dropped": "",
               "film_from": 0,
-              "film_at": 0
+              "film_at": 0,
+              "held": "code"
             }
           ],
           "video": "",
@@ -125,6 +135,8 @@
         "head": {
           "ran": true,
           "why": "",
+          "opened": true,
+          "unreached": [],
           "assertions": [
             {
               "says": "The order page opens",
@@ -137,7 +149,8 @@
               "phone_passed": true,
               "dropped": "",
               "film_from": 0,
-              "film_at": 5.6
+              "film_at": 5.6,
+              "held": "code"
             },
             {
               "says": "The order is placed",
@@ -150,7 +163,8 @@
               "phone_passed": true,
               "dropped": "",
               "film_from": 6.4,
-              "film_at": 6.8
+              "film_at": 6.8,
+              "held": "code"
             }
           ],
           "video": "s1/head/video.mp4",
@@ -163,6 +177,8 @@
         "base": {
           "ran": true,
           "why": "",
+          "opened": true,
+          "unreached": [],
           "assertions": [
             {
               "says": "The order page opens",
@@ -175,7 +191,8 @@
               "phone_passed": false,
               "dropped": "",
               "film_from": 0,
-              "film_at": 6.8
+              "film_at": 6.8,
+              "held": "code"
             },
             {
               "says": "The order is placed",
@@ -188,7 +205,8 @@
               "phone_passed": null,
               "dropped": "",
               "film_from": 0,
-              "film_at": 0
+              "film_at": 0,
+              "held": "code"
             }
           ],
           "video": "s1/base/video.mp4",
