@@ -98,6 +98,7 @@ fn a_failure_is_never_a_workflow_named_unknown() {
     let other = quarantine::FailedCheck {
         name: "Hosted deploy".into(),
         workflow_run_id: None,
+        job_id: None,
         conclusion: "failure".into(),
     };
     let p = synthetic_payloads("abc", &[(other, None)]);

@@ -861,7 +861,7 @@ fn decide_state(repo: &str, f: &Facts) -> Needs {
             n.standing = own_standing(repo, own);
             return n;
         }
-        if let Some(standing) = own_standing(repo, own) {
+        if let Some(standing) = own_standing(repo, own).filter(|s| still_outside(f, s)) {
             return from_standing(f, own, standing);
         }
     }
@@ -1201,6 +1201,18 @@ fn own_standing(repo: &str, own: &Own) -> Option<Standing> {
     }
 }
 
+/// Whether a standing that names a cause outside the code is still about
+/// the pull request as it is now: the same head, and a check it is about
+/// failing or running. Any other standing always is.
+fn still_outside(f: &Facts, s: &Standing) -> bool {
+    let Some(c) = &s.outside else {
+        return true;
+    };
+    let live = |v: &[String]| v.iter().any(|n| c.checks.contains(n));
+    (f.head.is_empty() || f.head == c.head)
+        && (!f.checks.known || live(&f.checks.failed) || !f.checks.running.is_empty())
+}
+
 /// CoderHelm's own pull request: the standing's one reason, as a state.
 fn from_standing(f: &Facts, own: &Own, s: Standing) -> Needs {
     let requester = [&own.requester, &f.author]
@@ -1218,6 +1230,12 @@ fn from_standing(f: &Facts, own: &Own, s: Standing) -> Needs {
                 .unwrap_or_else(|| vec![ANYONE.to_string()])
         }
     };
+    // Whose move it is when no reviewer's is: who asked for the change.
+    let asker = || {
+        requester
+            .clone()
+            .map_or_else(|| vec![ANYONE.to_string()], |p| vec![p])
+    };
     let ch = || vec![CODERHELM.to_string()];
     let (state, from, rule) = match s.code.as_str() {
         "merged" => (State::Merged, vec![], None),
@@ -1225,8 +1243,13 @@ fn from_standing(f: &Facts, own: &Own, s: Standing) -> Needs {
         "building_plan" | "reviewing" | "fixing_review" => (State::CoderHelmWorking, ch(), None),
         "conflict" => (State::Conflicts, ch(), None),
         "conflict_refused" => (State::Conflicts, people(), None),
+        // Shown as failing checks: the code says why, and who acts. An
+        // ended round is never CoderHelm's turn.
+        crate::outside_cause::CODE if !s.needs_person => (State::ChecksFailing, ch(), None),
+        crate::outside_cause::CODE => (State::ChecksFailing, asker(), None),
+        "checks_failing" if s.ended => (State::ChecksFailing, asker(), None),
         "checks_failing" => (State::ChecksFailing, ch(), None),
-        "review_changes_requested" => (State::ChangesRequested, ch(), None),
+        "review_changes_requested" => (State::ChangesRequested, people(), None),
         "checks_running" => (State::ChecksRunning, vec![CI.to_string()], None),
         "draft" => (State::Draft, ch(), None),
         "plan_needs_access" => (State::NeedsDecision, people(), None),

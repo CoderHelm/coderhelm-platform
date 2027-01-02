@@ -506,11 +506,31 @@ pub async fn run(
     // The failing checks (names, and the log the fix reads).
     let (failing_checks, ci_logs) = if msg.review_id == 0 && !resume_owns_ci {
         let branch = get_pr_branch(state, &msg).await.unwrap_or_default();
-        fetch_ci_failures(&github, &msg, &branch)
+        let waiting = super::outside_wait::waiting_checks(state, &msg.team_id, &msg.run_id).await;
+        fetch_ci_failures(&github, &msg, &branch, &waiting)
             .await
             .unwrap_or_default()
     } else {
         Default::default()
+    };
+    // The red this run ended on, which only something outside the code turns
+    // green: nothing here to fix. What a person asks is always worked on.
+    let ci_logs = if !msg.by_person
+        && comments.is_empty()
+        && msg.review_body.trim().is_empty()
+        && super::outside_wait::same_red(
+            state,
+            &github,
+            (&msg.team_id, &msg.run_id),
+            (&msg.repo_owner, &msg.repo_name, msg.pr_number),
+            &failing_checks,
+            &ci_logs,
+        )
+        .await
+    {
+        String::new()
+    } else {
+        ci_logs
     };
     let mut ci_failure_block = if ci_logs.is_empty() {
         String::new()
@@ -4800,6 +4820,7 @@ async fn fetch_ci_failures(
     github: &GitHubClient,
     msg: &FeedbackMessage,
     branch: &str,
+    waiting: &[String],
 ) -> Option<(Vec<String>, String)> {
     if branch.is_empty() {
         return None;
@@ -4829,10 +4850,15 @@ async fn fetch_ci_failures(
         .into_iter()
         .collect();
 
-    // Try to get workflow run logs for the first failed check
-    let workflow_run_id = failed
-        .iter()
-        .find_map(|r| common::commit_ci::actions_run_id(r))
+    // Try to get workflow run logs for the first failed check, one that
+    // waits on something outside the code last.
+    let waits = |r: &serde_json::Value| waiting.iter().any(|w| r["name"] == w.as_str());
+    let (last, first): (Vec<&serde_json::Value>, Vec<&serde_json::Value>) =
+        failed.iter().copied().partition(|r| waits(r));
+    let workflow_run_id = first
+        .into_iter()
+        .chain(last)
+        .find_map(common::commit_ci::actions_run_id)
         .unwrap_or(0);
 
     if workflow_run_id > 0 {

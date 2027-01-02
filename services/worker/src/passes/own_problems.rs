@@ -342,7 +342,11 @@ pub fn blocked_delta(standing_json: &str, looked_at: &str, now: &str) -> i64 {
     let blocked = s.needs_person
         || matches!(
             s.code.as_str(),
-            "review_changes_requested" | "draft" | "checks_failing" | "conflict"
+            "review_changes_requested"
+                | "draft"
+                | "checks_failing"
+                | common::outside_cause::CODE
+                | "conflict"
         );
     if !blocked || looked_at.is_empty() {
         return 0;

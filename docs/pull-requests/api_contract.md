@@ -49,7 +49,7 @@ Team comes from the session only. 404 from an older backend means "not served ye
   "approval": {"by": "people", "text": "Approved by a person"},
   "ready_at": "...",
   "turn": "coderhelm",
-  "next": {"code": "checks_failing", "text": "Checks fail on lint: CoderHelm is fixing them, round 2.", "from": ["coderhelm"], "since": "...", "rule": "required_check"},
+  "next": {"code": "checks_failing", "text": "Checks fail on lint: CoderHelm is fixing them, round 2.", "from": ["coderhelm"], "since": "...", "rule": "required_check", "class": null},
   "modifiers": ["stale", "stacked", "agent_authored", "large"],
   "people": [{"login": "octocat", "roles": ["requester", "reviewer"], "coderhelm": false}],
   "checks": {"total": 12, "passed": 10, "failed": 1, "running": 1, "required_failed": ["lint"], "known": true},
@@ -66,6 +66,7 @@ Team comes from the session only. 404 from an older backend means "not served ye
 ```
 `from` entries: `coderhelm`, `ci`, `queue`, `nobody`, `person:<login>`, `team:<org>/<slug>`, `author`.
 `rule`: `repo_rule` | `codeowners` | `required_check` | `team_rule` | `branch_rule` | null.
+`next.code` is the state's code, or for CoderHelm's own pull request the code of its merge standing (`merge_standing::CODES`). `checks_wait_outside` comes with the state `checks_failing`: only something outside the code turns the check green, `text` names it and says what to do, and `from` is who asked for the change. `next.class` is then the kind of cause, `permission` or `outside`; it is null for every other code.
 `turn`: "you" when the viewer's login is in `from` (or is the author on an author turn).
 
 ### States (exactly one per PR, first match wins)

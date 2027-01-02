@@ -12,7 +12,10 @@
 //! - a review asking for changes is asked for again once, then handed to
 //!   the team;
 //! - an approval, or a question, waits for the named person; they are
-//!   reminded once, then it is handed to the team with a notification.
+//!   reminded once, then it is handed to the team with a notification;
+//! - a check that waits on something outside the code is told to its person
+//!   when it is found (`outside_wait`), so it has no reminder: the team is
+//!   told once.
 //!
 //! [`next`] is pure: the same facts give the same step, so the worker's
 //! sweep can run it every fifteen minutes and a replay can run it over old
@@ -34,6 +37,7 @@ pub const KINDS: &[&str] = &[
     "needs_input",
     "auto_merge_off",
     "plan_needs_access",
+    crate::outside_cause::CODE,
 ];
 
 /// Seconds a conflict waits before the base is merged in again.
@@ -119,6 +123,7 @@ pub fn what_words(code: &str) -> &'static str {
         "repo_requires_person_review" => "The repository requires a person's review.",
         "auto_merge_off" => "The team's rule leaves the merge to a person.",
         "plan_needs_access" => "A repository of the plan needs access CoderHelm does not have.",
+        crate::outside_cause::CODE => "A failing check waits on something outside the code.",
         _ => "CoderHelm asked a question and is waiting for the answer.",
     }
 }
@@ -134,6 +139,7 @@ pub fn deadline_secs(code: &str) -> Option<i64> {
         | "needs_input"
         | "auto_merge_off"
         | "plan_needs_access"
+        | crate::outside_cause::CODE
         | "conflict_refused" => Some(PERSON_SECS),
         _ => None,
     }
@@ -380,6 +386,9 @@ pub fn team_words(code: &str) -> &'static str {
             "is waiting for someone on the team to merge it, as the team's rule asks"
         }
         "plan_needs_access" => "is waiting for access to a repository CoderHelm cannot write to",
+        crate::outside_cause::CODE => {
+            "has a failing check that waits on something outside the code"
+        }
         "conflict_refused" => {
             "still has a merge conflict CoderHelm refused to resolve, waiting for a person"
         }
@@ -437,7 +446,9 @@ pub fn next_words(esc: &Escalation, now: i64) -> String {
     match esc.code.as_str() {
         "conflict" => format!("CoderHelm merges the base in again {when}."),
         "review_changes_requested" => format!("CoderHelm asks for the review again {when}."),
-        _ if esc.reminded => format!("The team is told {when}."),
+        _ if esc.reminded || esc.code == crate::outside_cause::CODE => {
+            format!("The team is told {when}.")
+        }
         _ => format!("The named person is reminded {when}."),
     }
 }

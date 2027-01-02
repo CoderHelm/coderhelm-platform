@@ -193,13 +193,10 @@ fn yours_keys(a: &Value) -> Vec<String> {
 #[test]
 fn heavy_week_is_eight_things_with_one_bundle() {
     let a = arrange(&heavy_week(), NOW);
-    // The first fresh plan: CoderHelm has stopped on it.
+    // The first fresh plan: its steps wait for her.
     assert_eq!(a["next"]["item"]["key"], "plan:p6");
     assert_eq!(a["next"]["group"], "answer");
-    assert_eq!(
-        a["next"]["why"],
-        "First because CoderHelm has stopped until you answer"
-    );
+    assert_eq!(a["next"]["why"], "First because the plan waits for you");
     // Three more fresh plans, three fresh pull requests of hers, one bundle.
     assert_eq!(
         yours_keys(&a),
@@ -511,4 +508,56 @@ fn attach_adds_the_order_beside_the_page() {
     assert_eq!(p["counts"]["needs"], 8);
     // The page's own lists are untouched.
     assert_eq!(p["needs"]["asks"].as_array().unwrap().len(), 56);
+}
+
+/// The first thing's sentence, for one ask of this kind and code.
+fn first_why(group: &str, kind: &str, code: &str) -> String {
+    let mut p = empty();
+    let mut item = need("run:x", kind, "Show the tabs", Some(ago(DAY)));
+    item["code"] = json!(code);
+    p["needs"][group] = json!([item]);
+    arrange(&p, NOW)["next"]["why"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn only_what_is_answered_says_coderhelm_waits_for_an_answer() {
+    let stopped = "First because CoderHelm has stopped until you answer";
+    for kind in ["question", "wait", "approval"] {
+        assert_eq!(first_why("asks", kind, ""), stopped, "{kind}");
+        assert_eq!(first_why("asks", kind, "needs_input"), stopped, "{kind}");
+    }
+    assert_eq!(
+        first_why("asks", "plan", "needs_input"),
+        "First because the plan waits for you"
+    );
+    let without = "First because it can't go on without you";
+    for kind in ["merge_blocked", "update_held", "handoff", "something_new"] {
+        let mut item = need("x", kind, "Show the tabs", Some(ago(DAY)));
+        item["admin"] = json!(true);
+        assert_eq!(reason_for("answer", &item), without, "{kind}");
+    }
+    // A run that ended on a change outside the code asks nothing.
+    assert_eq!(first_why("asks", "wait", "needs_outside_change"), without);
+}
+
+#[test]
+fn every_standing_says_what_it_waits_on() {
+    for s in common::merge_standing::examples() {
+        for group in ["asks", "returned"] {
+            let why = first_why(group, "handoff", &s.code);
+            assert!(!why.contains("answer"), "{}: {why}", s.code);
+            if s.needs_person {
+                let words = common::merge_standing::first_because(&s.code);
+                assert_eq!(Some(why.as_str()), words, "{}", s.code);
+            }
+        }
+    }
+    let why = first_why("returned", "checks_failing", common::outside_cause::CODE);
+    assert_eq!(
+        why,
+        "First because its checks can't pass until that changes"
+    );
 }

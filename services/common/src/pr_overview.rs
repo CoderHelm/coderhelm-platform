@@ -202,10 +202,13 @@ fn who_words(row: &Row, status: Status) -> &'static str {
 }
 
 /// What is special about this one, in a few words, beside its title.
-fn note_of(o: &Open, status: Status) -> String {
+pub(crate) fn note_of(o: &Open, status: Status) -> String {
     let r = &o.row;
     match status {
         Status::Ready | Status::Merging => r.approval.text.clone(),
+        Status::ChecksFailing if r.next.code == crate::outside_cause::CODE => {
+            "Waits on something outside the code".into()
+        }
         Status::ChecksFailing => {
             let f = &r.checks.required_failed;
             match f.len() {
@@ -239,12 +242,14 @@ fn note_of(o: &Open, status: Status) -> String {
 
 /// The comment that asks CoderHelm to fix it: only on its own pull
 /// requests, the ones its fix loop takes.
-fn ask_of(o: &Open, status: Status) -> Option<&'static str> {
+pub(crate) fn ask_of(o: &Open, status: Status) -> Option<&'static str> {
     if !o.rec.author_is_coderhelm() {
         return None;
     }
     match status {
         Status::Conflicts => Some("@coderhelm fix conflicts"),
+        // No code change fixes it.
+        Status::ChecksFailing if o.row.next.code == crate::outside_cause::CODE => None,
         Status::ChecksFailing => Some("@coderhelm fix ci"),
         _ => None,
     }

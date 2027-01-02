@@ -1675,6 +1675,9 @@ pub mod order_gate;
 pub mod outcome;
 pub mod outcome_learning;
 pub mod outside_exec;
+/// A red check that waits on something outside the code: kept, told once
+/// and run again.
+pub(crate) mod outside_wait;
 pub mod outside_work;
 pub(crate) mod own_problems;
 pub mod own_review;

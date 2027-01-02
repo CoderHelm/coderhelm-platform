@@ -65,6 +65,15 @@ fn workflow_run_id(check: &Value) -> Option<u64> {
     })
 }
 
+/// The job's id in that URL.
+fn job_id(check: &Value) -> Option<u64> {
+    ["details_url", "html_url"].iter().find_map(|k| {
+        let (_, rest) = check[*k].as_str()?.split_once("/actions/runs/")?;
+        let (_, job) = rest.split_once("/job/")?;
+        job.split(['/', '?', '#']).next()?.parse().ok()
+    })
+}
+
 /// One failing check, as a `check-runs` listing names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FailedCheck {
@@ -72,6 +81,8 @@ pub struct FailedCheck {
     pub name: String,
     /// The workflow run it belongs to, when it is a GitHub Actions job.
     pub workflow_run_id: Option<u64>,
+    /// That job's own id.
+    pub job_id: Option<u64>,
     pub conclusion: String,
 }
 
@@ -88,6 +99,7 @@ pub fn failed_checks(checks: &[Value]) -> Vec<FailedCheck> {
             FAILED.contains(&conclusion).then(|| FailedCheck {
                 name: c["name"].as_str().unwrap_or("check").to_string(),
                 workflow_run_id: workflow_run_id(c),
+                job_id: job_id(c),
                 conclusion: conclusion.to_string(),
             })
         })

@@ -631,6 +631,15 @@ fn own_prs(ctx: &Ctx, out: &mut Signals) {
                     ),
                     action("Open failing check", &format!("{}/checks", row.url)),
                 );
+                // Only something outside the code turns it green: the cause
+                // and what to do, and no fix to ask for.
+                if row.next.code == crate::outside_cause::CODE {
+                    item["label"] = json!("A check waits on something outside the code");
+                    item["why"] = json!(row.next.text);
+                    out.returned.push(item);
+                    out.claimed.insert(key.clone());
+                    continue;
+                }
                 let claim = on_it_of(ctx.claims, &key, &["fix"]);
                 if row.author.coderhelm && claim.is_none() {
                     item["more"] = json!([{"label": "Ask CoderHelm to fix", "op": "fix"}]);

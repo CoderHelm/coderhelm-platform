@@ -2870,6 +2870,7 @@ mod tests {
                 from: vec![],
                 since: None,
                 rule: None,
+                class: None,
             },
             modifiers: vec![],
             people: vec![],

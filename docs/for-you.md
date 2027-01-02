@@ -43,7 +43,7 @@ What changed that concerns one person, built by `common::foryou_signals::compute
 | `security_sla` | Needs a fix | the repository's owners for an alert or security pull request past its deadline (`pr_overview::Sla`), and the person such a pull request waits on | Open alert or pull request |
 | `sprint_risk` | Needs a fix | the assignee, in the last two days of the sprint, with no pull request naming the ticket | Give to CoderHelm (good or maybe fit), else Open ticket |
 | `re_review` | Reviews | the reviewer whose review is on an older head after the author pushed; says what changed since (commits and files, read from GitHub's compare for at most five) | Review the changes |
-| `checks_failing` | Returned to you | the author, only for checks failing on the head they last pushed, and not flaky, and not what main fails | Open failing check; more: Ask CoderHelm to fix (CoderHelm's own pull request) |
+| `checks_failing` | Returned to you | the author, only for checks failing on the head they last pushed, and not flaky, and not what main fails | Open failing check; more: Ask CoderHelm to fix (CoderHelm's own pull request). A check only something outside the code turns green (`next.code` `checks_wait_outside`) says what that is and what to do, and offers no fix |
 | `needs_merge_main` | Returned to you | the author, for a conflict, or a base that moved 10 or more commits under files the pull request changes; names the files (`drift_files`) | Update from main |
 | `approval_dismissed` | Returned to you | the author; says who approves again | Open pull request |
 | `ready_to_merge` | Returned to you | the author, when the repository needs a person to merge | Open pull request; more: Merge |
@@ -121,7 +121,7 @@ A suggestion stays about a week when nothing changes, then rests. A changed basi
   "synced_at": "...",
   "decisions_read": {"plans": true, "security": true},
   "sources": [{"name": "Jira", "read": "ok|failed|off|old", "detail": ""}],
-  "next": {"item": NeedItem, "more": [NeedItem], "group": "answer|unblock|fix|reviews|security", "group_title": "Answer CoderHelm", "why": "First because CoderHelm has stopped until you answer"},
+  "next": {"item": NeedItem, "more": [NeedItem], "group": "answer|unblock|fix|reviews|security", "group_title": "Answer CoderHelm", "why": "First because the plan waits for you"},
   "groups": [
     {"key": "yours", "title": "Yours now", "count": 7, "items": [{"item": NeedItem, "more": [], "group": "fix", "group_title": "Finish your pull requests"}], "bundles": [{"id": "security", "count": 12, "title": "12 security findings to decide", "action": {"label": "Open Security", "href": "/security"}, "since": "...", "keys": ["security:..."]}]},
     {"key": "waiting", "title": "Waiting on others", "count": 3, "summaries": [WaitingSummary], "items": [Waiting]},
@@ -132,9 +132,9 @@ A suggestion stays about a week when nothing changes, then rests. A changed basi
 }
 ```
 
-`next`, `groups`, `counts` and `folded` are the page's order, made by `routes/foryou_turns.rs` from the lists above with Navigator's last kept stuck slice added to `needs.fix`: the one thing to do first and why it is first, then each thing once by whose turn it is (three or more security findings as one bundle that counts once; rows idle for over 30 days folded under `later` as `stale`, never counted), and the counts with the sentence under the title, naming only what isn't zero. A group with nothing in it is left out. The dashboard shows this order and the MCP server's `for_you` tool answers with it in short, so both say the same next thing. See [foryou-speed.md](foryou-speed.md#the-order).
+`next`, `groups`, `counts` and `folded` are the page's order, made by `routes/foryou_turns.rs` from the lists above with Navigator's last kept stuck slice added to `needs.fix`: the one thing to do first and why it is first (in the words of what it waits on: only a question, a paused run and a call to approve wait for an answer, and a pull request names what its standing waits on, `merge_standing::first_because`), then each thing once by whose turn it is (three or more security findings as one bundle that counts once; rows idle for over 30 days folded under `later` as `stale`, never counted), and the counts with the sentence under the title, naming only what isn't zero. A group with nothing in it is left out. The dashboard shows this order and the MCP server's `for_you` tool answers with it in short, so both say the same next thing. See [foryou-speed.md](foryou-speed.md#the-order).
 
-`NeedItem`: `key`, `group` (`reviews|returned|asks`), `kind` (the pull request's state, or `question|plan|security|wait|approval|not_requested`), `label`, `where`, `title`, `why`, `since`, `who`, `by_coderhelm`, `action {label, href}`, `href`, `pr`, `run_id`, `ticket`, `suggested`, `size {lines, minutes}` (a pull request you are asked to review: its changed lines and about how long they take to read).
+`NeedItem`: `key`, `group` (`reviews|returned|asks`), `kind` (the pull request's state, or `question|plan|security|wait|approval|not_requested`), `code` (what it waits on: `next.code` of the pull request, or a run's standing or status; absent on other rows), `label`, `where`, `title`, `why`, `since`, `who`, `by_coderhelm`, `action {label, href}`, `href`, `pr`, `run_id`, `ticket`, `suggested`, `size {lines, minutes}` (a pull request you are asked to review: its changed lines and about how long they take to read).
 
 The team's plans that wait on a person and the security findings only a person can settle are rows of `needs.asks` (`foryou_decisions`: `plan:<id>`, `security:<id>`), counted and snoozed like the rest. Each list has 2.5 seconds; one that is slow or fails is false in `decisions_read`, and the dashboard then reads it from its own endpoint. Approving, starting or deleting a plan and fixing, dismissing or reopening a finding makes the person's page again.
 

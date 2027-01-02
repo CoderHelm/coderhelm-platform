@@ -192,14 +192,31 @@ fn paused_runs(page: &Value) -> Vec<Value> {
         .collect()
 }
 
+/// The `code` of a run that ended on a change somebody makes outside the
+/// code: it asks nothing.
+const OUTSIDE_CHANGE: &str = common::run_status::NEEDS_OUTSIDE_CHANGE;
+
 /// Why the first thing is first.
 pub fn reason_for(group: &str, item: &Value) -> &'static str {
     let kind = s(item, "kind");
     if BROKEN_KINDS.contains(&kind) {
         return "First because it holds up everyone";
     }
+    // A pull request by what its standing waits on, in its words.
+    if group != "reviews" {
+        if let Some(why) = common::merge_standing::first_because(s(item, "code")) {
+            return why;
+        }
+    }
     match group {
-        "answer" => "First because CoderHelm has stopped until you answer",
+        // Only a question, a paused run or a call to allow is answered.
+        "answer" => match kind {
+            "question" | "approval" | "wait" if s(item, "code") != OUTSIDE_CHANGE => {
+                "First because CoderHelm has stopped until you answer"
+            }
+            "plan" => "First because the plan waits for you",
+            _ => "First because it can't go on without you",
+        },
         "unblock" => "First because work has stopped on it",
         _ if kind == "draft" => "First because nothing else is waiting on you",
         "fix" => "First because it is your own work and it waits on you",

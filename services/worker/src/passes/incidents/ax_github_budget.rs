@@ -282,7 +282,7 @@ async fn one_budget_runs_first_sweeps_last() {
     for (src, ask) in [
         (
             include_str!("../pr_watch.rs"),
-            ".allows(state, c.installation_id, LOOK_REQUESTS)",
+            ".allows(state, c.installation_id, need)",
         ),
         (
             include_str!("../review_sweep.rs"),

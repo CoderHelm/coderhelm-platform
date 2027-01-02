@@ -11515,6 +11515,7 @@ async fn finish_reach(
             save_reach_reading(state, team_id, &ticket_msg.ticket_id, r).await;
         }
     }
+    super::outside_wait::keep(state, team_id, run_id, reach, (red.check, red.error, head)).await;
     super::record_ci_outcome(state, team_id, run_id, super::CiOutcome::HandedOff(why)).await;
     let note = common::red_reach::run_note(reach, red.check, earlier);
     record_ci_cause(state, team_id, run_id, &note).await;

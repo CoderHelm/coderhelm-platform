@@ -485,6 +485,10 @@ pub struct Candidate {
     /// The person the run's pull request is for: who started the run, when
     /// the record says ("" otherwise).
     pub person: String,
+    /// What outside the code its red check waits on (`outside_wait`), and
+    /// the record as stored ("" when none).
+    pub outside: Option<common::outside_cause::Kept>,
+    pub outside_json: String,
 }
 
 impl Candidate {
@@ -564,6 +568,13 @@ pub fn candidate_of(item: &HashMap<String, AttributeValue>) -> Option<Candidate>
             .map(|k| s(k))
             .find(|v| !v.is_empty())
             .unwrap_or_default(),
+        outside: common::outside_cause::Kept::of_run(
+            &s("ci_end"),
+            &s(common::outside_cause::FIELD),
+            &s("ci_cause"),
+            &s(Marks::CI),
+        ),
+        outside_json: s(common::outside_cause::FIELD),
     };
     (pr > 0 && c.installation_id > 0 && !c.team_id.is_empty() && !c.run_id.is_empty()).then_some(c)
 }
@@ -641,7 +652,7 @@ pub(crate) fn failing_names(listing: &serde_json::Value) -> (Vec<String>, bool) 
 
 /// Claims `field` = `value` on the run: false when it already is (the act
 /// was done for this commit).
-async fn claim(state: &WorkerState, c: &Candidate, field: &str, value: &str) -> bool {
+pub(super) async fn claim(state: &WorkerState, c: &Candidate, field: &str, value: &str) -> bool {
     if value.is_empty() {
         return false;
     }
@@ -662,7 +673,7 @@ async fn claim(state: &WorkerState, c: &Candidate, field: &str, value: &str) -> 
 
 /// Gives a claim back when the act could not be started, so the next look
 /// tries again.
-async fn release(state: &WorkerState, c: &Candidate, field: &str, value: &str) {
+pub(super) async fn release(state: &WorkerState, c: &Candidate, field: &str, value: &str) {
     let _ = state
         .dynamo
         .update_item()
@@ -1311,8 +1322,12 @@ async fn standing(
     working: bool,
     // The approval the last look read, when nothing changed since.
     known_approval: Option<bool>,
-    // The conflict CoderHelm refused that still holds the pull request.
-    conflict_refused: Option<merge_standing::ConflictRefused>,
+    // The conflict CoderHelm refused that still holds the pull request,
+    // and what outside the code its red check waits on.
+    (conflict_refused, outside): (
+        Option<merge_standing::ConflictRefused>,
+        super::outside_wait::Held,
+    ),
 ) -> (Standing, bool) {
     let cfg =
         super::review_actions::OnApproveConfig::load(state, &c.team_id, &c.owner, &c.repo).await;
@@ -1401,6 +1416,9 @@ async fn standing(
             working,
             failing: seen.failing.clone(),
             checks_running: seen.checks_running,
+            outside: outside.cause,
+            rerunning: outside.rerunning,
+            ci_ended: !working && !seen.head.is_empty() && c.marks.ci_head == seen.head,
             conflict: seen.conflict,
             conflict_refused,
             auto_merge: cfg.auto_merge,
@@ -1620,6 +1638,7 @@ pub async fn look(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> 
     // working: a finished run whose findings were settled is never shown as
     // "a fix round is taking them".
     let working = is_working(&act, performed, &c.status);
+    let outside = super::outside_wait::hold(state, github, c, &seen).await;
     if kept.is_none() {
         github.record_validators();
     }
@@ -1631,9 +1650,10 @@ pub async fn look(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> 
         &seen,
         working,
         kept.as_ref().map(|p| p.human_approved),
-        refusal,
+        (refusal, outside),
     )
     .await;
+    super::outside_wait::tend(state, github, c, &seen, &s).await;
     // A refused conflict waits on a person: they are told once per head.
     if let Some(note) = conflict_note(&s, &c.refused, &seen.head, &c.person) {
         if claim(state, c, Marks::CONFLICT_TOLD, &seen.head).await {
@@ -1863,6 +1883,12 @@ pub async fn settle_merged(state: &WorkerState, c: &Candidate) -> bool {
     }
 }
 
+/// GitHub requests a look at `c` may make: its own, and those that read
+/// where a check could deploy before it is run again.
+pub fn look_requests(c: &Candidate) -> u64 {
+    LOOK_REQUESTS + super::outside_wait::asks(c)
+}
+
 /// Finished runs with a pull request, changed inside the watch window: each
 /// pull request is looked at, least recently looked at first.
 pub async fn sweep(state: &WorkerState) -> SweepReport {
@@ -1913,7 +1939,8 @@ pub async fn sweep(state: &WorkerState) -> SweepReport {
         if report.looked_at >= SWEEP_MAX_LOOKS {
             break;
         }
-        if !budget.allows(state, c.installation_id, LOOK_REQUESTS).await {
+        let need = look_requests(&c);
+        if !budget.allows(state, c.installation_id, need).await {
             continue;
         }
         if let std::collections::hash_map::Entry::Vacant(v) = clients.entry(c.installation_id) {
