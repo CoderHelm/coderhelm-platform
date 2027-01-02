@@ -945,6 +945,29 @@ fn an_older_readings_result_stands_unless_it_was_a_failure() {
     let again = State::from_json(&again).unwrap();
     assert!(!still_good(&again, "def", false, "f1", false));
     assert!(!again.settled_on_simulator("abc"));
+    // Tried again, and nothing could be checked this time either: that was
+    // its one try, until a new push.
+    let tried = |required: bool, limit: &str| {
+        let new = State {
+            head: "abc".into(),
+            screen: true,
+            why: "the browser didn't start".into(),
+            limit: limit.into(),
+            required,
+            reader: READER,
+            ..Default::default()
+        };
+        let (st, replaced) = settle(Some(&again), new);
+        assert!(!replaced && st.criteria.len() == 1);
+        State::from_json(&st.to_json()).unwrap().to_json()
+    };
+    let rests = tried(false, "");
+    assert!(!due(&rests, "abc", true, false, false));
+    assert!(due(&rests, "def", true, false, false));
+    assert!(!due(&tried(true, ""), "abc", true, false, false));
+    assert!(!due(&tried(false, "used up"), "abc", true, false, false));
+    // A limit is no try where a merge waits for it.
+    assert!(due(&tried(true, "used up"), "abc", true, false, false));
 }
 
 fn waits(red: &[&str], unfinished: &[&str]) -> Waits {

@@ -183,26 +183,37 @@ const ANYTHING = /^\W*(continue|next|go( on)?|submit|enter|ok(ay)?|proceed|unloc
 const OTHER_WAY = /\b(continue|sign ?in|log ?in) (with|using)\b/i;
 const ASIDE = /\b(show|hide|forgot|forgotten|reset|cancel|back|close|dismiss|help)\b/i;
 
+/** The kinds of form, the one that says most of the page first. */
+const KINDS = ['sign_in', 'unsure', 'app', 'own_act', 'name'];
+/** The kinds that may be how a page asks who is there. */
+const WHO = ['sign_in', 'unsure', 'name'];
+
 /** What the fields on a page say it is: 'sign_in'; 'app', a page of the app
  *  with a password of its own (it makes an account, changes a password, asks
- *  for more); 'own_act', its button does something else; 'unsure'; or 'none'.
+ *  for more); 'own_act', its button does something else; 'unsure'; 'name', it
+ *  asks for a name and its button could be anything's; or 'none'.
  *  `seen`: what [`fieldsShown`] read. */
 export function formKind(seen) {
   const titled = SIGNS_IN.test(seen.title) || SIGNS_IN.test(seen.heading);
-  const kinds = seen.groups.filter((g) => g.passwords || g.names).map((g) => {
+  const known = !seen.lang || /^en\b/i.test(seen.lang);
+  // A name asked for at the edge of a page (a newsletter in its footer) is
+  // never how the page itself asks who is there.
+  const kinds = seen.groups.filter((g) => g.passwords || (g.names && !g.aside)).map((g) => {
     if (g.fresh || g.passwords > 1 || g.others) return 'app';
     const says = g.says.filter((t) => !ASIDE.test(t));
     if (says.some((t) => SIGNS_IN.test(t))) return 'sign_in';
     // What a button in another language does isn't known.
     const does = says.some((t) => !ANYTHING.test(t) && !OTHER_WAY.test(t));
-    if (does && (!seen.lang || /^en\b/i.test(seen.lang))) return 'own_act';
+    if (does && known) return 'own_act';
     if (titled || says.some((t) => OTHER_WAY.test(t))) return 'sign_in';
-    return g.passwords ? 'unsure' : 'none';
+    if (g.passwords) return 'unsure';
+    // In another language, the one thing a page asks for may be who is there.
+    return does && seen.groups.length === 1 ? 'unsure' : 'name';
   });
   // A sign-in beside the page's own form is an offer, unless the page is
   // named after it.
   if (kinds.includes('app') && !titled) return 'app';
-  for (const k of ['sign_in', 'unsure', 'app', 'own_act']) if (kinds.includes(k)) return k;
+  for (const k of KINDS) if (kinds.includes(k)) return k;
   return titled && seen.ways ? 'sign_in' : 'none';
 }
 
@@ -210,18 +221,33 @@ export function formKind(seen) {
  *  a scenario and for a look: unsure, a scenario's check couldn't be made and
  *  a look isn't kept. `asked`: the path that was to open; `at`: where the page
  *  is; `sent`: opening it led somewhere else, and it is still there; `status`:
- *  what the page itself was answered with; `form`: [`formKind`]; `settled`:
- *  an earlier check of the same scenario passed at this very place; `own`: the
- *  scenario signs in by itself. */
-export function asksToSignIn({ asked, at, sent = false, status = 0, form = 'none', settled = false, own = false }) {
-  if (settled) return 'no';
+ *  what the page itself was answered with; `form`: [`formKind`]; `passed`:
+ *  where the last check of the same scenario passed, and the form that was
+ *  there then; `own`: the scenario signs in by itself ([`signsInItself`]). */
+export function asksToSignIn({ asked, at, sent = false, status = 0, form = 'none', passed = null, own = false }) {
   const auth = at !== asked && SIGN_IN_PATH.test(at);
+  const refused = status === 401 || status === 403;
+  // Where a check passed is the page under test, for as long as the same is
+  // on it: a sign-in drawn there since is not. Nor is one the browser was
+  // sent to, whatever could be read on it.
+  const same = !!passed && passed.at === at && passed.form === form;
+  if (same && !(sent && (auth || refused || WHO.includes(form)))) return 'no';
   if (own && !sent && !auth) return 'no';
-  if (status === 401 || status === 403 || auth) return 'yes';
+  if (refused || auth) return 'yes';
   // A sign-in page that was asked for is the page under test.
   if (!sent && at === asked && SIGN_IN_PATH.test(asked)) return 'no';
-  if (form === 'own_act') return sent ? 'unsure' : 'no';
+  if (form === 'own_act' || form === 'name') return sent ? 'unsure' : 'no';
   return form === 'sign_in' ? 'yes' : form === 'unsure' ? 'unsure' : 'no';
+}
+
+/** Whether a scenario signs in by itself, after one more of its steps: it
+ *  filled in the sign-in that was there. An email typed into a checkout is
+ *  none, and once a check passed on a page without a sign-in, one that comes
+ *  later isn't its own. `did`: 'fill' or 'pass'; `form`: what is on the page. */
+export function signsInItself(was, did, target, form) {
+  const asks = WHO.includes(form);
+  if (did === 'pass') return was && asks;
+  return was || (asks && /pass|user|e-?mail|log.?in|sign.?in/i.test(JSON.stringify(target || '')));
 }
 
 /** Why a check that didn't pass says nothing about the change, from the
@@ -629,8 +655,65 @@ async function type(page, l, value, timeout, hand) {
   await l.pressSequentially(value, { delay: hand.key, timeout });
 }
 
-/** Runs one step; throws with a one-line reason when it fails. */
-async function step(page, s, base, timeout, wrap = (u) => u, hand = QUIET) {
+/** Presses `l`, and tells whether the press got there: `act.sent` is set just
+ *  before it, and from then on it is never made again. What may still be in
+ *  the way is found by a try without the press. The navigation it starts is
+ *  waited for by [`landed`], not here: a page that takes its time isn't a
+ *  press that failed. */
+async function press(l, timeout, act) {
+  const end = now() + timeout;
+  await l.click({ trial: true, timeout });
+  const got = await l.evaluateHandle((el) => {
+    const seen = { it: false };
+    // On the document, so that a page that draws the button again in between
+    // isn't missed; what comes in the way is held back before it.
+    for (const e of ['pointerdown', 'mousedown', 'click']) el.ownerDocument.addEventListener(e, (x) => { seen.it = seen.it || x.isTrusted; }, { capture: true, once: true });
+    return seen;
+  });
+  act.sent = true;
+  await l.click({ noWaitAfter: true, timeout: Math.max(1, end - now()) });
+  // A page on its way out may not answer any more: then it got there.
+  const there = await Promise.race([got.evaluate((x) => x.it).catch(() => true), sleep(1000).then(() => true)]);
+  if (!there) throw new Error('something came in the way of the press');
+}
+
+/** Waits for the page a press leads to, if it leads to one. */
+async function landed(page, net, ms) {
+  const end = now() + ms;
+  // A link or a form goes on its way in a task of its own.
+  await sleep(100);
+  if (!net.moving()) return;
+  while (net.moving()) {
+    if (now() >= end) throw new Error('the page it leads to had not come yet');
+    await sleep(100);
+  }
+  await page.waitForLoadState('domcontentloaded', { timeout: Math.max(1, end - now()) }).catch(() => {});
+}
+
+/** Runs a step, or goes on with one that was begun (`act`, kept between the
+ *  two): '' or why it failed. Opening a page and looking at it are done
+ *  again, and a field is filled again while it is the same one. A press that
+ *  was made is not: only what it started is waited for. */
+export async function attempt({ page, net, s, act, base, time, wrap, hand }) {
+  const end = now() + time;
+  try {
+    if (act.failed) throw act.failed;
+    if (!act.sent) {
+      try {
+        await step(page, s, base, time, wrap, hand, act);
+      } catch (e) {
+        if (act.sent) act.failed = e;
+        throw e;
+      }
+    }
+    if (act.sent) await landed(page, net, end - now());
+    return '';
+  } catch (e) { return String(e.message || e).split('\n')[0]; }
+}
+
+/** Runs one step; throws with a one-line reason when it fails. `act`: what of
+ *  it was done, so that no press is made twice ([`attempt`]). */
+async function step(page, s, base, timeout, wrap = (u) => u, hand = QUIET, act = {}) {
   switch (s.do) {
     case 'goto': {
       const url = joinPath(base, s.path);
@@ -646,21 +729,41 @@ async function step(page, s, base, timeout, wrap = (u) => u, hand = QUIET) {
     case 'click': {
       const l = locate(page, s.target).first();
       await reach(page, l, timeout, hand);
-      return l.click({ timeout });
+      return press(l, timeout, act);
     }
-    case 'fill': return type(page, locate(page, s.target).first(), s.value, timeout, hand);
+    case 'fill': {
+      const l = locate(page, s.target).first();
+      const field = await l.elementHandle({ timeout });
+      if (act.field && !(await field.evaluate((a, b) => a === b, act.field).catch(() => false))) throw new Error('the field it was typing into is gone');
+      act.field = field;
+      return type(page, l, s.value, timeout, hand);
+    }
     case 'select': {
       const l = locate(page, s.target).first();
       await reach(page, l, timeout, hand);
-      try { await l.selectOption({ label: s.option }, { timeout }); } catch { await l.selectOption(s.option, { timeout }); }
+      let index = -1;
+      await poll(async () => {
+        index = await l.evaluate((el, want) => {
+          const all = [...(el.options || (el.control && el.control.options) || [])];
+          const said = all.findIndex((o) => (o.label || o.text).trim() === want.trim());
+          return said < 0 ? all.findIndex((o) => o.value === want) : said;
+        }, s.option);
+        return index >= 0 || `it has no option "${s.option}"`;
+      }, timeout);
+      act.sent = true;
+      await l.selectOption({ index }, { timeout });
       return;
     }
     case 'check': {
       const l = locate(page, s.target).first();
       await reach(page, l, timeout, hand);
+      await l.check({ trial: true, timeout });
+      act.sent = true;
       return l.check({ timeout });
     }
-    case 'press': return page.keyboard.press(s.key === 'Space' ? ' ' : s.key);
+    case 'press':
+      act.sent = true;
+      return page.keyboard.press(s.key === 'Space' ? ' ' : s.key);
     case 'expect': {
       const l = locate(page, s.target);
       if ((s.state || 'visible') === 'hidden') {
@@ -781,17 +884,32 @@ async function open(env, side, viewport, session) {
     document.addEventListener('DOMContentLoaded', put);
     try { put(); } catch {}
     // A part with a style of its own has the masks from the moment it is
-    // made, a closed one too, and whatever is written into it later.
-    try {
-      const sheet = new CSSStyleSheet();
-      sheet.replaceSync(css);
-      const attach = Element.prototype.attachShadow;
-      Element.prototype.attachShadow = function attachShadow(how) {
-        const root = attach.call(this, how);
-        root.adoptedStyleSheets = [...root.adoptedStyleSheets, sheet];
-        return root;
-      };
-    } catch {}
+    // made, a closed one too. They come last in its own list of styles, and
+    // stay there when the page puts another in its place. What fails here is
+    // ours alone: the page's own call goes through and gives what it gives.
+    let sheet = null;
+    try { sheet = new CSSStyleSheet(); sheet.replaceSync(css); } catch {}
+    const list = Object.getOwnPropertyDescriptor(ShadowRoot.prototype, 'adoptedStyleSheets');
+    if (!sheet || !list || !list.set) return;
+    const paint = (root) => {
+      try {
+        const others = [...list.get.call(root)].filter((x) => x !== sheet);
+        list.set.call(root, [...others, sheet]);
+      } catch {}
+    };
+    const attach = Element.prototype.attachShadow;
+    Element.prototype.attachShadow = function attachShadow(...how) {
+      const root = attach.apply(this, how);
+      paint(root);
+      return root;
+    };
+    Object.defineProperty(ShadowRoot.prototype, 'adoptedStyleSheets', {
+      ...list,
+      set(styles) {
+        list.set.call(this, styles);
+        paint(this);
+      },
+    });
   }, maskCss(cfg.masks));
   await context.addInitScript(markPrivate, cfg.patterns);
   await guard(context, side, access);
@@ -848,15 +966,31 @@ function fieldsShown() {
     return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden';
   };
   const text = (el) => (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().slice(0, 200);
+  // Under a box drawn over the page: nobody can use it.
+  const covered = (el) => {
+    const r = el.getBoundingClientRect();
+    const x = r.left + r.width / 2, y = r.top + r.height / 2;
+    if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return false;
+    let top = document.elementFromPoint(x, y);
+    while (top && top.shadowRoot) {
+      const in_ = top.shadowRoot.elementFromPoint(x, y);
+      if (!in_ || in_ === top) break;
+      top = in_;
+    }
+    if (!top || top === el || el.contains(top) || top.contains(el)) return false;
+    // Its own label, an icon in it, or anything else of its form isn't.
+    const near = el.form || (el.parentElement && el.parentElement.parentElement);
+    return !(near && near !== document.body && near.contains(top)) && ![...(el.labels || [])].some((l) => l.contains(top));
+  };
   const groups = new Map();
   const group = (el) => {
     const key = el.form || el.closest('form,dialog,[role="dialog"]') || el.getRootNode();
-    if (!groups.has(key)) groups.set(key, { passwords: 0, fresh: false, names: 0, others: 0, says: [] });
+    if (!groups.has(key)) groups.set(key, { passwords: 0, fresh: false, names: 0, others: 0, says: [], aside: !!el.closest('header,nav,footer,aside') });
     return groups.get(key);
   };
   for (const f of all(document, 'input,select,textarea').filter(shows)) {
     const type = (f.getAttribute('type') || 'text').toLowerCase();
-    if (/^(hidden|submit|button|image|reset|search|checkbox|radio)$/.test(type)) continue;
+    if (/^(hidden|submit|button|image|reset|search|checkbox|radio)$/.test(type) || covered(f)) continue;
     const g = group(f);
     const is = [f.name, f.id, f.placeholder, f.getAttribute('aria-label') || '', ...[...(f.labels || [])].map(text)].join(' ').replace(/[_-]/g, ' ');
     if (type === 'password') {
@@ -871,7 +1005,7 @@ function fieldsShown() {
   const ways = all(document, 'a,button,[role="button"]').some((b) => shows(b) && /\b(continue|sign ?in|log ?in) (with|using)\b/i.test(text(b)));
   return {
     title: document.title,
-    heading: all(document, 'h1,[role="heading"][aria-level="1"]').filter(shows).map(text).join(' '),
+    heading: all(document, 'h1,[role="heading"][aria-level="1"],:is(dialog,[role="dialog"]) :is(h2,h3)').filter((h) => !covered(h)).filter(shows).map(text).join(' '),
     lang: document.documentElement.lang || '',
     groups: [...groups.values()],
     ways,
@@ -893,45 +1027,45 @@ async function formOn(page) {
   const own = all.find((f) => f.main);
   if (!own || !own.seen) return null;
   const kinds = all.filter((f) => f.main || (f.seen && f.seen.size * 4 >= own.seen.size)).map((f) => formKind(f.seen));
-  return ['sign_in', 'unsure', 'app', 'own_act'].find((k) => kinds.includes(k)) || 'none';
+  return KINDS.find((k) => kinds.includes(k)) || 'none';
 }
 
-/** Why the page isn't the one that was asked for, or '': it went to another
- *  site, or it asks to sign in. `asked`: the path that was to open; `more`:
- *  what a scenario knows beside it ([`asksToSignIn`]). Null when the page
- *  keeps going on to another one. */
+/** Why the page isn't the one that was asked for, or '' (`why`): it went to
+ *  another site, it asks to sign in, or it keeps going on to another one; and
+ *  whether it may ask who is there (`hide`): no picture of that is kept.
+ *  `asked`: the path that was to open; `more`: what a scenario knows beside
+ *  it ([`asksToSignIn`]). */
 async function strayed(page, side, net, asked, more = null) {
   const end = (u) => new URL(u, side.url).pathname.replace(/\/$/, '') || '/';
   for (let i = 0; i < 3; i++) {
     const form = await formOn(page);
     let at;
-    try { at = new URL(page.url()); } catch { return 'the page has no address'; }
-    if (/^https?:$/.test(at.protocol) && at.host !== new URL(side.url).host) return `the page went to ${at.host}, outside the site under test`;
+    try { at = new URL(page.url()); } catch { return { why: 'the page has no address', hide: false }; }
+    if (/^https?:$/.test(at.protocol) && at.host !== new URL(side.url).host) {
+      return { why: `the page went to ${at.host}, outside the site under test`, hide: !form || WHO.includes(form) || SIGN_IN_PATH.test(at.pathname) };
+    }
     if (form) {
       const to = end(joinPath(side.url, asked) || asked);
       const here = end(at.href);
-      const facts = { sent: here !== to, ...(more ? more(here) : {}) };
-      return SIGN_IN[asksToSignIn({ asked: to, at: here, status: net.status(), form, ...facts })];
+      const why = SIGN_IN[asksToSignIn({ asked: to, at: here, status: net.status(), form, sent: here !== to, ...(more ? more(here) : {}) })];
+      return { why, hide: !!why };
     }
     await page.waitForLoadState('domcontentloaded', { timeout: 3000 }).catch(() => {});
   }
-  return null;
+  return { why: 'the page kept going on to another one', hide: true };
 }
 
 /** Why a failed step says nothing about the change, or '': the page asks
  *  hosts the sandbox couldn't reach, the app was still building what it
- *  shows, it went to another site, or it asked to sign in. Then the check
- *  couldn't be made; it didn't fail. `went`: the path opened last, where that
- *  led when it isn't there, and where a check passed last. */
-async function notTheChange(page, sc, side, net, went) {
-  const missing = missingWords(net.unreached());
-  if (missing) return missing;
+ *  shows, or it isn't the page that was asked for (`where`, [`strayed`]).
+ *  Then the check couldn't be made; it didn't fail. */
+function notTheChange(net, where) {
   const waiting = net.waiting();
-  if (waiting.length) return unproven({ opened: true, waiting }, {});
-  const own = sc.steps.some((s) => s.do === 'fill' && /pass|user|e-?mail|log.?in|sign.?in/i.test(JSON.stringify(s.target)));
-  const why = await strayed(page, side, net, went.asked, (here) => ({ sent: here === went.sentTo, settled: here === went.passedAt, own }));
-  return why === null ? 'the page kept going on to another one' : why;
+  return missingWords(net.unreached()) || (waiting.length ? unproven({ opened: true, waiting }, {}) : '') || where.why;
 }
+
+/** What is said in the place of a picture or a video that was let go. */
+const unseen = (why) => why.split(';')[0];
 
 /** Follows what a page asks of the network: which hosts never answered, what
  *  the app's own host still owes it, and what that one answered with an error
@@ -940,7 +1074,12 @@ export async function watchNetwork(context, page, side) {
   const own = new URL(side.url);
   const open = new Map();
   const gone = new Set();
+  // Sockets still without an answer to their handshake. One of another host
+  // that ended so never reached it, whatever the browser's words for it are
+  // (`lost`), unless another socket of that host did (`met`).
   const sockets = new Map();
+  const lost = new Set();
+  const met = new Set();
   // What the app's own host answered: by step and request, and each
   // request's last answer.
   const answers = new Map();
@@ -948,6 +1087,11 @@ export async function watchNetwork(context, page, side) {
   let step = 0;
   // What the page itself was answered with.
   let status = 0;
+  // The page the browser is on its way to, and when anything last came of an
+  // address.
+  let going = null;
+  const came = new Map();
+  const mainOf = (r) => { try { return r.frame() === page.mainFrame(); } catch { return false; } };
   const hostOf = (u) => { try { return new URL(u).host; } catch { return ''; } };
   // The browser's proxy is the sandbox's (`main`), and the app started here
   // isn't asked through it.
@@ -960,23 +1104,27 @@ export async function watchNetwork(context, page, side) {
   };
   page.on('request', (r) => {
     const asked = askedOf(r.method(), r.url());
-    open.set(r, { at: now(), step, url: r.url(), type: r.resourceType(), asked, heard: false, again: last.has(asked) });
+    open.set(r, { at: now(), step, url: r.url(), type: r.resourceType(), asked, heard: 0, again: last.has(asked) });
+    if (r.resourceType() === 'document' && mainOf(r)) going = { r, heard: 0 };
   });
   page.on('requestfinished', (r) => open.delete(r));
+  page.on('framenavigated', (f) => { if (f === page.mainFrame() && going && going.heard) going = null; });
   page.on('requestfailed', (r) => {
     open.delete(r);
+    if (going && going.r === r) going = null;
     miss({ url: r.url(), type: r.resourceType(), code: (r.failure() || {}).errorText || '', proxied: proxied(r.url()) });
   });
   page.on('response', (r) => {
     const q = open.get(r.request());
     const type = r.request().resourceType();
     const headers = r.headers();
-    if (type === 'document' && r.request().frame() === page.mainFrame()) status = r.status();
+    if (type === 'document' && mainOf(r.request())) status = r.status();
+    if (going && going.r === r.request()) going.heard = now();
     // Only a plain http answer can be the proxy's: https goes through it
     // closed, so there the mark would be the site's own.
     if (headers[REFUSAL] && through(r.url())) miss({ url: r.url(), type, refused: true });
     if (q) {
-      q.heard = true;
+      q.heard = now();
       if (/text\/event-stream/i.test(headers['content-type'] || '')) q.stream = true;
       if (DRAWS.test(type) && hostOf(r.url()) === own.host) answer(q.asked, r.status(), q.step);
     }
@@ -989,16 +1137,31 @@ export async function watchNetwork(context, page, side) {
     cdp.on('Network.webSocketHandshakeResponseReceived', (e) => {
       const s = sockets.get(e.requestId);
       sockets.delete(e.requestId);
+      if (s) met.add(hostOf(s.url));
       if (s && hostOf(s.url) === own.host) answer(askedOf('WS', s.url), e.response.status, s.step);
     });
     cdp.on('Network.webSocketFrameError', (e) => {
       const s = sockets.get(e.requestId);
       if (!s) return;
       const status = Number((/response code: (\d{3})/.exec(e.errorMessage || '') || [])[1]);
-      if (status && hostOf(s.url) === own.host) answer(askedOf('WS', s.url), status, s.step);
+      if (hostOf(s.url) !== own.host) {
+        // A handshake that went wrong was answered.
+        if (status || /during WebSocket handshake:/.test(e.errorMessage || '')) met.add(hostOf(s.url));
+        else lost.add(hostOf(s.url));
+      } else if (status) answer(askedOf('WS', s.url), status, s.step);
       else miss({ url: s.url, type: 'websocket', code: e.errorMessage });
+      sockets.delete(e.requestId);
     });
-    cdp.on('Network.webSocketClosed', (e) => sockets.delete(e.requestId));
+    const names = new Map();
+    cdp.on('Network.requestWillBeSent', (e) => names.set(e.requestId, e.request.url));
+    cdp.on('Network.dataReceived', (e) => { if (names.has(e.requestId)) came.set(names.get(e.requestId), now()); });
+    cdp.on('Network.loadingFinished', (e) => names.delete(e.requestId));
+    cdp.on('Network.loadingFailed', (e) => names.delete(e.requestId));
+    cdp.on('Network.webSocketClosed', (e) => {
+      const s = sockets.get(e.requestId);
+      sockets.delete(e.requestId);
+      if (s && hostOf(s.url) !== own.host) lost.add(hostOf(s.url));
+    });
     await cdp.send('Network.enable');
   };
   await listen(page);
@@ -1010,30 +1173,53 @@ export async function watchNetwork(context, page, side) {
     status: () => status,
     unreached: () => {
       const waits = [...[...open.values()].filter((q) => !q.heard), ...[...sockets.values()].map((s) => ({ ...s, type: 'websocket' }))];
-      return new Set([...gone, ...waits.map((q) => unreachedHost({ url: q.url, type: q.type, waited: now() - q.at }, own.host)).filter(Boolean)]);
+      return new Set([...gone, ...[...lost].filter((h) => h && !met.has(h)), ...waits.map((q) => unreachedHost({ url: q.url, type: q.type, waited: now() - q.at }, own.host)).filter(Boolean)]);
     },
-    // One the app answered before is asked again and again by a page that
-    // looks for news: it counts only once it is late.
+    // What the app still builds for the page. A film or a sound is never
+    // that, and nor is an answer that began and went quiet: a page keeps one
+    // open for as long as it likes. One the app answered before is asked
+    // again and again by a page that looks for news: it counts only once it
+    // is late.
     waiting: () => [...open.values()]
-      .filter((q) => DRAWS.test(q.type) && q.type !== 'eventsource' && !q.stream && hostOf(q.url) === own.host)
+      .filter((q) => DRAWS.test(q.type) && !/^(eventsource|media)$/.test(q.type) && !q.stream && hostOf(q.url) === own.host)
+      .filter((q) => !q.heard || now() - Math.max(q.heard, came.get(q.url) || 0) < UNANSWERED_MS)
       .filter((q) => !q.again || now() - q.at >= UNANSWERED_MS)
       .map((q) => q.asked),
+    // The browser is on its way to another page. One that answered and never
+    // came (a download) is no page.
+    moving: () => !!going && (!going.heard || now() - going.heard < 1000),
     broke: () => [...last.values()].filter((a) => a.status >= 500),
   };
 }
 
-/** Waits until the app's own host owes the page nothing for a moment. */
-async function settle(net, ms) {
+/** Waits until the app's own host owes the page nothing for a moment. `known`:
+ *  requests a whole wait was spent on before, in vain: they aren't waited for
+ *  again. `whole`: this one isn't cut to a run's share. */
+async function settle(net, ms, known, whole) {
   const end = now() + ms;
   for (let calm = 0; calm < 3 && now() < end;) {
-    calm = net.waiting().length ? 0 : calm + 1;
+    calm = net.waiting().some((w) => !known.has(w)) ? 0 : calm + 1;
     await sleep(250);
   }
+  if (whole && now() >= end) net.waiting().forEach((w) => known.add(w));
+}
+
+/** How long a run may wait for the app's own server, in ms: never into the
+ *  time of the runs after it. `until`: where this one's share of what was
+ *  left ends. */
+export function longerWait(until, step, most) {
+  return Math.max(0, Math.min(most, until - now() - step));
+}
+
+/** Where a run's share of what is left ends, with `runs` still to come, this
+ *  one included. */
+export function shareEnd(totalEnd, runs) {
+  return now() + Math.max(0, totalEnd - now()) / Math.max(1, runs);
 }
 
 /** One run of a scenario on one side at one width. `head`: for the base, the
  *  checks' results on the pull request. */
-async function runOnce(env, sc, side, width, { legEnd, totalEnd, head }, rec, dir) {
+async function runOnce(env, sc, side, width, { legEnd, totalEnd, share, head }, rec, dir) {
   const { cfg, held, access } = env;
   const session = env.sessions[side.name];
   const trace = keepsTrace(rec, session);
@@ -1062,7 +1248,11 @@ async function runOnce(env, sc, side, width, { legEnd, totalEnd, head }, rec, di
   let why = '';
   let stopped = '';
   // Where opening a page led when that isn't the page that was asked for.
-  const went = { asked: '/', sentTo: '', passedAt: '' };
+  const went = { asked: '/', sentTo: '', passed: null, own: false };
+  const where = () => strayed(page, side, net, went.asked, (at) => ({ sent: at === went.sentTo, passed: went.passed, own: went.own }));
+  // Why no picture, no video and no trace of this run is kept: it came to a
+  // page that may ask who is there.
+  let hidden = '';
   const pathOf = (u) => new URL(u, side.url).pathname.replace(/\/$/, '') || '/';
   let opened = false;
   // What was missing when the first step failed.
@@ -1088,39 +1278,47 @@ async function runOnce(env, sc, side, width, { legEnd, totalEnd, head }, rec, di
     const from = now();
     // What is asked while a check waits is still the last step's doing.
     if (!isAssert) net.step(i);
+    const act = {};
     const go = async (time) => {
-      try {
-        // A goto adds the query secret to its own address only.
-        if (s.do === 'goto') opened = false;
-        await step(page, s, side.url, time, wrap, hand);
-        if (s.do === 'goto') {
-          opened = true;
-          const at = pathOf(page.url());
-          Object.assign(went, { asked: s.path, sentTo: at === pathOf(joinPath(side.url, s.path)) ? '' : at, passedAt: '' });
-        }
-        return '';
-      } catch (e) {
-        return scrub(String(e.message || e).split('\n')[0], held, pat).slice(0, 300);
+      if (s.do === 'goto') opened = false;
+      // A goto adds the query secret to its own address only.
+      const e = await attempt({ page, net, s, act, base: side.url, time, wrap, hand });
+      if (!e && s.do === 'goto') {
+        opened = true;
+        const at = pathOf(page.url());
+        Object.assign(went, { asked: s.path, sentTo: at === pathOf(joinPath(side.url, s.path)) ? '' : at, passed: null, own: false });
       }
+      return scrub(e, held, pat).slice(0, 300);
     };
     let err = await go(t);
-    if (err && !waited && net.waiting().length) {
+    if (err && !act.failed && !waited && net.waiting().some((w) => !env.slow[side.name].has(w))) {
       // A development server builds what a click asks for, and a limit that
       // ends before it is done says nothing: it is waited for, then the step
-      // is tried again.
-      waited = true;
-      await settle(net, Math.min(side.local ? cfg.warm_ms : 2 * cfg.budget.step_ms, left(totalEnd, cfg.warm_ms)));
-      legEnd = Math.min(totalEnd, legEnd + (now() - from));
-      const more = left(legEnd, cfg.budget.step_ms);
-      if (more > 0) err = await go(more);
+      // goes on.
+      const most = side.local ? cfg.warm_ms : 2 * cfg.budget.step_ms;
+      const room = longerWait(Math.min(share, totalEnd), cfg.budget.step_ms, most);
+      if (room > 0) {
+        waited = true;
+        await settle(net, room, env.slow[side.name], room === most);
+        legEnd = Math.max(legEnd, Math.min(totalEnd, share, legEnd + (now() - from)));
+        const more = left(legEnd, cfg.budget.step_ms);
+        if (more > 0) err = await go(more);
+      }
     }
+    if (!err && s.do === 'fill') went.own = signsInItself(went.own, 'fill', s.target, await formOn(page));
     if (err && !lacks) lacks = { unreached: [...net.unreached()], waiting: net.waiting(), broke: net.broke() };
-    let other = err ? scrub(await notTheChange(page, sc, side, net, went), held, pat) : '';
+    if (isAssert && !err) {
+      const form = await formOn(page);
+      try { went.passed = { at: pathOf(page.url()), form }; } catch {}
+      went.own = signsInItself(went.own, 'pass', null, form);
+    }
+    const at = err ? await where() : { why: '', hide: false };
+    if (at.hide) hidden = unseen(at.why);
+    let other = err ? scrub(notTheChange(net, at), held, pat) : '';
     if (isAssert) {
-      if (!err) { try { went.passedAt = pathOf(page.url()); } catch {} }
       const holds = heldBy(sc, asserts.length, s, err ? await locate(page, s.target || { by: 'text', text: '' }).count().catch(() => 0) : 1, !err, side.name === 'base' ? head || [] : null);
       if (err && !other && !holds) other = UNREAL;
-      const a = { says: s.says, held: holds, passed: err ? (other ? null : false) : true, error: other || err, at: now(), end: 0, frame: '', full: '', clip: null };
+      const a = { says: s.says, held: holds, passed: err ? (other ? null : false) : true, error: other || err, at: now(), end: 0, frame: '', full: '', dropped: '', clip: null };
       const base = `a${asserts.length}-${width}`;
       await hide(page, cfg.masks);
       try {
@@ -1133,11 +1331,26 @@ async function runOnce(env, sc, side, width, { legEnd, totalEnd, head }, rec, di
           said.push({ i, from, to: now(), check: { passed: a.passed, box: ring ? box : null, at: a.at } });
         }
         a.end = now();
-        await page.screenshot({ path: join(dir, `${base}-full.png`) });
-        a.full = `${base}-full.png`;
-        await page.screenshot({ path: join(dir, `${base}.png`), clip: a.clip });
-        a.frame = `${base}.png`;
+        if (!hidden) {
+          await page.screenshot({ path: join(dir, `${base}-full.png`) });
+          a.full = `${base}-full.png`;
+          await page.screenshot({ path: join(dir, `${base}.png`), clip: a.clip });
+          a.frame = `${base}.png`;
+        }
       } catch {}
+      // A sign-in may have come between the check and its picture.
+      const then = hidden ? { why: '', hide: false } : await where();
+      if (then.hide) {
+        hidden = unseen(then.why);
+        if (a.passed === false) {
+          other = scrub(then.why, held, pat);
+          Object.assign(a, { passed: null, error: other });
+        }
+      }
+      if (hidden) {
+        for (const f of [`${base}-full.png`, `${base}.png`]) rmSync(join(dir, f), { force: true });
+        Object.assign(a, { frame: '', full: '', dropped: hidden });
+      }
       asserts.push(a);
       if (err) stopped = other || 'an earlier check failed';
       if (other) why = other;
@@ -1153,13 +1366,20 @@ async function runOnce(env, sc, side, width, { legEnd, totalEnd, head }, rec, di
     }
   }
   const ended = now();
+  if (rec && !hidden) {
+    const at = await where();
+    if (at.hide) hidden = unseen(at.why);
+  }
   if (film) await film.stop();
   let kept = '';
   if (trace) {
-    try { await context.tracing.stop({ path: join(dir, 'trace.zip') }); kept = 'trace.zip'; } catch {}
+    try {
+      await context.tracing.stop(hidden ? {} : { path: join(dir, 'trace.zip') });
+      if (!hidden) kept = 'trace.zip';
+    } catch {}
   }
   await context.close();
-  return { asserts, opened, lacks: lacks || { unreached: [], waiting: [], broke: [] }, answers: net.answers, legEnd, consoleErrors, failed, why, trace: kept, film, said, started, ended, typed, secs: (ended - started) / 1000 };
+  return { asserts, opened, lacks: lacks || { unreached: [], waiting: [], broke: [] }, answers: net.answers, legEnd, consoleErrors, failed, why, hidden, trace: kept, film, said, started, ended, typed, secs: (ended - started) / 1000 };
 }
 
 // ── the saved sign-in ─────────────────────────────────────────────────────
@@ -1454,11 +1674,9 @@ async function arrive(page, side, net, path, timeout, env) {
   return stayed(page, side, net, path);
 }
 
-/** The same for a page that is only looked at: one that can't be told is
- *  none to look at. */
+/** The same for a page that is only looked at. */
 async function stayed(page, side, net, path) {
-  const why = await strayed(page, side, net, path);
-  return why === null ? 'the page kept going on to another one' : why;
+  return (await strayed(page, side, net, path)).why;
 }
 
 /** Opens each page once on an app started here, unrecorded and with time to
@@ -1469,12 +1687,22 @@ async function warm(env, side, paths, session) {
   try {
     for (const path of new Set(paths)) {
       if (!joinPath(side.url, path) || env.cold[side.name].has(path)) continue;
-      const limit = Math.max(1, left(env.end, env.cfg.warm_ms));
+      const limit = warmTime(env, env.cfg.warm_ms);
+      // Not opened ahead is not "doesn't open": its own run waits for it.
+      if (limit < 1000) return;
       if (!(await build(env, context, side, path, limit))) {
+        // Cut short by the others' time, it may still open.
+        if (limit < env.cfg.warm_ms) return;
         env.cold[side.name].set(path, `\`${path}\` didn't open in ${Math.round(limit / 1000)} seconds in the app started in the sandbox`);
       }
     }
   } finally { await context.close().catch(() => {}); }
+}
+
+/** How long a page may be built ahead, in ms: half of the time for the
+ *  scenarios is always theirs. */
+export function warmTime(env, most) {
+  return left(env.end - env.cfg.budget.total_ms / 2, most);
 }
 
 /** Opens a page once, and `then` looks at it; whether it opened. */
@@ -1501,14 +1729,19 @@ function leadsTo(el) {
   return b && b.form && /^(submit|image)$/.test(b.type) ? b.form.action : '';
 }
 
+/** A name in an address for what works once: a token, a code, a signature. */
+const ONCE = /(^|[_-])(token|code|otp|nonce|ticket|sig|signature|key|secret|invite|invitation|magic|state)$/i;
+
 /** The path of an address on the side's own host that can be opened ahead of
- *  the click, or '': never one that signs out. */
+ *  the click, or '': never one that signs out, or that may work only once. */
 export function aheadOf(address, base) {
   try {
     const at = new URL(address, base);
     const own = new URL(base);
     const root = own.pathname.replace(/\/$/, '');
     if (at.host !== own.host || !at.pathname.startsWith(root) || /(log|sign)-?(out|off)/i.test(at.pathname)) return '';
+    // `inviteToken` and `invite_token` are the same.
+    if ([...at.searchParams.keys()].some((k) => ONCE.test(k.replace(/([a-z])([A-Z])/g, '$1_$2')))) return '';
     return at.pathname.slice(root.length) || '/';
   } catch { return ''; }
 }
@@ -1519,19 +1752,20 @@ export function aheadOf(address, base) {
 async function warmThrough(env, side, sc, session) {
   const TIME = 30000;
   const context = await open(env, side, env.cfg.desktop, session);
-  const some = () => left(env.end, TIME) === TIME && env.end - now() > env.cfg.budget.total_ms / 2;
+  const some = () => warmTime(env, TIME) >= 1000;
+  const ahead = (path, then) => build(env, context, side, path, warmTime(env, TIME), then);
   try {
     let at = '';
     for (const s of sc.steps) {
       if (s.do === 'goto') at = s.path;
-      if (s.do === 'expect_url' && s.contains.startsWith('/') && some()) await build(env, context, side, s.contains, TIME);
+      if (s.do === 'expect_url' && s.contains.startsWith('/') && some()) await ahead(s.contains);
       if (s.do !== 'click' || !at || !some()) continue;
       let next = '';
-      await build(env, context, side, at, TIME, async (page) => {
+      await ahead(at, async (page) => {
         const l = locate(page, s.target).first();
         if (await l.count()) next = aheadOf(await l.evaluate(leadsTo), side.url);
       });
-      if (next && next !== at && await build(env, context, side, next, TIME)) at = next;
+      if (next && next !== at && some() && await ahead(next)) at = next;
     }
   } catch {} finally { await context.close().catch(() => {}); }
 }
@@ -1667,10 +1901,10 @@ async function look(env, known) {
  *  phone-width run for its frames, both inside the side's budget. `head`:
  *  for the base, the pull request's. Its result, the run itself, and how its
  *  video is made once both sides ran and what failed is known to be proven. */
-async function runLeg(env, sc, side, sidx, totalEnd, head) {
+export async function runLeg(env, sc, side, sidx, { totalEnd, share }, head) {
   const { cfg } = env;
   const { dir, rel } = spot(env, `s${sidx}`, side);
-  const time = { legEnd: Math.min(now() + cfg.budget.side_ms, totalEnd), totalEnd, head: head && head.run ? head.run.asserts : [] };
+  const time = { legEnd: Math.min(now() + cfg.budget.side_ms, totalEnd), totalEnd, share, head: head && head.run ? head.run.asserts : [] };
   const leg = { ran: true, why: '', assertions: [], video: '', film_secs: 0, trace: '', console_errors: [], failed_requests: [], secs: 0 };
   let d;
   try {
@@ -1689,7 +1923,8 @@ async function runLeg(env, sc, side, sidx, totalEnd, head) {
   leg.failed_requests = d.failed;
   leg.secs = d.secs;
   env.typed.push(...d.typed);
-  leg.assertions = d.asserts.map((a) => ({ says: a.says, held: a.held || '', passed: a.passed, error: a.error || '', desktop: rel(a.frame), desktop_full: rel(a.full), phone: '', phone_full: '', phone_passed: null, dropped: '', film_from: 0, film_at: 0 }));
+  leg.assertions = d.asserts.map((a) => ({ says: a.says, held: a.held || '', passed: a.passed, error: a.error || '', desktop: rel(a.frame), desktop_full: rel(a.full), phone: '', phone_full: '', phone_passed: null, dropped: a.dropped || '', film_from: 0, film_at: 0 }));
+  if (d.hidden) env.dropped.push(`the recording of "${sc.criterion}" on ${sideWords(cfg, side.name)}: ${d.hidden}, and such a page is never shown`);
   if (d.trace) {
     const size = statSync(join(dir, d.trace)).size;
     if (size > cfg.trace_max) {
@@ -1708,6 +1943,7 @@ async function runLeg(env, sc, side, sidx, totalEnd, head) {
           leg.assertions[i].phone = rel(a.frame);
           leg.assertions[i].phone_full = rel(a.full);
           leg.assertions[i].phone_passed = a.passed;
+          leg.assertions[i].dropped = leg.assertions[i].dropped || a.dropped;
         }
       });
       env.typed.push(...p.typed);
@@ -1719,6 +1955,11 @@ async function runLeg(env, sc, side, sidx, totalEnd, head) {
   }
   const film = async () => {
     if (sc.film && !d.film) leg.no_video = "the browser's pictures couldn't be recorded";
+    if (d.film && d.hidden) {
+      leg.no_video = `${d.hidden}, and such a page is never shown`;
+      rmSync(join(dir, 'film-raw'), { recursive: true, force: true });
+      return;
+    }
     // The same flow passing on the base shows nothing the head's video doesn't.
     if (d.film && side.name === 'base' && d.asserts.length && d.asserts.every((a) => a.passed === true)) {
       leg.no_video = 'it went the same way there as on the pull request, whose video shows it';
@@ -1956,7 +2197,7 @@ export async function main() {
   rmSync(media, { recursive: true, force: true });
   mkdirSync(media, { recursive: true });
   const t0 = now();
-  const env = { cfg, held, access, media, account, sessions: {}, sources: bundle.sources || {}, children: CHILDREN, cut: [], dropped: [], typed: [], cold: { head: new Map(), base: new Map() }, warmed: new Set(), ffmpeg: process.env.UI_PROOF_FFMPEG || ffmpegPath() };
+  const env = { cfg, held, access, media, account, sessions: {}, sources: bundle.sources || {}, children: CHILDREN, cut: [], dropped: [], typed: [], cold: { head: new Map(), base: new Map() }, warmed: new Set(), slow: { head: new Set(), base: new Set() }, ffmpeg: process.env.UI_PROOF_FFMPEG || ffmpegPath() };
   // Everything ends inside the build's own time, and the scenarios early
   // enough for the redaction to read what they made: nothing unread leaves.
   env.last = t0 + cfg.budget.wall_ms;
@@ -2009,6 +2250,7 @@ export async function main() {
   }
   const totalEnd = Math.min(now() + cfg.budget.total_ms, env.end);
   let totalCut = false;
+  let runs = cfg.scenarios.length * cfg.sides.filter((side) => side.url).length;
   for (let i = 0; i < cfg.scenarios.length; i++) {
     const sc = cfg.scenarios[i];
     const entry = { criterion: sc.criterion, sides: {} };
@@ -2019,6 +2261,7 @@ export async function main() {
         entry.sides[side.name] = { ran: false, why: known.why || `the ${side.name} couldn't be reached`, assertions: [] };
         continue;
       }
+      runs -= 1;
       const cold = sc.steps.map((s) => s.do === 'goto' && env.cold[side.name].get(s.path)).find(Boolean);
       if (cold) {
         entry.sides[side.name] = { ran: false, why: cold, assertions: [] };
@@ -2030,7 +2273,7 @@ export async function main() {
         entry.sides[side.name] = { ran: false, why: `the ${Math.round(cfg.budget.total_ms / 60000)} minute budget ran out before it`, assertions: [] };
         continue;
       }
-      both[side.name] = await runLeg(env, sc, side, i, totalEnd, both.head);
+      both[side.name] = await runLeg(env, sc, side, i, { totalEnd, share: shareEnd(totalEnd, runs + 1) }, both.head);
       entry.sides[side.name] = both[side.name].leg;
     }
     judge(both);

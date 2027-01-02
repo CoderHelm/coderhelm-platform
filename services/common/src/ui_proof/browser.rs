@@ -124,6 +124,10 @@ impl Shop {
         for (w, c) in written.into_iter().zip(criteria) {
             match w {
                 Written::Ok(s) => scenarios.push(s),
+                // Refused for its form: the case is written wrong.
+                Written::No(why) if why.contains("a scenario has") => {
+                    panic!("\"{}\": {why}", c.text)
+                }
                 Written::No(why) => none.push((c.text.clone(), "/cart".to_string(), why)),
             }
         }
@@ -336,7 +340,8 @@ fn shows(n: usize, page: &str, text: &str) -> Value {
     ]})
 }
 
-const HEADINGS: [(&str, &str); 5] = [
+const HEADINGS: [(&str, &str); 6] = [
+    ("/cart", "Your cart"),
     ("/about", "About the shop"),
     ("/stock", "Stock"),
     ("/delivery", "Delivery"),
@@ -344,10 +349,32 @@ const HEADINGS: [(&str, &str); 5] = [
     ("/live", "Live"),
 ];
 
-fn open(c: &CriterionProof) -> String {
-    match c.verdict() {
-        Verdict::Unverified(why) => why,
-        v => panic!("{}: {v:?}", c.criterion),
+impl Made {
+    fn named(&self, criterion: &str) -> &CriterionProof {
+        let all = &self.st.criteria.0;
+        all.iter()
+            .find(|c| c.criterion == criterion)
+            .unwrap_or_else(|| panic!("no result for \"{criterion}\": {all:?}"))
+    }
+
+    /// The browser opened it on both sides and came to a check.
+    fn ran(&self, criterion: &str) -> &CriterionProof {
+        let c = self.named(criterion);
+        for leg in [&c.head, &c.base] {
+            assert!(
+                leg.ran && leg.opened && !leg.assertions.is_empty(),
+                "\"{criterion}\" never ran: {c:?}"
+            );
+        }
+        c
+    }
+
+    /// Nothing is known of it, and the reason says `why`.
+    fn open(&self, criterion: &str, why: &str) {
+        match self.named(criterion).verdict() {
+            Verdict::Unverified(w) => assert!(w.contains(why), "\"{criterion}\": {w}, not {why}"),
+            v => panic!("\"{criterion}\": {v:?}"),
+        }
     }
 }
 
@@ -359,19 +386,75 @@ fn the_whole_proof_in_a_real_browser() {
         "this test opens a browser; GitHub runs it"
     );
     let shop = Shop::open();
+    // A proof kept of the same head, for the case that looks at it later.
+    let films = std::cell::RefCell::new(None);
+    let cases: [(&str, &dyn Fn()); 10] = [
+        ("a video asked for with nothing to check", &|| {
+            layout_alone_gets_a_look_that_claims_nothing(&shop)
+        }),
+        ("a button that does nothing", &|| {
+            a_dead_button_and_nothing_else_goes_to_the_coder(&shop)
+        }),
+        ("a change that works", &|| {
+            *films.borrow_mut() = Some(a_change_that_works_is_shown(&shop))
+        }),
+        ("what gets in the way", &|| {
+            what_gets_in_the_way_is_no_failure(&shop)
+        }),
+        ("a press and a film", &|| {
+            a_press_is_made_once_and_a_film_holds_nothing_up(&shop)
+        }),
+        ("a page behind a link", &|| {
+            a_page_behind_a_link_is_built_before_it_is_timed(&shop)
+        }),
+        ("a sign-in drawn over the page", &|| {
+            a_sign_in_drawn_over_the_page_is_none_of_it(&shop)
+        }),
+        ("a page with a password", &|| {
+            a_page_with_a_password_is_not_always_a_sign_in(&shop)
+        }),
+        ("nobody is filmed signing in", &|| {
+            nobody_is_filmed_signing_in(&shop)
+        }),
+        ("what is private in a look", &|| {
+            let films = films.borrow();
+            what_is_private_is_masked_in_a_look(&shop, films.as_ref())
+        }),
+    ];
+    // Every case runs, whatever the others came to.
+    let mut failed = Vec::new();
+    for (name, case) in cases {
+        println!("\n=== {name}");
+        if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(case)) {
+            let why = e
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_else(|| "it stopped without a word".into());
+            failed.push(format!("{name}:\n{why}"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&shop.root);
+    assert!(
+        failed.is_empty(),
+        "{} of the cases failed\n\n{}",
+        failed.len(),
+        failed.join("\n\n")
+    );
+}
 
-    // A person asks for a video where the setting is off. The criteria are
-    // about layout alone, and the model still tried two of them.
+/// A person asks for a video where the setting is off. The criteria are about
+/// layout alone, and the model still tried two of them.
+fn layout_alone_gets_a_look_that_claims_nothing(shop: &Shop) {
     let layout = criteria(&[
         "[ ] The delivery note is a solid card with the set radius and outline",
         "[ ] The card has even spacing",
         "[ ] The note has round corners",
     ]);
-    let go = json!({"do": "goto", "path": "/cart"});
     let answer = json!({
         "scenarios": [
-            {"criterion": 1, "steps": [go, sees("a solid card with the set radius and outline", "The card shows")]},
-            {"criterion": 3, "steps": [go, sees("Round corners", "The corners are round")]}
+            shows(1, "/cart", "a solid card with the set radius and outline"),
+            shows(3, "/cart", "Round corners")
         ],
         "skipped": [{"criterion": 2, "why": "a spacing has no text"}]
     });
@@ -380,8 +463,17 @@ fn the_whole_proof_in_a_real_browser() {
     assert_eq!(st.criteria.len(), 3);
     for c in &st.criteria.0 {
         assert!(!c.criterion.contains('['), "{}", c.criterion);
-        open(c);
     }
+    // Refused for what it looks for, before a browser opens.
+    made.open(
+        "The delivery note is a solid card with the set radius and outline",
+        "the plan's own words",
+    );
+    made.open("The card has even spacing", "a spacing has no text");
+    // Run, and no text of the page's.
+    let round = "The note has round corners";
+    made.ran(round);
+    made.open(round, PICTURES);
     let look = st.looked().expect("a look at the page");
     shop.watch(&made.media, &look.head.video, look.head.film_secs);
     shop.watch(&made.media, &look.base.video, look.base.film_secs);
@@ -394,60 +486,58 @@ fn the_whole_proof_in_a_real_browser() {
         !said.contains("Failed") && !said.contains("Passed"),
         "{said}"
     );
+}
 
-    // Two criteria a browser can check: one needs a form the network doesn't
-    // reach, the other is the change itself.
-    let real = criteria(&[
-        "The cart offers the newsletter",
-        "Place order opens the order",
-    ]);
+const NEWSLETTER: &str = "The cart offers the newsletter";
+const ORDER: &str = "Place order opens the order";
+
+/// Two criteria a browser can check: one needs a form the network doesn't
+/// reach, the other is the change itself.
+fn an_order(shop: &Shop, version: &str) -> Made {
     let answer = json!({"scenarios": [
-        {"criterion": 1, "steps": [go, sees("Get our newsletter", "The newsletter form shows")]},
+        shows(1, "/cart", "Get our newsletter"),
         {"criterion": 2, "film": true, "steps": [
-            {"do": "goto", "path": "/checkout"},
+            goes("/checkout"),
             {"do": "expect", "target": {"by": "role", "role": "heading", "name": "Checkout"}, "says": "The checkout opens"},
-            {"do": "click", "target": {"by": "role", "role": "button", "name": "Place order"}},
+            presses("Place order"),
             {"do": "expect", "target": {"by": "role", "role": "heading", "name": "Order placed"}, "says": "The order is placed"}
         ]}
     ]});
-
-    // The setting is on and the button does nothing: that, and only that,
-    // goes to the coder.
-    let made = shop.prove("broken", &real, answer.clone(), None, 1);
-    let st = &made.st;
-    let why = open(&st.criteria.0[0]);
-    assert!(why.contains(PICTURES) && why.contains(FORMS), "{why}");
-    let order = &st.criteria.0[1];
-    assert!(matches!(order.verdict(), Verdict::Fails(_)), "{order:?}");
-    assert_eq!(order.head.assertions[0].passed, Some(true), "{order:?}");
+    let made = shop.prove(version, &criteria(&[NEWSLETTER, ORDER]), answer, None, 1);
+    made.ran(NEWSLETTER);
+    made.open(NEWSLETTER, PICTURES);
+    made.open(NEWSLETTER, FORMS);
+    let order = made.ran(ORDER);
     shop.watch(&made.media, &order.head.video, order.head.film_secs);
     shop.watch(&made.media, &order.base.video, order.base.film_secs);
-    let follows = Decision::of(st);
+    made
+}
+
+/// The setting is on and the button does nothing: that, and only that, goes
+/// to the coder.
+fn a_dead_button_and_nothing_else_goes_to_the_coder(shop: &Shop) {
+    let made = an_order(shop, "broken");
+    let order = made.ran(ORDER);
+    assert!(matches!(order.verdict(), Verdict::Fails(_)), "{order:?}");
+    assert_eq!(order.head.assertions[0].passed, Some(true), "{order:?}");
+    let follows = Decision::of(&made.st);
     assert_eq!(follows.coder().len(), 1, "{follows:?}");
-    assert!(follows.coder()[0].contains("Place order opens the order"));
+    assert!(follows.coder()[0].contains(ORDER));
     // The same finding, had a person asked for it where the setting is off.
     let asked = State {
         alone: true,
-        ..st.clone()
+        ..made.st.clone()
     };
     assert!(Decision::of(&asked).coder().is_empty());
+}
 
-    // The change that works: shown, and nothing for the coder.
-    let made = shop.prove("new", &real, answer, None, 1);
-    let st = &made.st;
-    open(&st.criteria.0[0]);
-    let order = &st.criteria.0[1];
+/// The change that works: shown, and nothing for the coder.
+fn a_change_that_works_is_shown(shop: &Shop) -> Made {
+    let made = an_order(shop, "new");
+    let order = made.ran(ORDER);
     assert_eq!(order.verdict(), Verdict::Shown, "{order:?}");
-    shop.watch(&made.media, &order.head.video, order.head.film_secs);
-    shop.watch(&made.media, &order.base.video, order.base.film_secs);
-    assert!(Decision::of(st).coder().is_empty());
-    let films = made;
-
-    what_gets_in_the_way_is_no_failure(&shop);
-    a_page_with_a_password_is_not_always_a_sign_in(&shop);
-    nobody_is_filmed_signing_in(&shop);
-    what_is_private_is_masked_in_a_look(&shop, &films);
-    let _ = std::fs::remove_dir_all(&shop.root);
+    assert!(Decision::of(&made.st).coder().is_empty());
+    made
 }
 
 /// One page each: what the sandbox can't reach or the app hasn't built yet is
@@ -465,21 +555,20 @@ fn what_gets_in_the_way_is_no_failure(shop: &Shop) {
         shows(3, "/delivery", "Arrives tomorrow")
     ]});
     let made = shop.prove("broken", &asks, answer, None, 1);
-    let why = open(&made.st.criteria.0[0]);
-    assert!(why.contains("neither in the code nor on the page"), "{why}");
-    let why = open(&made.st.criteria.0[1]);
+    let about = "The about page tells of the history";
+    made.ran(about);
+    made.open(about, "neither in the code nor on the page");
+    let stock = "The stock page says what there is today";
     for host in ["stock", "shelf", "map"] {
         let host = format!("{host}.fernway.example");
-        assert!(
-            made.st.criteria.0[1].head.unreached.contains(&host),
-            "{host}: {why}"
-        );
+        let head = &made.ran(stock).head;
+        assert!(head.unreached.contains(&host), "{host}: {head:?}");
+        made.open(stock, &host);
     }
-    let why = open(&made.st.criteria.0[2]);
-    assert!(
-        why.contains("GET /api/delivery") && why.contains("on both sides"),
-        "{why}"
-    );
+    let delivery = "The delivery page says when it comes";
+    made.ran(delivery);
+    made.open(delivery, "GET /api/delivery");
+    made.open(delivery, "on both sides");
     assert!(Decision::of(&made.st).coder().is_empty());
 
     let asks = criteria(&[
@@ -498,18 +587,86 @@ fn what_gets_in_the_way_is_no_failure(shop: &Shop) {
         guide
     ]});
     let made = shop.prove("broken", &asks, answer, None, 1);
-    let gifts = &made.st.criteria.0[0];
+    let gifts = made.ran("The gifts page says what wrapping costs");
     assert!(matches!(gifts.verdict(), Verdict::Fails(_)), "{gifts:?}");
-    let live = &made.st.criteria.0[1];
-    let why = open(live);
+    let live = "The live page follows the prices";
     for host in ["live", "news"] {
         let host = format!("{host}.fernway.example");
-        assert!(live.head.unreached.contains(&host), "{host}: {why}");
+        let head = &made.ran(live).head;
+        assert!(head.unreached.contains(&host), "{host}: {head:?}");
+        made.open(live, &host);
     }
     // Built for longer than a step may take, and waited for.
-    let guide = &made.st.criteria.0[2];
+    let guide = made.ran("The about page leads to the guide");
     assert_eq!(guide.verdict(), Verdict::AlreadyTrue, "{guide:?}");
     assert_eq!(Decision::of(&made.st).coder().len(), 1);
+}
+
+fn presses(name: &str) -> Value {
+    json!({"do": "click", "target": {"by": "role", "role": "button", "name": name}})
+}
+
+fn goes(path: &str) -> Value {
+    json!({"do": "goto", "path": path})
+}
+
+/// The page a press leads to takes longer than a step and has a button of the
+/// same name: pressed again, it would show a failure nobody made. And a film
+/// the shop keeps sending is no reason to let a dead button go.
+fn a_press_is_made_once_and_a_film_holds_nothing_up(shop: &Shop) {
+    let asks = criteria(&["The size leads to the colour", "The tour can be added"]);
+    let answer = json!({"scenarios": [
+        {"criterion": 1, "steps": [goes("/size"), presses("Continue"), sees("Pick a colour", "The colours show")]},
+        {"criterion": 2, "steps": [goes("/tour"), presses("Add the tour"), sees("The tour is added", "It is added")]}
+    ]});
+    let made = shop.prove("broken", &asks, answer, None, 1);
+    let size = made.ran("The size leads to the colour");
+    assert_eq!(size.verdict(), Verdict::AlreadyTrue, "{size:?}");
+    let tour = made.ran("The tour can be added");
+    assert!(tour.head.waiting.is_empty(), "{tour:?}");
+    assert!(matches!(tour.verdict(), Verdict::Fails(_)), "{tour:?}");
+}
+
+/// Reached by a click alone, a page that takes twelve seconds to build is
+/// there at once when the scenario comes to it.
+fn a_page_behind_a_link_is_built_before_it_is_timed(shop: &Shop) {
+    let asks = criteria(&["The recipes lead to the iced tea"]);
+    let answer = json!({"scenarios": [{"criterion": 1, "steps": [
+        goes("/recipes"),
+        {"do": "click", "target": {"by": "role", "role": "link", "name": "Iced tea"}},
+        sees("Steep it cold", "The recipe shows")
+    ]}]});
+    let made = shop.prove("new", &asks, answer, None, 1);
+    let tea = made.ran("The recipes lead to the iced tea");
+    assert_eq!(tea.verdict(), Verdict::AlreadyTrue, "{tea:?}");
+    for leg in [&tea.head, &tea.base] {
+        assert!(leg.secs < 11.0, "it was waited for: {leg:?}");
+    }
+}
+
+/// The page was fine, and then a press draws the sign-in over it: what comes
+/// after couldn't be checked, and no picture, video or trace shows it.
+fn a_sign_in_drawn_over_the_page_is_none_of_it(shop: &Shop) {
+    let asks = criteria(&["Check out offers a day"]);
+    let answer = json!({"scenarios": [{"criterion": 1, "film": true, "steps": [
+        goes("/basket"),
+        {"do": "expect", "target": {"by": "role", "role": "heading", "name": "Your basket"}, "says": "The basket shows"},
+        presses("Check out"),
+        sees("Choose a delivery day", "The days show")
+    ]}]});
+    let made = shop.prove("broken", &asks, answer, None, 1);
+    let day = made.ran("Check out offers a day");
+    made.open("Check out offers a day", "asked to sign in");
+    for leg in [&day.head, &day.base] {
+        assert_eq!(leg.assertions[0].passed, Some(true), "{leg:?}");
+        assert!(!leg.assertions[0].desktop.is_empty(), "{leg:?}");
+        assert!(leg.no_video.contains("asked to sign in"), "{leg:?}");
+        assert!(leg.assertions[1].dropped.contains("asked to sign in"));
+    }
+    assert!(!made.out.is_empty());
+    for name in &made.out {
+        assert!(name.contains("/a0-"), "{name}");
+    }
 }
 
 /// A criterion no browser can check, so that the page is only looked at.
@@ -531,8 +688,8 @@ fn a_page_with_a_password_is_not_always_a_sign_in(shop: &Shop) {
         "Save changes the password",
     ]);
     let answer = json!({"scenarios": [
-        {"criterion": 1, "steps": [{"do": "goto", "path": "/account"}, sees("Your address book", "The book shows")]},
-        {"criterion": 2, "steps": [{"do": "goto", "path": "/orders"}, sees("Teapot, sent on Monday", "The order shows")]},
+        {"criterion": 1, "film": true, "steps": [{"do": "goto", "path": "/account"}, sees("Your address book", "The book shows"), sees("Your addresses", "It is named")]},
+        {"criterion": 2, "steps": [{"do": "goto", "path": "/orders"}, sees("Teapot, sent on Monday", "The order shows"), sees("Your orders", "It is named")]},
         {"criterion": 3, "steps": [
             {"do": "goto", "path": "/password"},
             {"do": "click", "target": {"by": "role", "role": "button", "name": "Save"}},
@@ -540,11 +697,18 @@ fn a_page_with_a_password_is_not_always_a_sign_in(shop: &Shop) {
         ]}
     ]});
     let made = shop.prove("broken", &asks, answer, None, 1);
-    for c in &made.st.criteria.0[..2] {
-        let why = open(c);
-        assert!(why.contains("asked to sign in"), "{}: {why}", c.criterion);
+    for asked in [
+        "The account page lists the addresses",
+        "The orders page lists what was sent",
+    ] {
+        made.ran(asked);
+        made.open(asked, "asked to sign in");
     }
-    let save = &made.st.criteria.0[2];
+    // No picture, video or trace of either.
+    for name in &made.out {
+        assert!(name.contains("s2/"), "{name}");
+    }
+    let save = made.ran("Save changes the password");
     assert!(matches!(save.verdict(), Verdict::Fails(_)), "{save:?}");
 
     let made = a_look(shop, "/password", 1);
@@ -574,7 +738,7 @@ fn nobody_is_filmed_signing_in(shop: &Shop) {
 /// private, a part of it that comes late included: none can be read in what is
 /// kept, and the page around them can. A look takes no name of `films`, a
 /// proof kept of the same head.
-fn what_is_private_is_masked_in_a_look(shop: &Shop, films: &Made) {
+fn what_is_private_is_masked_in_a_look(shop: &Shop, films: Option<&Made>) {
     let made = a_look(shop, "/profile", 2);
     assert!(made.st.dropped.is_empty(), "{:?}", made.st.dropped);
     let look = made.st.looked().expect("a look at the page");
@@ -590,6 +754,7 @@ fn what_is_private_is_masked_in_a_look(shop: &Shop, films: &Made) {
             }
         }
     }
+    let films = films.expect("the case before it kept no proof");
     assert!(!films.out.is_empty() && !made.out.is_empty());
     for name in &made.out {
         assert!(!films.out.contains(name), "{name} is another proof's");

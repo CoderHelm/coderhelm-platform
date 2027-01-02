@@ -886,6 +886,10 @@ async fn screens_code(
     out
 }
 
+/// How long one search of the repository may take, its download included: a
+/// small part of the time a proof has.
+const SEARCH_TIME: std::time::Duration = std::time::Duration::from_secs(45);
+
 /// The repository at one commit, read only when a text a scenario looks for
 /// isn't near the change, and then once.
 pub(super) struct Rest<'a> {
@@ -893,6 +897,7 @@ pub(super) struct Rest<'a> {
     at: (&'a str, &'a str, &'a str),
     touched: &'a std::collections::HashSet<String>,
     read: Option<Option<crate::clients::repo_snapshot::RepoSnapshot>>,
+    time: std::time::Duration,
 }
 
 impl<'a> Rest<'a> {
@@ -907,12 +912,13 @@ impl<'a> Rest<'a> {
             at,
             touched,
             read: None,
+            time: SEARCH_TIME,
         }
     }
 
     /// Where the rest of the repository holds what `code` doesn't. One that
-    /// can't be read holds nothing: what isn't known to be real never makes
-    /// a check fail.
+    /// can't be read holds nothing, and nor does what wasn't found in
+    /// [`SEARCH_TIME`]: what isn't known to be real never makes a check fail.
     pub(super) async fn search(
         &mut self,
         code: &scenario::Code<'_>,
@@ -922,11 +928,20 @@ impl<'a> Rest<'a> {
         if wanted.is_empty() {
             return Default::default();
         }
+        let (owner, repo, sha) = self.at;
+        let end = tokio::time::Instant::now() + self.time;
         if self.read.is_none() {
-            let (owner, repo, sha) = self.at;
-            let got = match self.github.download_tarball(owner, repo, sha).await {
-                Ok(b) => crate::clients::repo_snapshot::RepoSnapshot::from_tarball(&b),
-                Err(e) => Err(e),
+            let read = async {
+                let b = self.github.download_tarball(owner, repo, sha).await?;
+                // Unpacking takes a processor for seconds: on a thread of its own.
+                tokio::task::spawn_blocking(move || {
+                    crate::clients::repo_snapshot::RepoSnapshot::from_tarball(&b)
+                })
+                .await?
+            };
+            let got = match tokio::time::timeout_at(end, read).await {
+                Ok(got) => got,
+                Err(_) => Err("it took too long to read".into()),
             };
             self.read = Some(
                 got.map_err(|e| warn!(owner, repo, error = %e, "UI proof: the repository couldn't be searched"))
@@ -935,12 +950,14 @@ impl<'a> Rest<'a> {
         }
         let mut search = scenario::Search::new(wanted, self.touched);
         if let Some(Some(all)) = &self.read {
-            all.visit(&mut |path, text| {
-                if let Some(t) = text {
-                    search.file(path, t);
-                }
-            })
-            .await;
+            let mut each = |path: &str, text: &str| search.file(path, text);
+            let looked = all.visit_slowly(&mut each);
+            if tokio::time::timeout_at(end, looked).await.is_err() {
+                warn!(
+                    owner,
+                    repo, "UI proof: the repository wasn't searched to its end"
+                );
+            }
         }
         search.found()
     }
@@ -2368,6 +2385,50 @@ mod tests {
         })
         .await;
         assert!(st.off);
+    }
+
+    /// What isn't found in time is not known to be real, and the search lets
+    /// other work go on meanwhile.
+    #[tokio::test]
+    async fn a_search_of_the_repository_ends_in_its_time() {
+        let all = super::super::skill_run::pack(&[
+            ("shop-1/src/a.tsx".into(), "<b>Tea sampler</b>".into()),
+            ("shop-1/src/b.tsx".into(), "<b>Gift wrap</b>".into()),
+        ])
+        .unwrap();
+        let gh = GitHubClient::new("1", "test-key", 0, &reqwest::Client::new()).unwrap();
+        let none = std::collections::HashSet::new();
+        let steps = |text: &str| {
+            let criteria = [common::e2e_proof::Criterion {
+                text: "It shows".into(),
+                page: None,
+                visible: true,
+            }];
+            let answer = serde_json::json!({"scenarios": [{"criterion": 1, "steps": [
+                {"do": "goto", "path": "/cart"},
+                {"do": "expect", "target": {"by": "text", "text": text}, "says": "It shows"},
+                {"do": "expect", "target": {"by": "text", "text": text}, "says": "It stays"},
+            ]}]});
+            let written = scenario::read(&answer, &criteria).0;
+            assert!(matches!(written[0], scenario::Written::Ok(_)));
+            written
+        };
+        for (time, last) in [(SEARCH_TIME, true), (std::time::Duration::ZERO, false)] {
+            let mut rest = Rest::of(&gh, ("fernway", "shop", "abc"), &none);
+            rest.time = time;
+            rest.read = Some(crate::clients::repo_snapshot::RepoSnapshot::from_tarball(&all).ok());
+            for (text, held) in [("Tea sampler", true), ("Gift wrap", last)] {
+                let mut code = scenario::Code::default();
+                code.elsewhere = rest.search(&code, &steps(text)).await;
+                assert_eq!(
+                    code.holds(scenario::On::Head, text),
+                    held,
+                    "{text}, {time:?}"
+                );
+            }
+        }
+        // The download counts too, and the sandbox has most of the time.
+        const { assert!(SEARCH_TIME.as_secs() * 10 < 14 * 60) };
     }
 
     /// The setting is read again when the proof is there, minutes later.

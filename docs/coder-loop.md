@@ -197,7 +197,11 @@ The causes were in the loop, not only in prompt wording:
    and for up to 90 seconds, before anything is filmed or timed, and so are
    the pages behind its links where their address can be read. A check that
    misses while the app's own server still owes the page an answer waits for
-   it once, inside the whole proof's time. The driver records which hosts a
+   it once, inside its own share of the proof's time; a press is never made
+   twice. A film, and an answer that began and went quiet, aren't waited for;
+   a request that is never answered at all can't be told from a page still
+   being built, so a check that misses beside it couldn't be made. The driver records which
+   hosts a
    page asked and never heard from, sockets and event streams included: a
    check that doesn't pass on such a page is "couldn't check" with those hosts
    named, never "failed". The sandbox's proxy marks its own refusals
@@ -212,7 +216,9 @@ The causes were in the loop, not only in prompt wording:
    looked for in the whole repository at the commit (`ui_proof::code`), only
    where code puts text on a page. An error of the app's own server (500 and
    up) counts against the change only when the base answered the same request
-   at the same step well. Without all of it the
+   at the same step well, so one on an address only the change asks is
+   "couldn't be checked", and so is a check for a text the app puts together
+   while it runs, which no code holds. Without all of it the
    criterion "couldn't be checked", and says what was missing. What a proof
    may cause is decided in one place, `ui_proof::decision::Decision`: the
    coder's round, the description, and whether the check holds the merge. The
@@ -233,8 +239,10 @@ The causes were in the loop, not only in prompt wording:
    went against where it was asked to go, what it was answered with, and
    whether its form is the sign-in itself. A page of the app with a password
    field of its own (a checkout, a registration, a changed password) isn't
-   one, nor is a page where an earlier check of the scenario passed. Unsure,
-   the check couldn't be made and the look isn't kept. A video that is
+   one, nor is a page where an earlier check of the scenario passed while the
+   same form was on it. Unsure, the check couldn't be made and the look isn't
+   kept. A scenario that comes to such a page keeps no picture, video or
+   trace of it. A video that is
    missing says why (`Leg::no_video`). What is private is painted over before
    every picture, and only media the results name leave the sandbox. The
    setting is read again when the proof is there; turned off, what was made

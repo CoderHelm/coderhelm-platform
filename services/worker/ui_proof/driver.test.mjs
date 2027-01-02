@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { readyPort, hitsIn, scrub, bareUrl, zipTexts, maskCss, joinPath, parts, reservedEmail, timeline, onVideo, chapterFile, STILL_MS, CHAPTER_MS, unreachedHost, missingWords, UNANSWERED_MS, changedAt, noFilm, MIN_FILM_MS, sessionValues, keepsTrace, heldBy, askedOf, compareBroke, unproven, hasVerdict, asksToSignIn, formKind, aheadOf, handOut, watchNetwork } from './driver.mjs';
+import { readyPort, hitsIn, scrub, bareUrl, zipTexts, maskCss, joinPath, parts, reservedEmail, timeline, onVideo, chapterFile, STILL_MS, CHAPTER_MS, unreachedHost, missingWords, UNANSWERED_MS, changedAt, noFilm, MIN_FILM_MS, sessionValues, keepsTrace, heldBy, askedOf, compareBroke, unproven, hasVerdict, asksToSignIn, formKind, aheadOf, handOut, watchNetwork, signsInItself, attempt, longerWait, shareEnd, warmTime, runLeg } from './driver.mjs';
 
 const patterns = {
   email: String.raw`[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}`,
@@ -227,6 +227,24 @@ test('what a page asks is followed as it happens: refusals, sockets, errors and 
   }
 });
 
+test('a film, an answer gone quiet and a wait made before hold no check up', async () => {
+  const made = madeUp({});
+  const net = await watchNetwork(made.context, made.page, { url: made.own, local: true });
+  const real = Date.now;
+  try {
+    made.begin('/tour.mp4', 'media');
+    assert.deepEqual(net.waiting(), [], 'a film plays for as long as it likes');
+    const feed = made.begin('/feed', 'fetch');
+    assert.deepEqual(net.waiting(), ['GET /feed']);
+    made.page.emit('response', { request: () => feed, url: feed.url, headers: () => ({}), status: () => 200 });
+    assert.deepEqual(net.waiting(), ['GET /feed'], 'it just began');
+    Date.now = () => real() + UNANSWERED_MS + 1;
+    assert.deepEqual(net.waiting(), []);
+    made.begin('/data.json', 'fetch');
+    assert.deepEqual(net.waiting(), ['GET /data.json'], 'never answered: still being built');
+  } finally { Date.now = real; }
+});
+
 test('the driver and the decision agree on what has a verdict', () => {
   const cases = JSON.parse(readFileSync(new URL('./fixture/verdicts.json', import.meta.url), 'utf8'));
   for (const c of cases) assert.equal(hasVerdict(c.head), c.verdict, c.name);
@@ -257,7 +275,11 @@ test('what the fields on a page say it is', () => {
   assert.equal(kind([g({ names: 1, passwords: 1, says: ['Log in'] }), g({ names: 1, passwords: 1, others: 4, says: ['Pay'] })]), 'app');
   // No sign-in at all.
   assert.equal(kind([g({ names: 1, says: ['Subscribe'] })]), 'own_act');
-  assert.equal(kind([g({ names: 1, says: ['Continue'] })]), 'none');
+  assert.equal(kind([g({ names: 1, says: ['Continue'] })]), 'name');
+  assert.equal(kind([g({ names: 1, aside: true, says: ['Go'] })]), 'none', 'a newsletter in the footer');
+  // Another language: one name and nothing else may be who is there.
+  assert.equal(kind([g({ names: 1, says: ['Weiter'] })], { lang: 'de' }), 'unsure');
+  assert.equal(kind([g({ names: 1, says: ['Abonnieren'] }), g({ others: 3, says: ['Kaufen'] })], { lang: 'de' }), 'name');
   assert.equal(kind([]), 'none');
 });
 
@@ -276,15 +298,39 @@ test('one rule says whether a page asks to sign in, for a scenario and for a loo
   assert.equal(ask({ form: 'own_act' }), 'no');
   assert.equal(ask({ at: '/hello', sent: true, form: 'own_act' }), 'unsure', 'sent there, and it says something else');
   assert.equal(ask({ at: '/cart/summary', sent: true }), 'no');
-  // Where a check of the scenario passed, it is the page, until it moves.
-  assert.equal(ask({ form: 'sign_in', settled: true }), 'no');
-  assert.equal(ask({ at: '/login', form: 'sign_in' }), 'yes');
+  // By name alone: in doubt only where the browser was sent.
+  assert.equal(ask({ form: 'name' }), 'no');
+  assert.equal(ask({ at: '/hello', sent: true, form: 'name' }), 'unsure');
+  // Where a check of the scenario passed, it is the page, until it moves or
+  // a sign-in is drawn on it.
+  const passed = (form) => ({ at: '/cart', form });
+  assert.equal(ask({ form: 'sign_in', passed: passed('sign_in') }), 'no');
+  assert.equal(ask({ form: 'sign_in', passed: passed('none') }), 'yes', 'a box over the page');
+  assert.equal(ask({ form: 'sign_in', passed: passed('app') }), 'yes');
+  assert.equal(ask({ form: 'unsure', passed: passed('none') }), 'unsure');
+  assert.equal(ask({ form: 'app', passed: passed('none') }), 'no');
+  assert.equal(ask({ at: '/login', form: 'sign_in', passed: passed('none') }), 'yes');
+  assert.equal(ask({ at: '/login', form: 'sign_in', passed: { at: '/login', form: 'sign_in' } }), 'no', 'the scenario went there');
+  // Something may well be read on a sign-in the browser was sent to.
+  assert.equal(ask({ at: '/welcome', sent: true, form: 'sign_in', passed: { at: '/welcome', form: 'sign_in' } }), 'yes');
   // A sign-in page that was asked for is the page under test.
   assert.equal(ask({ asked: '/login', at: '/login', form: 'sign_in' }), 'no');
   assert.equal(ask({ asked: '/login', at: '/welcome', sent: true, form: 'sign_in' }), 'yes');
   // A scenario that signs in by itself is asked only where it was sent.
   assert.equal(ask({ form: 'sign_in', own: true }), 'no');
   assert.equal(ask({ at: '/welcome', form: 'sign_in', own: true, sent: true }), 'yes');
+});
+
+test("a scenario signs in by itself only when it fills in the sign-in that is there", () => {
+  const email = { by: 'label', text: 'Email' };
+  assert.equal(signsInItself(false, 'fill', email, 'sign_in'), true);
+  assert.equal(signsInItself(false, 'fill', email, 'name'), true);
+  // A checkout's email is no sign-in, whatever comes after it.
+  assert.equal(signsInItself(false, 'fill', email, 'app'), false);
+  assert.equal(signsInItself(false, 'fill', email, 'own_act'), false);
+  assert.equal(signsInItself(false, 'fill', { by: 'label', text: 'Gift note' }, 'sign_in'), false);
+  assert.equal(signsInItself(true, 'pass', null, 'sign_in'), true, 'the password is still to come');
+  assert.equal(signsInItself(true, 'pass', null, 'none'), false, 'it is in');
 });
 
 test('a page is opened ahead of a click only on the same site, and never one that signs out', () => {
@@ -296,7 +342,29 @@ test('a page is opened ahead of a click only on the same site, and never one tha
   assert.equal(at('https://host.example/pr-12/cart', 'https://host.example/pr-12/'), '/cart');
   assert.equal(at('https://host.example/other', 'https://host.example/pr-12/'), '');
   assert.equal(at('mailto:a@b.example'), '');
+  // What may work only once is left for the click.
+  for (const once of ['token=ab12', 'invite_token=x', 'inviteToken=x', 'code=7', 'x-signature=1']) assert.equal(at(`http://localhost:5173/join?${once}`), '', once);
+  assert.equal(at('http://localhost:5173/list?sort=code&country=es'), '/list');
 });
+
+test("waiting for the app's server never takes another run's time, nor warming the scenarios'", () => {
+  const real = Date.now;
+  Date.now = () => 1000000;
+  try {
+    const t = 1000000;
+    // Six runs and six minutes: one each.
+    const end = shareEnd(t + 360000, 6);
+    assert.equal(end, t + 60000);
+    assert.equal(longerWait(end, 10000, 90000), 50000);
+    assert.equal(longerWait(t + 300000, 10000, 90000), 90000, 'never longer than a page may take');
+    assert.equal(longerWait(t + 5000, 10000, 90000), 0);
+    const env = (left) => ({ end: t + left, cfg: { budget: { total_ms: 360000 } } });
+    assert.equal(warmTime(env(360000), 90000), 90000);
+    assert.equal(warmTime(env(200000), 90000), 20000);
+    assert.equal(warmTime(env(180000), 90000), 0);
+  } finally { Date.now = real; }
+});
+
 
 test('only media the results name leave the sandbox', () => {
   const root = mkdtempSync(join(tmpdir(), 'hand-out-'));
@@ -377,4 +445,230 @@ test('what a check looks for is real when the code or the page holds it', () => 
   assert.equal(heldBy(two, 1, see, 0, false, []), 'code');
   assert.equal(heldBy(two, 0, see, 0, false, [{ passed: true }]), 'page');
   assert.equal(heldBy(two, 0, see, 0, false, [{ passed: null }]), '');
+});
+
+/** A browser with no pictures: pages are kept as what is on them, and a press
+ *  does what the page says. `site`: each path's page: its `form`, `texts`,
+ *  `buttons` (what a press does to the page) and how its answer comes. */
+function madeUp(site) {
+  const pressed = [];
+  const scripts = [];
+  const own = 'http://localhost:5173';
+  const context = {
+    addInitScript: async (f, arg) => { scripts.push([f, arg]); },
+    route: async () => {},
+    close: async () => {},
+    newCDPSession: async () => Object.assign(new EventEmitter(), { send: async () => {} }),
+    tracing: { start: async () => {}, stop: async (o) => { if (o.path) writeFileSync(o.path, 'a trace'); } },
+  };
+  const page = new EventEmitter();
+  page.setMaxListeners(50);
+  const frame = {};
+  let on = { texts: [], buttons: {} };
+  let url = 'about:blank';
+  const begin = (path, type = 'document') => {
+    const r = { url: () => own + path, resourceType: () => type, method: () => 'GET', failure: () => null, frame: () => frame };
+    page.emit('request', r);
+    return r;
+  };
+  const answer = (r) => {
+    page.emit('response', { request: () => r, url: r.url, headers: () => ({}), status: () => 200 });
+    page.emit('requestfinished', r);
+  };
+  const show = (path) => {
+    on = structuredClone({ texts: [], buttons: {}, ...site[path], buttons: {} });
+    on.buttons = (site[path] || {}).buttons || {};
+    url = own + path;
+  };
+  const go = (path, after = 0) => {
+    const r = begin(path);
+    const come = () => { answer(r); show(path); page.emit('framenavigated', frame); };
+    if (after) setTimeout(come, after); else come();
+  };
+  const there = (t) => on.texts.includes(t) || t in on.buttons;
+  const locator = (name) => {
+    const l = {
+      first: () => l,
+      count: async () => (there(name) ? 1 : 0),
+      isVisible: async () => there(name),
+      waitFor: async () => { if (!there(name)) throw new Error(`waiting for ${name}: timed out`); },
+      scrollIntoViewIfNeeded: async () => {},
+      boundingBox: async () => ({ x: 10, y: 10, width: 100, height: 20 }),
+      evaluateHandle: async () => ({ evaluate: async () => true }),
+      elementHandle: async () => ({ evaluate: async () => true }),
+      evaluate: async () => '',
+      fill: async () => {},
+      pressSequentially: async () => {},
+      click: async (o = {}) => {
+        if (!there(name)) throw new Error(`waiting for ${name}: timed out`);
+        if (o.trial || !on.buttons[name]) return;
+        pressed.push(`${name} on ${url.slice(own.length)}`);
+        on.buttons[name]({ go, draw: (more) => Object.assign(on, more) });
+      },
+    };
+    return l;
+  };
+  Object.assign(page, {
+    mouse: { move: async () => {} },
+    url: () => url,
+    mainFrame: () => frame,
+    frames: () => [frame],
+    isClosed: () => false,
+    close: async () => {},
+    goto: async (u) => { go(new URL(u).pathname); return { status: () => 200 }; },
+    waitForLoadState: async () => {},
+    getByRole: (_, o) => locator(o.name),
+    getByText: locator,
+    getByLabel: locator,
+    evaluate: async () => ({ x: 0, y: 0, width: 100, height: 100 }),
+    screenshot: async ({ path }) => writeFileSync(path, 'a picture'),
+  });
+  frame.evaluate = async () => ({ title: 'Fernway', heading: '', lang: 'en', ways: false, size: 1, groups: on.form ? [on.form] : [] });
+  context.newPage = async () => page;
+  return { context, page, pressed, scripts, begin, answer, own };
+}
+
+const LOGIN = { passwords: 1, fresh: false, names: 1, others: 0, aside: false, says: ['Sign in'] };
+const sees = (text) => ({ do: 'expect', target: { by: 'text', text }, says: `${text} shows` });
+const click = (name) => ({ do: 'click', target: { by: 'role', role: 'button', name } });
+
+/** One side's run of `steps` in the made-up browser, with a film wanted, and
+ *  every file it left. */
+async function ranOn(site, steps, before = () => {}) {
+  const media = mkdtempSync(join(tmpdir(), 'ui-run-'));
+  const made = madeUp(site);
+  const env = {
+    browser: { newContext: async () => made.context }, access: { kind: 'none' }, held: [], typed: [], cut: [], dropped: [], sessions: {}, media,
+    slow: { head: new Set(), base: new Set() },
+    cfg: { masks: ['[data-private]'], patterns, desktop: [1280, 800], phone: [390, 844], trace_max: 1e6, warm_ms: 1000, budget: { step_ms: 400, side_ms: 60000, total_ms: 60000 } },
+  };
+  before(made, env);
+  try {
+    const sc = { criterion: 'The order is placed', film: true, in_code: steps.map(() => true), steps };
+    const end = Date.now() + 60000;
+    const { leg, film } = await runLeg(env, sc, { name: 'head', url: made.own, local: {} }, 0, { totalEnd: end, share: end }, null);
+    await film();
+    const files = readdirSync(media, { recursive: true }).filter((f) => /\.\w+$/.test(f)).sort();
+    return { leg, files, env, pressed: made.pressed, scripts: made.scripts };
+  } finally { rmSync(media, { recursive: true, force: true }); }
+}
+
+test('a press whose next page is slow is made once, and the page is waited for', async () => {
+  const site = {
+    '/one': { texts: ['Step one'], buttons: { Continue: ({ go }) => go('/two', 900) } },
+    // Pressed again here, the order would be thrown away.
+    '/two': { texts: ['Step two'], buttons: { Continue: ({ go }) => go('/empty') } },
+    '/empty': { texts: ['Nothing was chosen'] },
+  };
+  const { leg, pressed } = await ranOn(site, [{ do: 'goto', path: '/one' }, click('Continue'), sees('Step two')]);
+  assert.deepEqual(pressed, ['Continue on /one', 'Continue on /one'], 'once at each width');
+  assert.equal(leg.assertions[0].passed, true, JSON.stringify(leg));
+});
+
+test('what was begun is never begun again, whatever it came to', async () => {
+  const made = madeUp({ '/one': { texts: [], buttons: { Continue: () => { throw new Error('it broke after the press'); } } } });
+  const net = await watchNetwork(made.context, made.page, { url: made.own, local: true });
+  await made.page.goto(`${made.own}/one`);
+  const go = (act) => attempt({ page: made.page, net, s: click('Continue'), act, base: made.own, time: 300 });
+  const act = {};
+  assert.match(await go(act), /broke after the press/);
+  assert.match(await go(act), /broke after the press/);
+  assert.equal(made.pressed.length, 1);
+  // One that never got there may be tried again.
+  const other = {};
+  const gone = { do: 'click', target: { by: 'role', role: 'button', name: 'Not here' } };
+  assert.match(await attempt({ page: made.page, net, s: gone, act: other, base: made.own, time: 300 }), /timed out/);
+  assert.ok(!other.sent && !other.failed);
+});
+
+test('a sign-in drawn over a page that was fine a moment ago is no failure, and nothing of it is kept', async () => {
+  const basket = (form) => ({ '/basket': { texts: ['Your basket'], ...(form ? { form } : {}), buttons: { 'Check out': ({ draw }) => draw({ form: LOGIN }) } } });
+  const steps = [{ do: 'goto', path: '/basket' }, sees('Your basket'), click('Check out'), sees('Choose a day')];
+  const r = await ranOn(basket(), steps);
+  const [fine, missed] = r.leg.assertions;
+  assert.equal(fine.passed, true);
+  assert.ok(fine.desktop && fine.phone);
+  assert.equal(missed.passed, null);
+  assert.match(missed.error, /asked to sign in/);
+  for (const w of ['desktop', 'desktop_full', 'phone', 'phone_full']) assert.equal(missed[w], '', w);
+  assert.match(missed.dropped, /asked to sign in/);
+  assert.match(r.leg.no_video, /asked to sign in/);
+  assert.equal(r.leg.video + r.leg.trace, '');
+  assert.ok(r.env.dropped.some((d) => /asked to sign in/.test(d)));
+  assert.ok(r.files.length === 4 && r.files.every((f) => /a0-/.test(f)), r.files.join());
+  // The checkout's own email is no sign-in of the scenario's.
+  const own = { ...LOGIN, others: 2, says: ['Check out'] };
+  const filled = await ranOn(basket(own), [steps[0], steps[1], { do: 'fill', target: { by: 'text', text: 'Your basket' }, value: 'a@b.example' }, { ...steps[2] }, steps[3]]);
+  assert.equal(filled.leg.assertions[1].passed, null);
+  // The same button doing nothing is the change's, and is shown.
+  const dead = await ranOn({ '/basket': { texts: ['Your basket'], buttons: { 'Check out': () => {} } } }, steps);
+  assert.equal(dead.leg.assertions[1].passed, false);
+  assert.ok(dead.leg.assertions[1].desktop && dead.leg.trace);
+});
+
+test('one request that is never answered costs one long wait, not one in each run', async () => {
+  const site = { '/one': { texts: ['Step one'] } };
+  const hang = (made, env) => { env.cfg.warm_ms = 3000; const { goto } = made.page; made.page.goto = async (u) => { const r = await goto(u); made.begin('/updates', 'fetch'); return r; }; };
+  const from = Date.now();
+  const { leg, env } = await ranOn(site, [{ do: 'goto', path: '/one' }, sees('Step two')], hang);
+  assert.ok(env.slow.head.has('GET /updates'));
+  assert.ok(Date.now() - from < 6000, 'the second width waited too');
+  // Nothing shows whether it was still being built: no failure.
+  assert.equal(leg.assertions[0].passed, null);
+});
+
+test('the masks stay on a part with a style of its own, a closed one too, and never break the page', async () => {
+  const { scripts } = await ranOn({ '/one': { texts: ['Step one'] } }, [{ do: 'goto', path: '/one' }, sees('Step one')]);
+  const [put, css] = scripts[0];
+  const real = {};
+  for (const k of ['document', 'CSSStyleSheet', 'ShadowRoot', 'Element']) real[k] = globalThis[k];
+  let refuse = false;
+  class ShadowRoot {
+    #styles = [];
+    get adoptedStyleSheets() { return this.#styles; }
+    set adoptedStyleSheets(v) { if (refuse) throw new Error('not allowed here'); this.#styles = [...v]; }
+  }
+  class Element { attachShadow(how) { if (!how) throw new TypeError('a mode is needed'); return new ShadowRoot(); } }
+  Object.assign(globalThis, { ShadowRoot, Element, CSSStyleSheet: class { replaceSync(t) { this.text = t; } }, document: { addEventListener() {}, getElementById: () => null, createElement: () => ({}), head: { appendChild() {} } } });
+  try {
+    put(css);
+    const root = new Element().attachShadow({ mode: 'closed' });
+    const last = () => root.adoptedStyleSheets.at(-1).text;
+    assert.equal(last(), css);
+    root.adoptedStyleSheets = ['its own'];
+    assert.ok(root.adoptedStyleSheets.length === 2 && last() === css);
+    root.adoptedStyleSheets = [...root.adoptedStyleSheets, 'another'];
+    assert.ok(root.adoptedStyleSheets.length === 3 && last() === css);
+    refuse = true;
+    assert.ok(new Element().attachShadow({ mode: 'open' }) instanceof ShadowRoot);
+    assert.throws(() => new Element().attachShadow(), /a mode is needed/, "the page's own mistake is its own");
+  } finally { Object.assign(globalThis, real); }
+});
+
+test('a socket that ended with no answer to its handshake never reached its host, in any words', async () => {
+  const made = madeUp({});
+  const cdp = Object.assign(new EventEmitter(), { send: async () => {} });
+  made.context.newCDPSession = async () => cdp;
+  const net = await watchNetwork(made.context, made.page, { url: made.own, local: true });
+  let id = 0;
+  const socket = (host) => { cdp.emit('Network.webSocketCreated', { requestId: `${++id}`, url: `wss://${host}/a` }); return `${id}`; };
+  const fails = (requestId, errorMessage) => {
+    cdp.emit('Network.webSocketFrameError', { requestId, errorMessage });
+    cdp.emit('Network.webSocketClosed', { requestId });
+  };
+  fails(socket('live.example'), 'Establishing a tunnel via proxy server failed.');
+  fails(socket('other.example'), 'Words nobody knows yet');
+  cdp.emit('Network.webSocketClosed', { requestId: socket('silent.example') });
+  // Answered, if not as the page wanted.
+  fails(socket('refuses.example'), 'Error during WebSocket handshake: Unexpected response code: 403');
+  fails(socket('odd.example'), "Error during WebSocket handshake: 'Upgrade' header is missing");
+  const talks = socket('talks.example');
+  cdp.emit('Network.webSocketHandshakeResponseReceived', { requestId: talks, response: { status: 101 } });
+  fails(talks, 'It broke later');
+  // A page that closes its first socket at once and opens another.
+  fails(socket('twice.example'), 'WebSocket is closed before the connection is established.');
+  cdp.emit('Network.webSocketHandshakeResponseReceived', { requestId: socket('twice.example'), response: { status: 101 } });
+  // The app's own is the app's doing.
+  fails(socket('localhost:5173'), 'Establishing a tunnel via proxy server failed.');
+  assert.deepEqual([...net.unreached()].sort(), ['live.example', 'other.example', 'silent.example']);
 });

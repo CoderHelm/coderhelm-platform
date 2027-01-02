@@ -9,8 +9,8 @@
 // common/src/ui_proof/browser.rs): `old`, `new` and `broken`. Their cart is a
 // long page with a picture and a form from other hosts, and its delivery note
 // is a rounded card in `new` and `broken`; Place order works only in `new`.
-// Like a development server, they build the cart and the checkout for twelve
-// seconds when each is first asked for. Their other pages (`PAGES`) each have
+// Like a development server, they build a few pages (the cart, the checkout)
+// for twelve seconds when each is first asked for. Their other pages (`PAGES`) each have
 // one thing a sandbox or a browser gets in the way of. The version comes
 // from VARIANT, else ./variant.txt. It listens on a free port and prints it
 // the way dev servers do, so the driver reads the port from that line.
@@ -77,6 +77,18 @@ const PAGES = {
   // page that was asked for, and by leaving it after a while.
   '/welcome': () => page('Welcome', '<h1>Sign in to your account</h1><p hidden>Your address book</p><form><label for="who">Work email</label><input id="who" type="text"><button type="submit">Continue</button></form>'),
   '/orders': () => page('Your orders', `<h1>Your orders</h1><div id="s"></div><script>const first = { name: 'Teapot, sent on Monday' };setTimeout(() => { document.querySelector('#s').innerHTML = '<label for="pw">Password</label><input id="pw" type="password"><button>Go on</button>'; }, 2500);</script>`),
+  // A press whose next page is slow, and has a button of the same name that
+  // throws the order away.
+  '/size': () => page('Pick a size', `<h1>Pick a size</h1><button onclick="location.href='/colour'">Continue</button>`),
+  '/colour': () => page('Pick a colour', `<h1>Pick a colour</h1><button onclick="location.href='/empty'">Continue</button>`),
+  '/empty': () => page('Nothing chosen', '<h1>Nothing chosen</h1>'),
+  // A page that is fine until a press draws the sign-in over it.
+  '/basket': () => page('Your basket', `<h1>Your basket</h1><button id="out">Check out</button><dialog id="who"><h2>Sign in</h2><form method="dialog"><label for="mail">Email</label><input id="mail" type="email"><label for="pw">Password</label><input id="pw" type="password"><button>Sign in</button></form></dialog><p hidden>Choose a delivery day</p><script>document.querySelector('#out').addEventListener('click', () => document.querySelector('#who').showModal());</script>`),
+  // A film that never ends, beside a button that does nothing in `broken`.
+  '/tour': () => page('The tour', `<h1>The tour</h1><video src="/media/tour.mp4" autoplay muted preload="auto"></video><button id="add">Add the tour</button><p id="s"></p><script>${says('s')}document.querySelector('#add').addEventListener('click', () => { ${variant === 'broken' ? '' : "say('The tour is added');"} });</script>`),
+  // Its one link leads to a page that is built when it is first asked for.
+  '/recipes': () => page('Recipes', '<h1>Recipes</h1><a href="/recipes/tea">Iced tea</a>'),
+  '/recipes/tea': () => page('Iced tea', '<h1>Steep it cold</h1>'),
   // A page of the shop with passwords of its own, whose button does nothing.
   '/password': () => page('Your password', `<h1>Change your password</h1><form><label for="now">Current password</label><input id="now" type="password"><label for="next">New password</label><input id="next" type="password" autocomplete="new-password"><button type="button">Save</button></form>${variant === 'saved' ? '<p>Your password is changed</p>' : ''}`),
   '/returns': () => page('Returns', `<h1>Returns</h1>${'<p>How to send it back</p>'.repeat(60)}<script>setTimeout(() => { location.href = '/welcome'; }, 3000);</script>`),
@@ -88,7 +100,11 @@ const PAGES = {
 const built = new Map();
 const server = createServer(async (req, res) => {
   const path = new URL(req.url, 'http://x').pathname;
-  if (FULL && (path === '/cart' || path === '/checkout')) {
+  if (FULL && path === '/media/tour.mp4') {
+    res.writeHead(200, { 'content-type': 'video/mp4' });
+    return res.write(Buffer.alloc(64));
+  }
+  if (FULL && ['/cart', '/checkout', '/colour', '/recipes/tea'].includes(path)) {
     if (!built.has(path)) built.set(path, new Promise((ok) => setTimeout(ok, 12000)));
     await built.get(path);
   }

@@ -217,6 +217,8 @@ struct Github {
     checks: Vec<serde_json::Value>,
     /// Every call that isn't a read.
     wrote: Vec<String>,
+    /// Done once, when the change is read.
+    meanwhile: Option<Box<dyn FnOnce() + Send>>,
 }
 
 const TEAM: &str = "TEAM#fernway";
@@ -269,7 +271,12 @@ fn on_github(w: &mut Github, method: &str, path: &str, sent: &[u8]) -> (u16, ser
         ),
         ("GET", ["git", "ref", ..]) => (200, json!({"object": {"sha": MAIN}})),
         ("GET", ["compare", ..]) => (
-            200,
+            {
+                if let Some(f) = w.meanwhile.take() {
+                    f();
+                }
+                200
+            },
             json!({"status": "ahead", "merge_base_commit": {"sha": MAIN}, "commits": [],
                    "files": [{"filename": SCREEN, "status": "modified",
                               "patch": "@@ -3 +3 @@\n-<p>Subtotal</p>\n+<p>Total $42.00</p>"}]}),
@@ -290,11 +297,13 @@ fn on_github(w: &mut Github, method: &str, path: &str, sent: &[u8]) -> (u16, ser
             w.checks.push(made.clone());
             (201, made)
         }
-        ("PATCH", ["check-runs", _]) => {
+        ("PATCH", ["check-runs", id]) => {
+            let one = w.checks.iter_mut().find(|c| c["id"].to_string() == *id);
+            let one = one.expect("a check there is");
             for (k, v) in sent.as_object().into_iter().flatten() {
-                w.checks[0][k] = v.clone();
+                one[k] = v.clone();
             }
-            (200, w.checks[0].clone())
+            (200, one.clone())
         }
         _ => (404, json!({"message": "Not Found"})),
     }
@@ -308,6 +317,22 @@ async fn one_look(
     repo: &'static str,
     off: bool,
 ) -> (State, std::sync::Arc<std::sync::Mutex<Github>>, Vec<String>) {
+    let (st, world, sent, _) = one_look_while(repo, off, None).await;
+    (st, world, sent)
+}
+
+/// The same, with the setting changed to `then` while the sandbox runs; and
+/// what the driver was given.
+async fn one_look_while(
+    repo: &'static str,
+    off: bool,
+    then: Option<&'static str>,
+) -> (
+    State,
+    std::sync::Arc<std::sync::Mutex<Github>>,
+    Vec<String>,
+    serde_json::Value,
+) {
     use crate::replay_local;
     use std::sync::{Arc, Mutex};
     let aws = crate::fake_aws::start().await;
@@ -315,6 +340,7 @@ async fn one_look(
         body: EDITED.into(),
         checks: vec![],
         wrote: vec![],
+        meanwhile: None,
     }));
     let there = world.clone();
     let http = replay_local::github(Arc::new(move |method: &str, path: &str, sent: &[u8]| {
@@ -383,11 +409,33 @@ async fn one_look(
     aws.store.put("runs", &row);
     // The sandbox hands out what the driver wrote.
     let store = Arc::downgrade(&aws.store);
+    let given = Arc::new(Mutex::new(serde_json::Value::Null));
+    let (saw, name) = (given.clone(), full.clone());
     aws.store.run_builds(move |_| {
+        if let Some(level) = then {
+            store.upgrade().unwrap().put(
+                "settings",
+                &[
+                    ("pk", json!(TEAM)),
+                    ("sk", json!(common::preview_access::sk(&name))),
+                    ("repo", json!(name)),
+                    ("kind", json!("none")),
+                    ("ui_proof", json!(level)),
+                ],
+            );
+        }
         let packed =
             crate::passes::skill_run::pack(&[("results.json".into(), results().to_string())]);
         let key = format!("{RUN}-ui-proof-{}", &HEAD[..12]);
-        let (_, _, out) = crate::clients::sandbox::script_keys(&key);
+        let (source, _, out) = crate::clients::sandbox::script_keys(&key);
+        let source = store.upgrade().unwrap().object("sandbox", &source).unwrap();
+        let mut files = tar::Archive::new(flate2::read::GzDecoder::new(source.body.as_slice()));
+        for f in files.entries().unwrap() {
+            let f = f.unwrap();
+            if f.path().unwrap().ends_with("config.json") {
+                *saw.lock().unwrap() = serde_json::from_reader(f).unwrap();
+            }
+        }
         store
             .upgrade()
             .unwrap()
@@ -430,7 +478,114 @@ async fn one_look(
         1,
         "one sandbox build, the proof's"
     );
-    (st, world, aws.store.sent())
+    let given = given.lock().unwrap().clone();
+    (st, world, aws.store.sent(), given)
+}
+
+/// Minutes go by while the sandbox runs. What was found is decided under the
+/// setting as it is then, and the media are named after this proof.
+#[test]
+fn the_setting_is_read_again_once_the_proof_is_there() {
+    crate::replay_local::deep(|| async {
+        let (st, world, sent, given) = one_look_while("cart-turned-off", false, Some("off")).await;
+        assert!(st.off && st.criteria.is_empty(), "{st:#?}");
+        assert!(sent.is_empty(), "{sent:?}");
+        assert!(!world.lock().unwrap().body.contains("Failed:"));
+        assert_eq!(st.made, 1);
+        assert_eq!(given["take"], common::ui_proof::media::take(st.made));
+        // Turned on since: what was asked for alone counts as any other's.
+        let (st, _, _, _) = one_look_while("cart-turned-on", true, Some("video")).await;
+        assert!(!st.off && !st.alone, "{st:#?}");
+        assert_eq!(st.rows_to_show()[1].verdict, "fails");
+    });
+}
+
+/// The same for an app proved on a simulator.
+#[test]
+fn a_simulators_setting_is_read_again_too() {
+    crate::replay_local::deep(|| async {
+        for (repo, turned_off) in [("app-on", false), ("app-turned-off", true)] {
+            let st = one_simulator_look(repo, turned_off).await;
+            assert_eq!(st.off, turned_off, "{st:#?}");
+            assert_eq!(
+                st.why.contains("turned off while"),
+                turned_off,
+                "{}",
+                st.why
+            );
+        }
+    });
+}
+
+/// One simulator proof of the shop's app. It ends at the access token nobody
+/// saved; before that, where `turned_off`, a person turns it off.
+async fn one_simulator_look(repo: &'static str, turned_off: bool) -> State {
+    use crate::replay_local;
+    use std::sync::{Arc, Mutex};
+    let aws = crate::fake_aws::start().await;
+    let full = format!("fernway/{repo}");
+    let (store, name) = (Arc::downgrade(&aws.store), full.clone());
+    let set = move |when: &str| {
+        let e = json!({"repo": name, "when": when, "slug": "shop"}).to_string();
+        store.upgrade().unwrap().put(
+            "settings",
+            &[
+                ("pk", json!(TEAM)),
+                ("sk", json!(common::ui_proof::expo::sk(&name))),
+                ("expo_proof", json!(e)),
+            ],
+        );
+    };
+    set("always");
+    let meanwhile: Option<Box<dyn FnOnce() + Send>> = if turned_off {
+        Some(Box::new(move || set("off")))
+    } else {
+        None
+    };
+    let world = Arc::new(Mutex::new(Github {
+        body: EDITED.into(),
+        checks: vec![json!({"id": 1, "name": "test", "status": "completed",
+                            "conclusion": "success", "app": {"slug": "github-actions"}})],
+        wrote: vec![],
+        meanwhile,
+    }));
+    let there = world.clone();
+    let http = replay_local::github(Arc::new(move |method: &str, path: &str, sent: &[u8]| {
+        on_github(&mut there.lock().unwrap(), method, path, sent)
+    }))
+    .await;
+    let state = crate::fake_aws_state::state_with(&aws.url, http, &replay_local::self_signed().0);
+    aws.store.put(
+        "runs",
+        &[
+            ("team_id", json!(TEAM)),
+            ("run_id", json!(RUN)),
+            ("status", json!("completed")),
+            ("repo", json!(full)),
+            ("title", json!("One total line")),
+            (
+                "ticket_body",
+                json!("## Acceptance criteria\n- The cart shows one total line\n"),
+            ),
+            ("pr_number", json!(7)),
+            ("installation_id", json!(7)),
+            ("created_at", json!("2026-06-02T09:00:00Z")),
+            ("updated_at", json!(chrono::Utc::now().to_rfc3339())),
+        ],
+    );
+    let msg = common::messages::ExpoProofMessage {
+        team_id: TEAM.into(),
+        run_id: RUN.into(),
+        asked: false,
+        waited: 0,
+        missed: 0,
+        person: None,
+    };
+    Box::pin(crate::passes::ui_proof_expo::run(&state, &msg)).await;
+    let rows = aws.store.rows("runs");
+    let kept = rows[0][common::ui_proof::FIELD].as_str();
+    kept.and_then(State::from_json)
+        .unwrap_or_else(|| panic!("no proof kept: {rows:#?}"))
 }
 
 /// The whole way, on a pull request whose description a person edited and no

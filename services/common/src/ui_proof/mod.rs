@@ -558,7 +558,8 @@ pub struct State {
     pub reader: u32,
     /// An older reading said it failed and didn't keep what shows it was the
     /// change's doing ([`Failure`]), or could run nothing: it is made
-    /// again where the repository's setting makes proofs.
+    /// again, once, where the repository's setting makes proofs
+    /// ([`settle`]).
     pub doubted: bool,
 }
 
@@ -845,6 +846,11 @@ pub fn settle(kept: Option<&State>, new: State) -> (State, bool) {
                     // What may follow is the setting's to say now, not as it
                     // was when the kept one was made.
                     alone: new.alone,
+                    // One whose failure was in doubt was tried again, and
+                    // that is once: it rests until a new push. A limit that
+                    // still holds a merge up was no try.
+                    doubted: k.doubted && new.required && !new.limit.is_empty(),
+                    reader: READER,
                     ..k.clone()
                 },
                 false,
