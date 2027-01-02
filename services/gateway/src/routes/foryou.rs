@@ -891,6 +891,18 @@ pub struct Input<'a> {
     pub decisions: &'a [Value],
 }
 
+/// What a run's row waits on: the code of its pull request's standing when
+/// that asks a person, else the run's status. A question or a plan is asked
+/// by the run itself, whatever its pull request waits on.
+fn ask_code(kind: &str, run: &Item) -> String {
+    let standing =
+        common::merge_standing::Standing::from_json(st(run, common::merge_standing::FIELD));
+    match standing {
+        Some(s) if kind == "wait" && s.needs_person => s.code,
+        _ => st(run, "status").to_string(),
+    }
+}
+
 /// The page, for one person, from what was read. Changes `prefs` only in
 /// what the suggestions' lifecycle keeps (`shown`, re-shown dismissals).
 pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
@@ -949,6 +961,7 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
                     "key": key,
                     "group": if g == foryou::PrGroup::Reviews { "reviews" } else { "returned" },
                     "kind": row.state,
+                    "code": row.next.code,
                     "label": label,
                     "where": format!("{}#{}", row.repo, row.number),
                     "title": row.title,
@@ -1114,6 +1127,7 @@ pub fn build(input: &Input, prefs: &mut Prefs) -> Value {
                     "key": format!("run:{run_id}"),
                     "group": "asks",
                     "kind": kind,
+                    "code": run.map(|r| ask_code(kind, r)),
                     "label": label,
                     "where": where_,
                     "title": title,

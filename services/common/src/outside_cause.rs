@@ -25,6 +25,8 @@ use crate::red_reach::{Reach, DEFAULT_BRANCH, ELSEWHERE};
 pub const FIELD: &str = "ci_outside";
 /// The run record's field holding the cause a person was told of.
 pub const TOLD_FIELD: &str = "ci_outside_told";
+/// The same, told with the check being theirs to start.
+pub const TOLD_HELD_FIELD: &str = "ci_outside_told_held";
 /// The standing's code.
 pub const CODE: &str = "checks_wait_outside";
 
@@ -34,6 +36,9 @@ const AGAIN_HOURS: [i64; 4] = [2, 6, 12, 24];
 pub const MAX_RERUNS: u32 = 14;
 /// How long a re-run may take and still be the one CoderHelm started.
 const RERUN_HOURS: i64 = 3;
+/// How long the answer on where a re-run could deploy is shown before it is
+/// read again. It is always read again right before a re-run.
+const REACH_HOURS: i64 = 6;
 
 /// What kind of thing the check waits on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +49,16 @@ pub enum Class {
     Outside,
     /// A GitHub permission the app lacks.
     Permission,
+}
+
+impl Class {
+    /// Its name in the API.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Class::Outside => "outside",
+            Class::Permission => "permission",
+        }
+    }
 }
 
 /// The cause, as the standing carries it.
@@ -64,6 +79,10 @@ pub struct Cause {
     /// CoderHelm can start the check again itself.
     #[serde(default)]
     pub starts_again: bool,
+    /// Why CoderHelm doesn't start it, when running it again could deploy to
+    /// production; "" otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub held: String,
 }
 
 fn clean(s: &str) -> &str {
@@ -88,11 +107,7 @@ impl Cause {
     /// The same cause on another commit has the same key: a person is told
     /// of it once.
     pub fn key(&self) -> String {
-        let class = match self.class {
-            Class::Outside => "outside",
-            Class::Permission => "permission",
-        };
-        format!("{class}|{}|{}", self.what, self.place)
+        format!("{}|{}|{}", self.class.as_str(), self.what, self.place)
     }
 
     /// The place, when it names one.
@@ -127,30 +142,48 @@ impl Cause {
     /// What to do, then what CoderHelm does, in two or three sentences.
     pub fn next(&self) -> String {
         let asked = self.person_only().is_some();
+        let there = match self.named_place() {
+            Some(_) => " there",
+            None => "",
+        };
+        let what = clean(&self.what);
+        if !self.held.is_empty() {
+            let todo = match self.class {
+                _ if !asked => "No code change on this branch fixes it.".to_string(),
+                Class::Permission => format!(
+                    "An organization owner grants `{what}` to the app once. Then run the check \
+                     again on GitHub."
+                ),
+                Class::Outside if self.place == DEFAULT_BRANCH => {
+                    "Fix it on the default branch, then run the check again on GitHub.".to_string()
+                }
+                Class::Outside => {
+                    format!("Make that change{there}, then run the check again on GitHub.")
+                }
+            };
+            return format!("{todo} CoderHelm doesn't start it because {}.", self.held);
+        }
         let todo = match self.class {
             _ if !asked => "No code change on this branch fixes it.".to_string(),
-            Class::Permission => format!(
-                "An organization owner grants `{}` to the app once.",
-                clean(&self.what)
-            ),
+            Class::Permission => {
+                format!("An organization owner grants `{what}` to the app once.")
+            }
             Class::Outside if self.place == DEFAULT_BRANCH => {
                 "Fix it on the default branch: no code change on this branch does.".to_string()
             }
-            Class::Outside => format!(
-                "Make that change{}: no code change on this branch fixes it.",
-                if self.named_place().is_some() {
-                    " there"
-                } else {
-                    ""
-                }
-            ),
+            Class::Outside => {
+                format!("Make that change{there}: no code change on this branch fixes it.")
+            }
         };
-        let then = if self.starts_again {
-            "CoderHelm runs the check again by itself, about once a day, and goes on when it \
-             passes."
-        } else {
+        let then = if !self.starts_again {
             "CoderHelm can't start this check itself. It reads each new result and goes on when \
              the check passes."
+        } else if self.class == Class::Permission {
+            "CoderHelm runs the check again as soon as the permission is there, and goes on when \
+             it passes."
+        } else {
+            "CoderHelm runs the check again by itself, about once a day, and goes on when it \
+             passes."
         };
         format!("{todo} {then}")
     }
@@ -197,6 +230,10 @@ pub struct Kept {
     pub reruns: u32,
     #[serde(default)]
     pub rerun_at: String,
+    /// When where a re-run could deploy was last read (`cause.held` is what
+    /// it came to). Empty: not read.
+    #[serde(default)]
+    pub reach_at: String,
     /// The check failed for another reason since: the reading is over.
     #[serde(default)]
     pub over: bool,
@@ -256,6 +293,11 @@ impl Kept {
     /// Whether a re-run CoderHelm started may still be on.
     pub fn rerunning(&self, now: &str) -> bool {
         hours(&self.rerun_at, now).is_some_and(|h| h < RERUN_HOURS)
+    }
+
+    /// Whether where a re-run could deploy is to be read.
+    pub fn reach_due(&self, now: &str) -> bool {
+        self.can_start() && hours(&self.reach_at, now).is_none_or(|h| h >= REACH_HOURS)
     }
 
     /// Whether the check has something to start again, and turns left.
@@ -373,6 +415,8 @@ mod tests {
         assert!(p
             .next()
             .contains("An organization owner grants `actions:write`"));
+        assert!(p.next().contains("as soon as the permission is there"));
+        assert!(!p.next().contains("once a day"));
         let h = p.person_only().unwrap();
         assert_eq!(h.code(), "grant");
         assert!(h.line().contains("`actions:write` on the GitHub App"));
@@ -402,7 +446,45 @@ mod tests {
     }
 
     #[test]
-    fn a_person_is_never_asked_to_run_the_check() {
+    fn a_check_coderhelm_must_not_start_is_said_to_be_the_persons() {
+        for (reach, after) in [
+            (
+                outside(),
+                "Make that change there, then run the check again",
+            ),
+            (
+                Reach::Permission {
+                    grant: "packages:write".into(),
+                    what: "push the image".into(),
+                },
+                "to the app once. Then run the check again",
+            ),
+        ] {
+            let mut c = kept(&reach).cause;
+            c.held = "running it again could deploy to production (`out`)".into();
+            let t = c.next();
+            assert!(
+                t.contains("doesn't start it because running it again could deploy to production"),
+                "{t}"
+            );
+            assert!(t.contains(after), "{t}");
+            assert!(!t.contains("CoderHelm runs the check again"), "{t}");
+            let all = format!("{} {t}", c.text());
+            assert_eq!(crate::rendered::person_text(&all), None, "{all}");
+        }
+    }
+
+    #[test]
+    fn where_it_goes_is_read_again_after_a_while() {
+        let mut k = kept(&outside());
+        assert!(k.reach_due("2030-01-01T00:01:00Z"));
+        k.reach_at = "2030-01-01T00:00:00Z".into();
+        assert!(!k.reach_due("2030-01-01T05:00:00Z"));
+        assert!(k.reach_due("2030-01-01T06:00:00Z"));
+    }
+
+    #[test]
+    fn a_person_is_never_asked_to_run_a_check_coderhelm_may() {
         let mut c = kept(&outside()).cause;
         c.starts_again = false;
         assert!(!c.next().contains("by itself"));

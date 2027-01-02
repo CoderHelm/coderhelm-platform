@@ -471,11 +471,27 @@ fn the_list_and_the_overview_offer_no_fix_for_a_cause_outside_the_code() {
     assert_eq!(waits.row.next.code, outside_cause::CODE);
     assert_eq!(waits.row.status.as_deref(), Some("checks_failing"));
     assert_eq!(waits.row.turn, "you");
+    assert_eq!(waits.row.next.class.as_deref(), Some("outside"));
     assert_eq!(crate::pr_overview::ask_of(&waits, status), None);
     assert_eq!(
         crate::pr_overview::note_of(&waits, status),
         "Waits on something outside the code"
     );
     let plain = open(of("checks_failing"));
+    assert_eq!(plain.row.next.class, None);
     assert!(crate::pr_overview::ask_of(&plain, status).is_some());
+}
+
+/// For you says why a pull request is first by what it waits on, for every
+/// standing that asks a person and no other.
+#[test]
+fn for_you_says_what_each_standing_waits_on() {
+    for code in CODES {
+        let asks = examples().iter().any(|s| s.code == *code && s.needs_person);
+        let why = crate::merge_standing::first_because(code);
+        assert_eq!(why.is_some(), asks, "{code}");
+        let why = why.unwrap_or("");
+        assert!(!why.contains("answer"), "{code}: {why}");
+        assert_eq!(rendered::person_text(why), None, "{code}");
+    }
 }

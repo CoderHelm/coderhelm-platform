@@ -10642,6 +10642,13 @@
             ],
             "type": "string"
           },
+          "ended": {
+            "description": "CoderHelm's own work on what holds the pull request has ended: a\nfailing check with `ended` true gets no further fix round on this\ncommit. False while CoderHelm still works on it.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
+          },
           "link": {
             "description": "Where the rule is set, when a setting decides it: a dashboard path\nor a GitHub URL. Null otherwise.",
             "examples": [
@@ -10665,6 +10672,17 @@
               "Merge it, or turn auto-merge on and CoderHelm merges approved pull requests itself."
             ],
             "type": "string"
+          },
+          "outside": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunOutsideCause",
+                "description": "What a failing check waits on outside the code\n(`checks_wait_outside`). Null for every other code."
+              }
+            ]
           },
           "text": {
             "description": "What is true now, one sentence.",
@@ -11008,6 +11026,46 @@
         },
         "required": [
           "where"
+        ],
+        "type": "object"
+      },
+      "RunOutsideCause": {
+        "description": "What outside the code a failing check waits on.",
+        "properties": {
+          "class": {
+            "description": "`permission` (a GitHub permission CoderHelm's app lacks) or\n`outside` (any other change made outside the repository).",
+            "examples": [
+              "outside"
+            ],
+            "type": "string"
+          },
+          "place": {
+            "description": "Where the change is made, or what the permission is for.",
+            "examples": [
+              "the acme-infra repository"
+            ],
+            "type": "string"
+          },
+          "starts_again": {
+            "description": "CoderHelm runs the check again by itself. False when it can't start\nit, or when running it again could deploy to production: `next` then\nsays who runs it.",
+            "examples": [
+              true
+            ],
+            "type": "boolean"
+          },
+          "what": {
+            "description": "What must change, or the permission.",
+            "examples": [
+              "keep `panel` in the CDN cache key"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "class",
+          "what",
+          "place",
+          "starts_again"
         ],
         "type": "object"
       },

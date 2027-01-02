@@ -36,6 +36,7 @@ pub fn row(repo: &str, number: u64, author: &str, state: &str, turn: &str, from:
             from: from.iter().map(|s| s.to_string()).collect(),
             since: iso(NOW - 2 * 3600),
             rule: None,
+            class: None,
         },
         modifiers: vec![],
         people: vec![],
@@ -677,6 +678,60 @@ fn a_run_that_asks_nothing_is_paused_not_waiting_on_you() {
     assert_eq!(keys(&out["needs"]["asks"]), vec!["run:01RUN"]);
     assert_eq!(out["working"][0]["waiting_on_you"], true);
     assert_eq!(out["working"][0]["stage_label"], "Waiting on you");
+}
+
+#[test]
+fn a_waiting_run_comes_first_in_the_words_of_what_it_waits_on() {
+    let why = |action: &str, standing: &common::merge_standing::Standing| {
+        let mut run = dana_run("01RUN");
+        run.insert(
+            common::merge_standing::FIELD.into(),
+            AttributeValue::S(standing.to_json()),
+        );
+        let mut r = reads();
+        r.runs = vec![run];
+        r.report.needs = vec![needs::Need {
+            kind: "run",
+            urgency: needs::Urgency::Now,
+            rank: 60,
+            what: "BOOK-101 Store stock counts as whole numbers".into(),
+            loc: "acme/api".into(),
+            detail: "1. Round down or up?".into(),
+            action: action.into(),
+            link: "/runs/detail?id=01RUN".into(),
+            since: iso(NOW - 600).unwrap_or_default(),
+        }];
+        let mut out = page(&dana(), &[], &[], &r, &mut Prefs::default());
+        super::foryou_turns::attach(&mut out, NOW * 1000);
+        out["next"]["why"].as_str().unwrap().to_string()
+    };
+    let stopped = "First because CoderHelm has stopped until you answer";
+    for s in common::merge_standing::examples() {
+        // A question stops the run, whatever its pull request waits on.
+        assert_eq!(why("Answer the run's question", &s), stopped, "{}", s.code);
+        let words = common::merge_standing::first_because(&s.code).filter(|_| s.needs_person);
+        assert_eq!(why("Open it", &s), words.unwrap_or(stopped), "{}", s.code);
+    }
+}
+
+#[test]
+fn a_returned_pull_request_comes_first_in_the_words_of_its_standing() {
+    for (code, want) in [
+        (
+            common::outside_cause::CODE,
+            "First because its checks can't pass until that changes",
+        ),
+        (
+            "checks_failing",
+            "First because it is your own work and it waits on you",
+        ),
+    ] {
+        let mut mine = row("acme/api", 7, "dana-ortiz", "checks_failing", "you", &[]);
+        mine.next.code = code.into();
+        let mut out = page(&dana(), &[mine], &[], &reads(), &mut Prefs::default());
+        super::foryou_turns::attach(&mut out, NOW * 1000);
+        assert_eq!(out["next"]["why"], want, "{code}");
+    }
 }
 
 #[test]

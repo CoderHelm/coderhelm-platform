@@ -1210,6 +1210,35 @@ pub struct RunMergeStanding {
     /// not known.
     #[schema(example = 1)]
     pub approvals: Option<u32>,
+    /// CoderHelm's own work on what holds the pull request has ended: a
+    /// failing check with `ended` true gets no further fix round on this
+    /// commit. False while CoderHelm still works on it.
+    #[schema(example = false, required = false)]
+    pub ended: bool,
+    /// What a failing check waits on outside the code
+    /// (`checks_wait_outside`). Null for every other code.
+    #[schema(required = false)]
+    pub outside: Option<RunOutsideCause>,
+}
+
+/// What outside the code a failing check waits on.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct RunOutsideCause {
+    /// `permission` (a GitHub permission CoderHelm's app lacks) or
+    /// `outside` (any other change made outside the repository).
+    #[schema(example = "outside")]
+    pub class: String,
+    /// What must change, or the permission.
+    #[schema(example = "keep `panel` in the CDN cache key")]
+    pub what: String,
+    /// Where the change is made, or what the permission is for.
+    #[schema(example = "the acme-infra repository")]
+    pub place: String,
+    /// CoderHelm runs the check again by itself. False when it can't start
+    /// it, or when running it again could deploy to production: `next` then
+    /// says who runs it.
+    #[schema(example = true)]
+    pub starts_again: bool,
 }
 
 /// One preview or end-to-end check on the head of the run's pull request.
@@ -1345,6 +1374,13 @@ pub(crate) fn merge_standing_of(item: &run_search::Item) -> Option<RunMergeStand
         needs_person: s.needs_person,
         link: Some(s.link).filter(|l| !l.is_empty()),
         approvals: Some(s.approvals).filter(|n| *n > 0),
+        ended: s.ended,
+        outside: s.outside.map(|c| RunOutsideCause {
+            class: c.class.as_str().into(),
+            what: c.what,
+            place: c.place,
+            starts_again: c.starts_again,
+        }),
     })
 }
 
@@ -9787,5 +9823,77 @@ mod model_roles_tests {
         assert_eq!(r["heavy_model"]["shown"], "claude-fable-5-1");
         assert_eq!(r["heavy_model"]["chosen"]["by"], "dana@fernway.example");
         assert_eq!(r["heavy_model"]["chosen"]["how"], "person");
+    }
+}
+
+#[cfg(test)]
+mod merge_standing_route_tests {
+    use axum::{body::Body, http::Request, routing::get, Extension, Router};
+    use common::merge_standing::{examples, FIELD};
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    /// Every standing through `GET /api/runs/:run_id`: whether CoderHelm's
+    /// work on it ended, and the kind of cause, with nothing of the checks.
+    #[tokio::test]
+    async fn a_run_says_when_work_ended_and_what_its_check_waits_on() {
+        let fake = crate::fake_aws::start().await;
+        let state = crate::fake_aws_state::state_all_tables(&fake.url);
+        let claims: crate::models::Claims = serde_json::from_value(json!({
+            "sub": "USER#dana", "team_id": "TEAM#acme", "email": "dana@acme.example",
+            "role": "admin", "exp": 4_000_000_000u64, "iat": 0
+        }))
+        .unwrap();
+        let app = Router::new()
+            .route("/api/runs/:run_id", get(super::get_run))
+            .layer(Extension(claims))
+            .with_state(state.clone());
+        let mut seen = Vec::new();
+        for (i, s) in examples().into_iter().enumerate() {
+            let id = format!("01TESTSTANDING{i:012}");
+            fake.store.put(
+                &state.config.runs_table_name,
+                &[
+                    ("team_id", json!("TEAM#acme")),
+                    ("run_id", json!(id)),
+                    ("status", json!("completed")),
+                    ("repo", json!("acme/web")),
+                    ("pr_number", json!(7)),
+                    ("created_at", json!("2030-01-01T00:00:00Z")),
+                    (FIELD, json!(s.to_json())),
+                ],
+            );
+            let asked = Request::get(format!("/api/runs/{id}"))
+                .body(Body::empty())
+                .unwrap();
+            let got = app.clone().oneshot(asked).await.unwrap();
+            assert_eq!(got.status(), 200, "{}", s.code);
+            let body = axum::body::to_bytes(got.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let run: Value = serde_json::from_slice(&body).unwrap();
+            let m = &run["merge_standing"];
+            assert_eq!(m["code"], json!(s.code));
+            assert_eq!(m["ended"], json!(s.ended), "{}", s.code);
+            let cause = s.outside.as_ref().map(|c| {
+                let class = match c.class {
+                    common::outside_cause::Class::Permission => "permission",
+                    common::outside_cause::Class::Outside => "outside",
+                };
+                json!({"class": class, "what": c.what, "place": c.place,
+                       "starts_again": c.starts_again})
+            });
+            // Exactly these four: no commit, no check.
+            assert_eq!(m["outside"], cause.unwrap_or(Value::Null), "{}", s.code);
+            seen.push((s.code, s.ended, m["outside"]["class"].clone()));
+        }
+        for (code, ended, class) in [
+            ("checks_failing", false, Value::Null),
+            ("checks_failing", true, Value::Null),
+            (common::outside_cause::CODE, true, json!("outside")),
+            (common::outside_cause::CODE, true, json!("permission")),
+        ] {
+            assert!(seen.contains(&(code.to_string(), ended, class)), "{code}");
+        }
     }
 }

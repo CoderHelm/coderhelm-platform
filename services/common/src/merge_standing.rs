@@ -581,6 +581,22 @@ fn decide_raw(repo: &str, f: &Facts) -> Standing {
     )
 }
 
+/// Why a pull request with this standing comes first on a person's page:
+/// what it waits on. `None` for a code no person is asked about. None of
+/// them is a question, so none says that CoderHelm waits for an answer.
+pub fn first_because(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "auto_merge_off" => "First because it only needs a merge",
+        "needs_person_approval" | "repo_requires_person_review" => {
+            "First because it only needs a person's approval"
+        }
+        crate::outside_cause::CODE => "First because its checks can't pass until that changes",
+        "conflict_refused" => "First because it can't merge until a person settles the conflict",
+        "plan_needs_access" => "First because the rest of the plan waits for access",
+        _ => return None,
+    })
+}
+
 /// One of every standing, as [`decide`] makes it, for the tests that walk
 /// every code through every reader.
 pub fn examples() -> Vec<Standing> {
@@ -606,6 +622,7 @@ pub fn examples() -> Vec<Standing> {
             place: place.into(),
             checks: vec!["e2e / tabs".into()],
             starts_again: true,
+            held: String::new(),
         }),
         ci_ended: true,
         ..red()
@@ -642,6 +659,19 @@ pub fn examples() -> Vec<Standing> {
             "the acme-infra repository",
         ),
         waits(Class::Permission, "actions:write", "start the preview"),
+        // Running it again could reach production: CoderHelm never starts it.
+        {
+            let mut f = waits(
+                Class::Outside,
+                "keep `panel` in the CDN cache key",
+                "the acme-infra repository",
+            );
+            if let Some(c) = f.outside.as_mut() {
+                c.starts_again = false;
+                c.held = "running it again could deploy to production (`out`)".into();
+            }
+            f
+        },
         // Words that name what CoderHelm owns: nobody is asked.
         waits(
             Class::Outside,

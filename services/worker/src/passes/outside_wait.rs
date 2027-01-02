@@ -7,8 +7,12 @@
 //! [`tend`] after. A re-run that fails the same way is the reading again
 //! ([`same_red`]): no fix round is spent on it and nobody is told twice. One
 //! that fails another way ends the reading, and the fix loop takes it.
+//!
+//! What a re-run could deploy is read first, as a failed deploy's is
+//! (`deploy_failure::check_held_back`): one that could reach production, or
+//! doesn't say, is never started, and the standing says it is a person's.
 
-use common::outside_cause::{Cause, Class, Kept, CODE, FIELD, TOLD_FIELD};
+use common::outside_cause::{Cause, Class, Kept, CODE, FIELD, TOLD_FIELD, TOLD_HELD_FIELD};
 use common::red_reach::Reach;
 use serde_json::Value;
 use tracing::{info, warn};
@@ -135,7 +139,25 @@ fn granted(installation: u64, grant: &str) -> Option<bool> {
 fn starts_again(k: &Kept, installation: u64) -> bool {
     let asked =
         k.cause.class == Class::Permission && k.cause.what.to_lowercase().starts_with("actions");
-    k.can_start() && (asked || outside_exec::actions_write_allowed(installation))
+    k.can_start()
+        && k.cause.held.is_empty()
+        && (asked || outside_exec::actions_write_allowed(installation))
+}
+
+/// Why running `k`'s check again is held back, read now; "" when it stays
+/// out of production.
+async fn held_back(state: &WorkerState, github: &GitHubClient, c: &Candidate, k: &Kept) -> String {
+    let here = super::deploy_failure::At {
+        team_id: &c.team_id,
+        owner: &c.owner,
+        repo: &c.repo,
+        sha: &k.cause.head,
+        base: "",
+        check: true,
+    };
+    super::deploy_failure::check_held_back(state, github, &here, &k.runs)
+        .await
+        .unwrap_or_default()
 }
 
 /// The reading that may hold the pull request at this look. The checks it
@@ -149,6 +171,8 @@ pub(crate) async fn hold(
     let Some(mut k) = c.outside.clone().filter(|k| k.cause.head == seen.head) else {
         return Held::default();
     };
+    let now = chrono::Utc::now().to_rfc3339();
+    let before = k.clone();
     if k.cause.checks.is_empty() {
         if seen.failing.is_empty() {
             return Held::default();
@@ -164,16 +188,22 @@ pub(crate) async fn hold(
         };
         (k.cause.checks, k.runs) = about(&k.cause.check, &seen.failing, &listing, &workflows);
         if k.at.is_empty() {
-            k.at = chrono::Utc::now().to_rfc3339();
+            k.at = now.clone();
         }
         if k.cause.checks.is_empty() {
             return Held::default();
         }
+    }
+    if k.reach_due(&now) {
+        k.cause.held = held_back(state, github, c, &k).await;
+        k.reach_at = now.clone();
+    }
+    if k != before {
         write(state, &c.team_id, &c.run_id, &k, Some(&c.outside_json)).await;
     }
     k.cause.starts_again = starts_again(&k, github.installation_id());
     Held {
-        rerunning: k.rerunning(&chrono::Utc::now().to_rfc3339()),
+        rerunning: k.rerunning(&now),
         cause: Some(k.cause),
     }
 }
@@ -189,11 +219,13 @@ pub fn note(s: &common::merge_standing::Standing, person: &str) -> Option<String
     } else {
         format!("@{person}, ")
     };
-    Some(format!("{who}{} {}", s.text, s.next))
+    // A paragraph each: a long line of a comment is cut.
+    Some(format!("{who}{}\n\n{}", s.text, s.next))
 }
 
 /// After the standing is decided: the person is told once for this cause,
-/// whatever the commit, and the check is run again when its turn comes.
+/// whatever the commit, once more if the check turns out to be theirs to
+/// start, and the check is run again when its turn comes.
 pub(crate) async fn tend(
     state: &WorkerState,
     github: &GitHubClient,
@@ -206,7 +238,11 @@ pub(crate) async fn tend(
     };
     if let Some(text) = note(s, &c.person) {
         let key = cause.key();
-        if super::pr_watch::claim(state, c, TOLD_FIELD, &key).await {
+        let mut first = super::pr_watch::claim(state, c, TOLD_FIELD, &key).await;
+        if !cause.held.is_empty() {
+            first |= super::pr_watch::claim(state, c, TOLD_HELD_FIELD, &key).await;
+        }
+        if first {
             if let Err(e) = super::conversation::github(
                 github,
                 &c.owner,
@@ -218,6 +254,7 @@ pub(crate) async fn tend(
             {
                 warn!(run_id = %c.run_id, error = %e, "Could not tell the person what the red check waits on");
                 super::pr_watch::release(state, c, TOLD_FIELD, &key).await;
+                super::pr_watch::release(state, c, TOLD_HELD_FIELD, &key).await;
             }
         }
     }
@@ -226,8 +263,20 @@ pub(crate) async fn tend(
     }
 }
 
+/// Whether the pull request is open with the reading's commit as its head,
+/// read from GitHub now.
+async fn still_there(github: &GitHubClient, c: &Candidate, head: &str) -> bool {
+    let Ok(p) = github.get_pull_request(&c.owner, &c.repo, c.pr).await else {
+        return false;
+    };
+    p["state"].as_str() == Some("open")
+        && p["merged"].as_bool() != Some(true)
+        && p["head"]["sha"].as_str() == Some(head)
+}
+
 /// Runs the check again when it is due: claimed on the run first, so two
-/// looks never start it twice.
+/// looks never start it twice. Never one that could reach production, and
+/// never once the pull request is closed or its head moved.
 async fn run_again(state: &WorkerState, github: &GitHubClient, c: &Candidate) {
     // The record this look read. One it just completed is next look's.
     let Some(k) = c.outside.as_ref().filter(|k| !k.cause.checks.is_empty()) else {
@@ -243,6 +292,13 @@ async fn run_again(state: &WorkerState, github: &GitHubClient, c: &Candidate) {
         return;
     }
     let mut next = k.clone();
+    next.reach_at = now.clone();
+    next.cause.held = held_back(state, github, c, k).await;
+    if !next.cause.held.is_empty() {
+        info!(run_id = %c.run_id, pr = c.pr, why = %next.cause.held, "The waiting check is not run again");
+        write(state, &c.team_id, &c.run_id, &next, Some(&c.outside_json)).await;
+        return;
+    }
     next.reruns += 1;
     next.rerun_at = now;
     if !write(state, &c.team_id, &c.run_id, &next, Some(&c.outside_json)).await {
@@ -250,6 +306,14 @@ async fn run_again(state: &WorkerState, github: &GitHubClient, c: &Candidate) {
     }
     let mut started = false;
     for id in &k.runs {
+        // Last thing before the call: it may have merged, or moved on.
+        if !still_there(github, c, &k.cause.head).await {
+            if !started {
+                let claimed = next.to_json();
+                write(state, &c.team_id, &c.run_id, k, Some(&claimed)).await;
+            }
+            return;
+        }
         match github.rerun_failed_jobs(&c.owner, &c.repo, *id).await {
             Ok(()) => started = true,
             Err(e) => {

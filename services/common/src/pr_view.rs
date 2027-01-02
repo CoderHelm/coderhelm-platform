@@ -78,6 +78,9 @@ pub struct NextOut {
     pub from: Vec<String>,
     pub since: Option<String>,
     pub rule: Option<String>,
+    /// The kind of cause a check waits on outside the code: `permission` or
+    /// `outside`. Null for every other code.
+    pub class: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -733,6 +736,12 @@ fn row(
                     .and_then(|v| v.as_str().map(str::to_string))
                     .unwrap_or_default()
             }),
+            class: n
+                .standing
+                .as_ref()
+                .filter(|s| s.code == n.next.code)
+                .and_then(|s| s.outside.as_ref())
+                .map(|c| c.class.as_str().to_string()),
         },
         modifiers,
         people,

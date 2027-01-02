@@ -65,6 +65,7 @@ fn row(repo: &str, n: u64, author: &str, state: &str, turn: &str) -> Row {
             from: vec![],
             since: rfc3339(NOW - 3600),
             rule: None,
+            class: None,
         },
         modifiers: vec![],
         people: vec![],
