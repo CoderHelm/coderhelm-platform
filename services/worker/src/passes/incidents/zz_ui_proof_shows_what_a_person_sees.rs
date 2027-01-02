@@ -298,7 +298,8 @@ fn on_github(w: &mut Github, method: &str, path: &str, sent: &[u8]) -> (u16, ser
             (201, made)
         }
         ("PATCH", ["check-runs", id]) => {
-            let one = w.checks.iter_mut().find(|c| c["id"].to_string() == *id);
+            let id: u64 = id.parse().expect("a number");
+            let one = w.checks.iter_mut().find(|c| c["id"] == id);
             let one = one.expect("a check there is");
             for (k, v) in sent.as_object().into_iter().flatten() {
                 one[k] = v.clone();
