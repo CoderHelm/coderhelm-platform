@@ -188,6 +188,37 @@ The causes were in the loop, not only in prompt wording:
    with the pull request's own frames and a link to the session's video on
    Expo.
 
+   **A browser's UI proof** (`common::ui_proof`, `passes::ui_proof`, the
+   driver `services/worker/ui_proof/driver.mjs`). The model writes each
+   criterion's steps from the code and the change. A criterion it can't write
+   steps for isn't checked, and its reason is shown; no check is made up from
+   the plan's words, and a scenario that looks for them on the page is taken
+   out. Each page of an app started in the sandbox is opened once, unrecorded
+   and for up to 90 seconds, before anything is filmed or timed. The driver
+   records which hosts a page asked and never heard from: a check that doesn't
+   pass on such a page is "couldn't check" with those hosts named, never
+   "failed". A video starts with the first picture that has something on it,
+   and a blank one or one under 2 seconds isn't kept; the proof says why.
+
+   "Failed" takes evidence (`ui_proof::verdict::Failure`, which nothing else
+   can build): the page opened, every host it draws with was reached, and what
+   the check looks for is in the code, the change or the page. Without it the
+   criterion "couldn't be checked", and says what was missing. What a proof
+   may cause is decided in one place, `ui_proof::decision::Decision`: the
+   coder's round, the description, and whether the check holds the merge. The
+   results can't be read outside `common::ui_proof`, and a test names any
+   source that reads the run's record of a proof without being on its list.
+   CI runs the whole proof in a headless browser on a made-up shop for every
+   change to it ("UI proof in a real browser", part of "Rust (workspace)").
+
+   A video a person asks for where the setting is off is theirs alone
+   (`State::alone`): its result goes in its own block of
+   the description and on its neutral check, and no coding round, ready
+   decision or rebuilt description follows from it. With the setting on, what
+   fails goes to the coder. When nothing can be checked, a person who asked
+   still gets a look (`State::look`): the changed page opened on both sides
+   and slowly scrolled to where they differ, with no result claimed.
+
    **Two ways, end to end.** Before the pull request is called done, once
    its preview is up and its own end-to-end checks passed, the pull request
    watch runs each criterion's test (the one the criteria map names, else a

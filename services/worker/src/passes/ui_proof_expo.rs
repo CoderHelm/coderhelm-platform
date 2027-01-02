@@ -711,10 +711,11 @@ async fn report(state: &WorkerState, github: &GitHubClient, c: &Candidate, st: &
         number: c.pr,
     };
     super::ui_proof::say_kept(state, github, &run, &st.head).await;
-    let items = ui::present::coder_items(st);
+    let follows = ui::Decision::of(st);
+    let items = follows.coder();
     if !items.is_empty() {
         super::resume::queue_own_review_round(
-            state, github, &c.team_id, &c.run_id, &st.head, &items,
+            state, github, &c.team_id, &c.run_id, &st.head, items,
         )
         .await;
     }
@@ -866,6 +867,11 @@ async fn prove(
             Written::No(why) => none.push((criterion.text.clone(), String::new(), why)),
         }
     }
+    let code = common::ui_proof::scenario::Code {
+        screens: &[],
+        diff: &diff,
+    };
+    common::ui_proof::scenario::ground(&mut scenarios, &code);
     st.criteria = drv::proofs(&[], &drv::Results::default(), &none);
     if scenarios.is_empty() {
         st.head_side = Side {
@@ -1005,7 +1011,7 @@ async fn keep_frames(
             Vec::new()
         }
     };
-    let wanted = drv::media_paths(&st.criteria);
+    let wanted = st.criteria.media(None);
     let short = st.head.get(..12).unwrap_or(&st.head).to_string();
     let dir = format!("pr-{}/{short}/ui-proof/", c.pr);
     let kept: Vec<(String, Vec<u8>)> = media
@@ -1031,7 +1037,7 @@ async fn keep_frames(
             )),
         }
     }
-    drv::link(&mut st.criteria, &|p| linked.get(p).cloned());
+    st.criteria.link(&|p| linked.get(p).cloned());
 }
 
 #[cfg(test)]

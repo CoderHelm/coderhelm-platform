@@ -3,14 +3,22 @@
 // (one total line, Place order opens the order), `leak` (the head, with a
 // real-looking email address in the cart page's text), `picture` (the same
 // address inside an image, where only the OCR can find it), `members` (the
-// head behind a sign-in, its shopper's address in the header) and `busy`
-// (the head, with a spinner that turns for ten seconds before the order). The version comes
+// head behind a sign-in, its shopper's address in the header), `busy`
+// (the head, with a spinner that turns for ten seconds before the order),
+// and three for the whole proof in a real browser (the Rust test
+// common/src/ui_proof/browser.rs): `old`, `new` and `broken`. Their cart is a
+// long page with a picture and a form from other hosts, and its delivery note
+// is a rounded card in `new` and `broken`; Place order works only in `new`.
+// Like a development server, they build the cart and the checkout for twelve
+// seconds when each is first asked for. The version comes
 // from VARIANT, else ./variant.txt. It listens on a free port and prints it
 // the way dev servers do, so the driver reads the port from that line.
 import { createServer } from 'node:http';
 import { readFileSync, existsSync } from 'node:fs';
 
 const variant = process.env.VARIANT || (existsSync('variant.txt') ? readFileSync('variant.txt', 'utf8').trim() : 'head');
+
+const FULL = ['old', 'new', 'broken'].includes(variant);
 
 const page = (title, body) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title>
 <style>body{font:16px/1.5 system-ui,sans-serif;margin:0;color:#111}main{max-width:720px;margin:0 auto;padding:24px}
@@ -25,24 +33,35 @@ function cart() {
     : '<p class="total">Total $42.00</p>';
   const leak = variant === 'leak' ? '<p>Questions about your order? Write to jane.doe@shopmail.io or call (555) 010-0199</p>'
     : variant === 'picture' ? `<img alt="Contact" width="520" height="60" src="data:image/svg+xml,${encodeURIComponent("<svg xmlns='http://www.w3.org/2000/svg' width='520' height='60'><text x='0' y='38' font-family='Arial' font-size='28'>jane.doe@shopmail.io</text></svg>")}">` : '';
+  if (FULL) {
+    const rows = (from) => Array.from({ length: 30 }, (_, i) => `<p>Row ${from + i} of the cart</p>`).join('');
+    const card = variant === 'old' ? '' : ' style="border:2px solid #0b5;border-radius:16px;padding:24px"';
+    return page('Your cart', `<h1>Your cart</h1>${lines}<img alt="A blue mug" src="https://pictures.fernway.example/mug.png"><iframe title="Get our newsletter" src="https://forms.fernway.example/newsletter"></iframe>${rows(1)}<section${card}>Delivery is free over $40</section>${rows(31)}`);
+  }
   return page('Your cart', `<h1>Your cart</h1><ul aria-label="Cart items"><li><span>Blue mug</span><span>$12.00</span></li><li><span>Tea sampler</span><span>$30.00</span></li></ul>${lines}${leak}<a href="/checkout">Go to checkout</a>`);
 }
 
 function checkout() {
-  const action = variant === 'base' ? '#' : '/orders/1001';
+  const dead = ['base', 'old', 'broken'].includes(variant);
+  const action = dead ? '#' : '/orders/1001';
   return page('Checkout', `<h1>Checkout</h1><form method="get" action="${action}">
 <label for="email">Email</label><input id="email" name="email" type="email">
 <label for="password">Password</label><input id="password" name="password" type="password">
 <div class="note" data-private><label for="gift">Gift note</label><textarea id="gift" name="gift_note"></textarea></div>
-<button type="${variant === 'base' ? 'button' : 'submit'}">Place order</button></form>`);
+<button type="${dead ? 'button' : 'submit'}">Place order</button></form>`);
 }
 
 const signIn = (step) => page('Sign in', `<h1>Sign in</h1><form method="post" action="/signin">
 ${step === 1 ? '<label for="user">Work email</label><input id="user" name="user" type="text"><button type="submit">Continue</button>'
     : '<label for="pw">Your password</label><input id="pw" name="pw" type="password"><button type="submit">Continue</button>'}</form>`);
 
-const server = createServer((req, res) => {
+const built = new Map();
+const server = createServer(async (req, res) => {
   const path = new URL(req.url, 'http://x').pathname;
+  if (FULL && (path === '/cart' || path === '/checkout')) {
+    if (!built.has(path)) built.set(path, new Promise((ok) => setTimeout(ok, 12000)));
+    await built.get(path);
+  }
   const cookie = req.headers.cookie || '';
   const send = (code, html, headers = {}) => {
     const who = variant === 'members' && cookie.includes('in=yes') ? '<p>Signed in as tester@shopmail.io</p>' : '';

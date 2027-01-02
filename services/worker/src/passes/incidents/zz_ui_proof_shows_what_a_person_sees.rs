@@ -25,10 +25,11 @@
 //! - a frame that shows an email address after masking never leaves the
 //!   sandbox, and the check names it.
 
+use common::ui_proof::decision::{Decision, Description};
 use common::ui_proof::driver::{self as drv, Config, DriverSide};
 use common::ui_proof::present;
 use common::ui_proof::scenario::{self, Written};
-use common::ui_proof::{How, State, Verdict, READER};
+use common::ui_proof::{How, State, READER};
 use serde_json::json;
 
 const DESIGN: &str = "## Criteria map\n\
@@ -55,20 +56,20 @@ fn answer() -> serde_json::Value {
 /// the head, and the head's phone frame of the cart dropped for an email.
 fn results() -> serde_json::Value {
     let a = |says: &str, passed: Option<bool>, side: &str, i: u32, sc: u32| {
-        json!({"says": says, "passed": passed, "error": if passed == Some(false) { "waiting for getByRole('heading', { name: 'Order placed' }) to be visible: timed out" } else { "" },
+        json!({"says": says, "passed": passed, "held": "code", "error": if passed == Some(false) { "waiting for getByRole('heading', { name: 'Order placed' }) to be visible: timed out" } else { "" },
                "desktop": format!("s{sc}/{side}/a{i}-desktop.png"), "desktop_full": format!("s{sc}/{side}/a{i}-desktop-full.png"), "phone": format!("s{sc}/{side}/a{i}-phone.png"), "phone_passed": passed})
     };
     json!({
         "sides": {"head": {"how": "preview", "why": ""}, "base": {"how": "staging", "why": ""}},
         "scenarios": [
             {"criterion": "The cart shows one total line", "sides": {
-                "head": {"ran": true, "assertions": [a("The total shows", Some(true), "head", 0, 0), a("The cart shows one total line", Some(true), "head", 1, 0)],
+                "head": {"ran": true, "opened": true, "assertions": [a("The total shows", Some(true), "head", 0, 0), a("The cart shows one total line", Some(true), "head", 1, 0)],
                          "video": "s0/head/video.mp4", "trace": "s0/head/trace.zip", "console_errors": [], "failed_requests": [], "secs": 6.1},
-                "base": {"ran": true, "assertions": [a("The total shows", Some(true), "base", 0, 0), a("The cart shows one total line", Some(false), "base", 1, 0)],
+                "base": {"ran": true, "opened": true, "assertions": [a("The total shows", Some(true), "base", 0, 0), a("The cart shows one total line", Some(false), "base", 1, 0)],
                          "video": "s0/base/video.mp4", "trace": "s0/base/trace.zip", "console_errors": [], "failed_requests": [], "secs": 14.0}}},
             {"criterion": "Place order opens the order page", "sides": {
-                "head": {"ran": true, "assertions": [a("The order is placed", Some(false), "head", 0, 1)], "video": "s1/head/video.mp4", "trace": "", "console_errors": ["TypeError: submit is not a function"], "failed_requests": [], "secs": 12.0},
-                "base": {"ran": true, "assertions": [a("The order is placed", Some(false), "base", 0, 1)], "video": "s1/base/video.mp4", "trace": "", "console_errors": [], "failed_requests": [], "secs": 12.0}}}
+                "head": {"ran": true, "opened": true, "assertions": [a("The order is placed", Some(false), "head", 0, 1)], "video": "s1/head/video.mp4", "trace": "", "console_errors": ["TypeError: submit is not a function"], "failed_requests": [], "secs": 12.0},
+                "base": {"ran": true, "opened": true, "assertions": [a("The order is placed", Some(false), "base", 0, 1)], "video": "s1/base/video.mp4", "trace": "", "console_errors": [], "failed_requests": [], "secs": 12.0}}}
         ],
         "cut": [],
         "dropped": ["the phone frame of \"The total shows\" (\"The cart shows one total line\" on the head): an email address still showed after masking"],
@@ -79,7 +80,7 @@ fn results() -> serde_json::Value {
 fn proof(required: bool) -> State {
     let map = common::e2e_proof::parse_map(DESIGN);
     let criteria = common::e2e_proof::criteria_or_map("Cart total", "", &[], &map);
-    let (written, _) = scenario::read(&answer(), &criteria, &map);
+    let (written, _) = scenario::read(&answer(), &criteria);
     let scenarios: Vec<_> = written
         .into_iter()
         .map(|w| match w {
@@ -109,7 +110,7 @@ fn proof(required: bool) -> State {
     r["scenarios"][0]["sides"]["head"]["assertions"][0]["phone"] = json!("");
     let got = drv::read(&r, &cfg);
     let mut criteria = drv::proofs(&scenarios, &got, &[]);
-    drv::only_kept(&mut criteria, &|_| true);
+    criteria.only_kept(None, &|_| true);
     State {
         head: "abc1234def56".into(),
         base_ref: "main".into(),
@@ -128,8 +129,9 @@ fn proof(required: bool) -> State {
 fn each_criterion_is_clicked_through_on_head_and_base() {
     let st = proof(false);
     assert_eq!(st.criteria.len(), 2);
-    assert_eq!(st.criteria[0].verdict(), Verdict::Shown);
-    assert!(matches!(st.criteria[1].verdict(), Verdict::Fails(w) if w.contains("Order placed")));
+    let rows = st.rows_to_show();
+    assert_eq!(rows[0].verdict, "shown");
+    assert!(rows[1].verdict == "fails" && rows[1].words.contains("Order placed"));
     // The model's scenario is data the driver runs; it holds no script.
     assert!(!crate::passes::ui_proof::DRIVER.contains("eval("));
 }
@@ -175,7 +177,8 @@ fn the_check_is_neutral_by_default_and_names_what_wasnt_verified() {
 #[test]
 fn a_failure_on_the_head_goes_to_the_coder_with_its_steps_and_never_reads_as_ci() {
     let st = proof(false);
-    let items = present::coder_items(&st);
+    let follows = Decision::of(&st);
+    let items = follows.coder();
     assert_eq!(items.len(), 1);
     assert!(
         items[0].contains("Click the button \"Place order\""),
@@ -190,6 +193,41 @@ fn a_failure_on_the_head_goes_to_the_coder_with_its_steps_and_never_reads_as_ci(
     ]});
     let (failing, _) = crate::passes::pr_watch::failing_names(&listing);
     assert!(failing.is_empty(), "{failing:?}");
+}
+
+/// A person asks for one video where the repository has UI proof off. What it
+/// finds is shown, and no path after it puts the run back to work.
+#[test]
+fn a_video_asked_for_where_it_is_off_starts_no_work() {
+    let st = State {
+        alone: true,
+        ..proof(false)
+    };
+    assert_eq!(st.rows_to_show()[1].verdict, "fails");
+    let follows = Decision::of(&st);
+    assert_eq!(follows.description(), Description::OwnBlock);
+    assert!(follows.coder().is_empty());
+    assert_eq!(Decision::of(&proof(false)).coder().len(), 1);
+    // So it is for whatever comes of the ask, a change with no screen too:
+    // it is marked before anything is read.
+    let made = include_str!("../ui_proof.rs");
+    let marked = made.find("alone: ui::alone(setting, ask),").unwrap();
+    assert!(marked < made.find("if !reach.any() {").unwrap());
+    // The watch: its block and its check. The description isn't built again
+    // (that records open items and may send them to the coder), and the ready
+    // decision isn't asked again.
+    let watch = include_str!("../pr_watch.rs");
+    let from = watch.find("Description::OwnBlock => {").unwrap();
+    let arm = &watch[from..from + watch[from..].find("Description::Rebuilt").unwrap()];
+    assert!(arm.contains("ui_proof::show("));
+    for no in [
+        "rebuild_run",
+        "queue_own_review_round",
+        "proved",
+        "request_for",
+    ] {
+        assert!(!arm.contains(no), "{no}");
+    }
 }
 
 #[test]

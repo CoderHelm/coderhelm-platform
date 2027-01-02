@@ -13,7 +13,7 @@ use std::sync::Arc;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
-use common::ui_proof::{self as ui, Verdict};
+use common::ui_proof as ui;
 use serde::Serialize;
 
 /// What of a medium is passed to the page: its name, or a simulator's frame
@@ -124,6 +124,20 @@ pub struct RunUiProofCriterion {
     pub base: RunUiProofLeg,
 }
 
+/// A look at the changed page, filmed because a person asked for a video and
+/// no criterion could be checked. It is no check: nothing in it passed or
+/// failed.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct RunUiProofLook {
+    /// The page it opened.
+    #[schema(example = "/cart")]
+    pub page: String,
+    /// The pull request's head.
+    pub head: RunUiProofLeg,
+    /// The base branch.
+    pub base: RunUiProofLeg,
+}
+
 /// One side and how it was reached.
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct RunUiProofSide {
@@ -174,6 +188,8 @@ pub struct RunUiProof {
     pub base_side: RunUiProofSide,
     /// Each criterion's proof.
     pub criteria: Vec<RunUiProofCriterion>,
+    /// A look at the page instead of a check; null unless one was filmed.
+    pub look: Option<RunUiProofLook>,
     /// Everything not verified, always listed.
     pub unverified: Vec<RunUiProofGap>,
     /// The check's title on the pull request.
@@ -209,6 +225,10 @@ pub struct RunUiProof {
     /// repository's setting did.
     #[schema(example = "")]
     pub asked_by: String,
+    /// The repository has UI proof off and this was made for that person
+    /// alone: nothing follows from what it found.
+    #[schema(example = false)]
+    pub alone: bool,
     /// A person asked for a video that isn't made yet.
     #[schema(example = false)]
     pub video_asked: bool,
@@ -309,29 +329,28 @@ pub fn view(st: &ui::State) -> RunUiProof {
         criteria: if st.recording {
             planned(st)
         } else {
-            st.criteria
-                .iter()
-                .map(|c| {
-                    let v = c.verdict();
-                    RunUiProofCriterion {
-                        criterion: c.criterion.clone(),
-                        page: c.page.clone(),
-                        verdict: match &v {
-                            Verdict::Shown => "shown",
-                            Verdict::AlreadyTrue => "already_true",
-                            Verdict::Works | Verdict::HeadOnly(_) => "head_only",
-                            Verdict::Fails(_) => "fails",
-                            Verdict::Unverified(_) => "unverified",
-                        }
-                        .into(),
-                        verdict_text: ui::present::verdict_words(&v, &st.base_ref),
-                        steps: c.steps.clone(),
-                        head: leg(st, &c.head),
-                        base: leg(st, &c.base),
-                    }
+            st.rows_to_show()
+                .into_iter()
+                .map(|r| RunUiProofCriterion {
+                    criterion: r.criterion.to_string(),
+                    page: r.page.to_string(),
+                    verdict: r.verdict.into(),
+                    verdict_text: r.words,
+                    steps: r.steps.to_vec(),
+                    head: leg(st, r.head),
+                    base: leg(st, r.base),
                 })
                 .collect()
         },
+        look: st
+            .look
+            .as_ref()
+            .filter(|l| l.filmed())
+            .map(|l| RunUiProofLook {
+                page: l.page.clone(),
+                head: leg(st, &l.head),
+                base: leg(st, &l.base),
+            }),
         unverified: st
             .unverified()
             .into_iter()
@@ -352,6 +371,7 @@ pub fn view(st: &ui::State) -> RunUiProof {
         media_gone: !st.kept_until.is_empty() && !ui::media::kept(&st.kept_until),
         video: st.video,
         asked_by: st.asked_by.clone(),
+        alone: st.alone,
         video_asked: false,
         waits_for: String::new(),
         limit: st.limit.clone(),
@@ -553,7 +573,8 @@ pub async fn ask_video(
 
 /// The names of every medium a proof shows.
 fn names(st: &ui::State) -> Vec<String> {
-    ui::driver::media_paths(&st.criteria)
+    st.criteria
+        .media(st.look.as_ref())
         .into_iter()
         .filter(|n| shown(st, n))
         .collect()
@@ -659,7 +680,8 @@ mod tests {
                     ..Default::default()
                 },
                 ..Default::default()
-            }],
+            }]
+            .into(),
             dropped: vec![
                 "the phone frame of \"One total line\": an email address still showed after masking"
                     .into(),
@@ -789,6 +811,36 @@ mod tests {
     }
 
     #[test]
+    fn a_look_at_the_page_is_given_apart_from_the_checks_with_its_media() {
+        let film = |side: &str| ui::Leg {
+            ran: true,
+            video: format!("s0/{side}/video.mp4"),
+            film_secs: 6.0,
+            ..Default::default()
+        };
+        let mut st = ui::State {
+            screen: true,
+            alone: true,
+            look: Some(ui::CriterionProof {
+                page: "/cart".into(),
+                head: film("head"),
+                base: film("base"),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let v = view(&st);
+        let look = v.look.unwrap();
+        assert!(v.alone && v.criteria.is_empty() && look.page == "/cart");
+        assert_eq!(look.head.video, "s0/head/video.mp4");
+        assert_eq!(names(&st).len(), 2);
+        // No video of it was kept: no look, and why is listed.
+        ui::Proofs::default().only_kept(st.look.as_mut(), &|_| false);
+        let v = view(&st);
+        assert!(v.look.is_none() && v.unverified.iter().any(|g| g.what.contains("/cart")));
+    }
+
+    #[test]
     fn a_side_left_out_on_purpose_is_told_from_one_that_could_not_run() {
         let proof = |skipped: bool| {
             view(&ui::State {
@@ -799,7 +851,8 @@ mod tests {
                         ..Default::default()
                     },
                     ..Default::default()
-                }],
+                }]
+                .into(),
                 ..Default::default()
             })
         };

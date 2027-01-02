@@ -12011,6 +12011,13 @@
       "RunUiProof": {
         "description": "The UI proof of the run's pull request head.",
         "properties": {
+          "alone": {
+            "description": "The repository has UI proof off and this was made for that person\nalone: nothing follows from what it found.",
+            "examples": [
+              false
+            ],
+            "type": "boolean"
+          },
           "asked_by": {
             "description": "Who asked for it on this pull request alone; empty when the\nrepository's setting did.",
             "examples": [
@@ -12085,6 +12092,17 @@
               ""
             ],
             "type": "string"
+          },
+          "look": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunUiProofLook",
+                "description": "A look at the page instead of a check; null unless one was filmed."
+              }
+            ]
           },
           "made_on": {
             "description": "The commit it was made on, when the screens haven't changed since.",
@@ -12199,6 +12217,7 @@
           "kept_until",
           "video",
           "asked_by",
+          "alone",
           "video_asked",
           "waits_for",
           "limit",
@@ -12506,6 +12525,32 @@
           "console_errors",
           "failed_requests",
           "secs"
+        ],
+        "type": "object"
+      },
+      "RunUiProofLook": {
+        "description": "A look at the changed page, filmed because a person asked for a video and\nno criterion could be checked. It is no check: nothing in it passed or\nfailed.",
+        "properties": {
+          "base": {
+            "$ref": "#/components/schemas/RunUiProofLeg",
+            "description": "The base branch."
+          },
+          "head": {
+            "$ref": "#/components/schemas/RunUiProofLeg",
+            "description": "The pull request's head."
+          },
+          "page": {
+            "description": "The page it opened.",
+            "examples": [
+              "/cart"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "page",
+          "head",
+          "base"
         ],
         "type": "object"
       },

@@ -145,6 +145,7 @@ jobs:
       skip: ${{ steps.diff.outputs.pin_only == 'true' }}
       pin_only: ${{ steps.diff.outputs.pin_only }}
       install_e2e: ${{ steps.diff.outputs.install_e2e }}
+      ui_proof: ${{ steps.diff.outputs.ui_proof }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -180,7 +181,9 @@ jobs:
             files=$(git diff --name-only "$QUEUE_BASE" HEAD) || files=""
           fi
           install_e2e=$(printf '%s\n' "$files" | python3 .github/scripts/install_affected.py --leg linux)
+          ui_proof=$(printf '%s\n' "$files" | python3 .github/scripts/ui_proof_affected.py)
           {
+            echo "ui_proof=$ui_proof"
             echo "pin_only=$pin_only"
             echo "install_e2e=$install_e2e"
           } >> "$GITHUB_OUTPUT"
@@ -188,6 +191,7 @@ jobs:
           printf '%s\n' "$files"
           echo "Only the dashboard pin changed: $pin_only"
           echo "The runner install test is affected: $install_e2e"
+          echo "The UI proof in a real browser is affected: $ui_proof"
 
   # Lint and tests run side by side; "Rust (workspace)", the required check,
   # passes only when both did.
@@ -720,9 +724,60 @@ jobs:
           path: rust-build/
           if-no-files-found: error
 
+  # The UI proof from end to end: the packages it installs, its driver in a
+  # real headless browser behind the sandbox's own network proxy, and what
+  # CoderHelm decides from the result, on a made-up shop
+  # (services/common/src/ui_proof/browser.rs). "Rust (workspace)", the
+  # required check, passes only when this did.
+  ui-proof-browser:
+    name: UI proof in a real browser
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    defaults:
+      run:
+        working-directory: services
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # "Changed files" decided (.github/scripts/ui_proof_affected.py); any
+      # answer but an explicit "false" runs the steps.
+      - name: Changes to the UI proof
+        id: changes
+        working-directory: .
+        env:
+          AFFECTED: ${{ needs.changes.outputs.ui_proof }}
+        run: |
+          if [ "$AFFECTED" = false ]; then run=false; else run=true; fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "The proof runs: $run"
+      - if: steps.changes.outputs.run == 'true'
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - if: steps.changes.outputs.run == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: services
+          shared-key: rust-gateway
+          save-if: false
+      - if: steps.changes.outputs.run == 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: The proof on a made-up shop
+        if: steps.changes.outputs.run == 'true'
+        timeout-minutes: 35
+        shell: bash
+        run: |
+          cargo test -p common --lib -- --ignored --exact --nocapture ui_proof::browser::the_whole_proof_in_a_real_browser | tee "$RUNNER_TEMP/proof.log"
+          grep -q "1 passed" "$RUNNER_TEMP/proof.log"
+
   rust:
     name: Rust (workspace)
-    needs: [changes, rust-lint, rust-test, lambda, lambdas]
+    needs: [changes, rust-lint, rust-test, lambda, lambdas, ui-proof-browser]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -734,10 +789,11 @@ jobs:
           LINT: ${{ needs.rust-lint.result }}
           TEST: ${{ needs.rust-test.result }}
           LAMBDAS: ${{ needs.lambdas.result }}
+          PROOF: ${{ needs.ui-proof-browser.result }}
           SKIP: ${{ needs.changes.outputs.skip }}
           EVENT: ${{ github.event_name }}
         run: |
-          echo "clippy: $LINT, tests: $TEST, Lambdas: $LAMBDAS, skipped as only the pin changed: ${SKIP:-unknown}"
+          echo "clippy: $LINT, tests: $TEST, Lambdas: $LAMBDAS, UI proof: $PROOF, skipped as only the pin changed: ${SKIP:-unknown}"
           if [ "$EVENT" = merge_group ] && [ "$LAMBDAS" != success ]; then
             echo "::error::The merge queue lands nothing whose Lambdas didn't build"
             exit 1
@@ -745,7 +801,7 @@ jobs:
           if [ "$SKIP" = true ] && [ "$LINT" = skipped ] && [ "$TEST" = skipped ]; then
             exit 0
           fi
-          [ "$LINT" = success ] && [ "$TEST" = success ]
+          [ "$LINT" = success ] && [ "$TEST" = success ] && [ "$PROOF" = success ]
 
   lambda-tests:
     name: Lambda (Python)
@@ -921,7 +977,7 @@ jobs:
   # Prints only pass or fail (.github/scripts/customer_guard_gate.py).
   customer-guard:
     name: Customer details guard (CI)
-    needs: [workflows, changes, rust-lint, rust-test, lambda, lambdas, rust, lambda-tests, mcp-proxy, jira-app, infra, installer, native, install-e2e, dashboard-links]
+    needs: [workflows, changes, rust-lint, rust-test, lambda, lambdas, ui-proof-browser, rust, lambda-tests, mcp-proxy, jira-app, infra, installer, native, install-e2e, dashboard-links]
     if: ${{ github.event_name == 'pull_request' && !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 10

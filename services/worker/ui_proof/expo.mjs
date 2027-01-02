@@ -25,7 +25,7 @@ import { readFileSync, writeFileSync, mkdirSync, rmSync, existsSync } from 'node
 import { spawn, spawnSync } from 'node:child_process';
 import { inflateSync } from 'node:zlib';
 import { join, dirname } from 'node:path';
-import { hitsIn, scrub, parts, sideWords, makeOcr } from './driver.mjs';
+import { hitsIn, scrub, parts, sideWords, makeOcr, heldBy, UNREAL } from './driver.mjs';
 
 const now = () => Date.now();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -457,16 +457,20 @@ async function runLeg(env, sc, side, i, link, end) {
     const timeout = Math.max(1000, Math.min(cfg.budget.step_ms, end - now()));
     let err = '';
     try {
+      if (s.do === 'goto') leg.opened = false;
       if (s.do === 'goto') await openApp(env, link, Math.max(1000, Math.min(60_000, end - now())));
       else await act(env, s, timeout);
+      if (s.do === 'goto') leg.opened = true;
     } catch (e) { err = scrub(String(e.message || e), env.held, cfg.patterns); }
     if (isAssert) {
       const n = leg.assertions.length;
       const f = await frame(env, `s${i}/${side}/a${n}.png`, `"${s.says}" on ${sideWords(cfg, side)}`);
       // What nobody could see isn't shown, whatever the elements say.
-      const passed = f.blank ? null : !err;
+      const held = heldBy(sc, n, s, 0, !err);
+      const passed = f.blank || (err && !held) ? null : !err;
       if (f.blank) err = f.dropped;
-      leg.assertions.push({ says: s.says, passed, error: err, desktop: f.rel, dropped: f.dropped });
+      else if (err && !held) err = UNREAL;
+      leg.assertions.push({ says: s.says, held, passed, error: err, desktop: f.rel, dropped: f.dropped });
       if (err) stopped = 'an earlier check failed';
     } else if (err) {
       // The way to the check broke, which says nothing on the check itself.

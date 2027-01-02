@@ -1371,6 +1371,38 @@ pub async fn rebuild_run(
     rebuild(state, github, team_id, owner, repo, number, &ticket).await
 }
 
+/// Puts the UI proof's `block` in the description of `head`, and changes
+/// nothing else in it. A description that was current stays so.
+pub async fn put_ui_proof(
+    github: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    number: u64,
+    head: &str,
+    block: &str,
+) -> Result<(), Error> {
+    let pr = github.get_pull_request(owner, repo, number).await?;
+    if pr["head"]["sha"].as_str() != Some(head) || pr["state"].as_str() != Some("open") {
+        return Ok(());
+    }
+    let body = pr["body"].as_str().unwrap_or("");
+    let next = with_ui_proof(body, head, block);
+    if next == body {
+        return Ok(());
+    }
+    save(github, owner, repo, number, &next).await
+}
+
+/// Pure: [`put_ui_proof`]'s new description.
+fn with_ui_proof(body: &str, head: &str, block: &str) -> String {
+    let next = common::ui_proof::present::with_block(body, block);
+    if is_current(body, head) {
+        with_stamp(&next, head)
+    } else {
+        next
+    }
+}
+
 /// [`reconcile`] for a run's pull request, its ticket read from the run.
 pub async fn reconcile_run(
     state: &WorkerState,
@@ -1682,6 +1714,20 @@ mod tests {
         let sec = code(include_str!("security_fixes.rs"));
         assert_eq!(sec.matches("sec::pr_body_linked(").count(), 0);
         assert!(sec.matches("sec::pr_body_at_head(").count() >= 3);
+    }
+
+    /// A proof shown alone adds its block; the description stays current, so
+    /// no later look builds it again for that.
+    #[test]
+    fn a_proofs_block_leaves_a_current_description_current() {
+        let body = with_stamp("## Summary\n\nOne total line.\n", "aaa111bbb222");
+        let next = with_ui_proof(&body, "aaa111bbb222", "### UI proof\n\nOne.");
+        assert!(next.contains("One total line.\n\n### UI proof\n\nOne."));
+        assert!(is_current(&next, "aaa111bbb222"), "{next}");
+        // One that wasn't is no more current for it.
+        let edited = body.replace("One total line.", "Edited by a person.");
+        let next = with_ui_proof(&edited, "aaa111bbb222", "### UI proof\n\nOne.");
+        assert!(next.contains("Edited by a person.") && !is_current(&next, "aaa111bbb222"));
     }
 
     #[test]

@@ -88,6 +88,10 @@ pub const KEYS: &[&str] = &[
     "PageUp",
 ];
 
+/// Words from which a text that only the criterion or the plan holds counts
+/// as their prose ([`without_prose`]): a name on the page is shorter.
+const PROSE_WORDS: usize = 4;
+
 /// Characters a text field of a step holds at most.
 pub const MAX_TEXT: usize = 200;
 
@@ -324,6 +328,7 @@ fn path_ok(p: &str) -> Result<(), String> {
 /// One criterion's scenario.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Scenario {
+    #[serde(deserialize_with = "super::read_plain")]
     pub criterion: String,
     /// The page it starts on (`/cart`).
     pub page: String,
@@ -331,6 +336,10 @@ pub struct Scenario {
     /// One of the flows that prove the change: filmed on both sides.
     #[serde(default)]
     pub film: bool,
+    /// For each check, in order: what it looks for is in the code or the
+    /// change ([`ground`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub in_code: Vec<bool>,
 }
 
 impl Scenario {
@@ -422,7 +431,8 @@ Rules:\n\
 - Do it the way a person would: open the page once and click from there; don't jump with `goto` to a page a person reaches by clicking.\n\
 - Set `film` to true on the one scenario that best proves the change: the flow a reviewer would try first, in as few steps as it takes. For a bug fix, the steps that showed the bug.\n\
 - Type only invented values (a made-up name, `buyer@example.com`); never a real person's details, never a password you were not given.\n\
-- If a criterion can't be shown in a browser, leave it out and say why in `skipped`.";
+- The criteria and what the plan asserts are written for people: they say what to check, not what the page reads. Look for a text only when the code or the change shows the page prints it.\n\
+- If a criterion can't be shown in a browser, or nothing a person reads or clicks would tell (a color, a spacing, a rounded corner), leave it out and say why in `skipped`.";
 
 /// The code a scenario's names come from, already cut to size.
 pub struct Code<'a> {
@@ -465,6 +475,116 @@ pub fn unfounded(written: &[Written], code: &Code<'_>) -> Vec<(usize, String)> {
     out
 }
 
+/// The words of `t` as code and page both hold them: markup, punctuation and
+/// what is put in at run time (a number) left out.
+fn bare(t: &str) -> String {
+    let mut out = String::from(" ");
+    for w in t
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty() && !w.contains(|c: char| c.is_numeric()))
+    {
+        out.push_str(w);
+        out.push(' ');
+    }
+    out
+}
+
+/// Marks, for each check, whether the code or the change holds every name
+/// and text it looks for. One that they don't may look for something that
+/// was never there, and its miss proves nothing ([`super::Failure`]).
+pub fn ground<'a>(scenarios: impl IntoIterator<Item = &'a mut Scenario>, code: &Code<'_>) {
+    let mut all = code.diff.to_string();
+    for (_, t) in code.screens {
+        all.push('\n');
+        all.push_str(t);
+    }
+    for mark in ["&apos;", "&#39;", "&rsquo;", "&quot;", "&amp;", "&nbsp;"] {
+        all = all.replace(mark, " ");
+    }
+    let held = bare(&all);
+    let holds = |t: &str| match bare(t) {
+        // Nothing but numbers and signs: as it is written.
+        b if b.trim().is_empty() => all.contains(t.trim()),
+        b => held.contains(&b),
+    };
+    for s in scenarios {
+        s.in_code = s
+            .steps
+            .iter()
+            .filter_map(|st| match st {
+                Step::Expect { target, text, .. } => Some(vec![target.text(), text.as_str()]),
+                Step::ExpectUrl { contains, .. } => Some(vec![contains.as_str()]),
+                _ => None,
+            })
+            .map(|looked| {
+                let mut named = looked.iter().filter(|t| !t.trim().is_empty()).peekable();
+                named.peek().is_some() && named.all(|t| holds(t))
+            })
+            .collect();
+    }
+}
+
+/// Takes out the scenarios that look for the criterion's or the plan's own
+/// prose on the page: a text of [`PROSE_WORDS`] or more that they hold, not
+/// in quotes, and the code doesn't. It describes the change; no page prints
+/// it, so the check could only fail.
+pub fn without_prose(
+    written: Vec<Written>,
+    criteria: &[Criterion],
+    map: &[MapLine],
+    code: &Code<'_>,
+) -> Vec<Written> {
+    let plain = |t: &str| {
+        t.to_lowercase()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let mut held = plain(code.diff);
+    for (_, t) in code.screens {
+        held.push_str(&plain(t));
+    }
+    let quoted = |prose: &str, t: &str| {
+        ['"', '\'', '`', '\u{201c}', '\u{2018}']
+            .iter()
+            .any(|q| prose.contains(&format!("{q}{t}")))
+    };
+    let mut out: Vec<Written> = written
+        .into_iter()
+        .zip(criteria)
+        .map(|(w, c)| {
+            let Written::Ok(s) = &w else { return w };
+            let mut prose = plain(&c.text);
+            if let Some(m) = crate::e2e_proof::line_for(c, map) {
+                prose.push_str(&format!("\n{}", plain(&m.asserts)));
+            }
+            let described = s.steps.iter().any(|st| {
+                let Step::Expect { target, text, .. } = st else {
+                    return false;
+                };
+                [target.text(), text.as_str()].into_iter().any(|t| {
+                    let t = plain(t);
+                    t.split(' ').count() >= PROSE_WORDS
+                        && prose.contains(&t)
+                        && !quoted(&prose, &t)
+                        && !held.contains(&t)
+                })
+            });
+            if described {
+                Written::No(
+                    "the scenario written for it looks for the plan's own words, which the page doesn't print"
+                        .into(),
+                )
+            } else {
+                w
+            }
+        })
+        .collect();
+    choose_films(&mut out);
+    out
+}
+
 /// What is added to the prompt for the one rewrite.
 pub fn rewrite(names: &[(usize, String)]) -> String {
     let mut out = String::from("\nYou wrote these scenarios once. These names aren't in the code above; use the ones it holds, or keep a name only when it is made from data:\n");
@@ -497,7 +617,7 @@ pub(super) fn prompt_of(
 ) -> String {
     let mut out = String::from("Criteria:\n");
     for (i, c) in criteria.iter().take(most).enumerate() {
-        out.push_str(&format!("{}. {}", i + 1, c.text.trim()));
+        out.push_str(&format!("{}. {}", i + 1, super::plain(&c.text)));
         if let Some(p) = &c.page {
             out.push_str(&format!(" (page: {p})"));
         }
@@ -612,11 +732,11 @@ pub enum Written {
 
 /// Reads the model's answer: per criterion (in the order given) its checked
 /// scenario or why there is none, and the cuts made. A criterion the answer
-/// leaves out, or whose scenario fails [`check`], gets the plan's own
-/// fallback ([`fallback`]) when the plan says what it asserts, else the
-/// reason.
-pub fn read(v: &Value, criteria: &[Criterion], map: &[MapLine]) -> (Vec<Written>, Vec<String>) {
-    read_of(MAX_SCENARIOS, v, criteria, map)
+/// leaves out, or whose scenario fails [`check`], has none: nothing else is
+/// made up for it, least of all from the plan's prose, which says what to
+/// check and not what the page reads.
+pub fn read(v: &Value, criteria: &[Criterion]) -> (Vec<Written>, Vec<String>) {
+    read_of(MAX_SCENARIOS, v, criteria)
 }
 
 /// [`read`] for `most` criteria.
@@ -624,7 +744,6 @@ pub(super) fn read_of(
     most: usize,
     v: &Value,
     criteria: &[Criterion],
-    map: &[MapLine],
 ) -> (Vec<Written>, Vec<String>) {
     let n = criteria.len().min(most);
     let mut out: Vec<Option<Written>> = vec![None; n];
@@ -654,10 +773,11 @@ pub(super) fn read_of(
             .unwrap_or_else(|| Err("no steps".into()));
         let made = steps.and_then(|steps| {
             check(Scenario {
-                criterion: criteria[i].text.clone(),
+                criterion: super::plain(&criteria[i].text).to_string(),
                 page: s["page"].as_str().unwrap_or("").trim().to_string(),
                 steps,
                 film: s["film"].as_bool().unwrap_or(false),
+                in_code: Vec::new(),
             })
         });
         out[i] = Some(match made {
@@ -676,24 +796,22 @@ pub(super) fn read_of(
         {
             if out[i].is_none() {
                 let why = crate::truncate_str(sk["why"].as_str().unwrap_or("").trim(), 200);
-                out[i] = Some(Written::No(format!(
-                    "it can't be shown in a browser: {why}"
-                )));
+                out[i] = Some(Written::No(if why.is_empty() {
+                    "it can't be shown in a browser".into()
+                } else {
+                    format!("it can't be shown in a browser: {why}")
+                }));
             }
         }
     }
-    let mut written: Vec<Written> =
-        out.into_iter()
-            .enumerate()
-            .map(|(i, w)| match w {
-                Some(Written::Ok(s)) => Written::Ok(s),
-                other => match fallback(&criteria[i], map) {
-                    Some(s) => Written::Ok(s),
-                    None => other
-                        .unwrap_or_else(|| Written::No("no scenario was written for it".into())),
-                },
-            })
-            .collect();
+    // No answer at all: why, for each.
+    let none = v["unwritten"]
+        .as_str()
+        .unwrap_or("no scenario was written for it");
+    let mut written: Vec<Written> = out
+        .into_iter()
+        .map(|w| w.unwrap_or_else(|| Written::No(none.into())))
+        .collect();
     choose_films(&mut written);
     if criteria.len() > most {
         cuts.push(format!(
@@ -728,55 +846,4 @@ fn choose_films(written: &mut [Written]) {
             s.film = true;
         }
     }
-}
-
-/// The plan's own scenario for a criterion: open its page, check the
-/// address, and expect the text the plan's criteria map says it asserts.
-/// `None` without a page or an assertion to look for.
-pub fn fallback(c: &Criterion, map: &[MapLine]) -> Option<Scenario> {
-    let m = crate::e2e_proof::line_for(c, map);
-    let page = c.page.clone().or_else(|| {
-        m.map(|m| m.page.trim().to_string())
-            .filter(|p| p.starts_with('/'))
-    })?;
-    let asserts = m
-        .map(|m| m.asserts.trim().to_string())
-        .filter(|a| !a.is_empty())?;
-    let quoted = quoted(&asserts).unwrap_or(asserts.clone());
-    check(Scenario {
-        criterion: c.text.clone(),
-        page: page.clone(),
-        steps: vec![
-            Step::Goto { path: page.clone() },
-            Step::ExpectUrl {
-                contains: page.clone(),
-                says: format!("The page `{page}` opens"),
-            },
-            Step::Expect {
-                target: Locator::Text {
-                    text: crate::truncate_str(&quoted, super::scenario::MAX_TEXT).to_string(),
-                },
-                state: Shown::Visible,
-                text: String::new(),
-                says: crate::truncate_str(&asserts, MAX_TEXT).to_string(),
-            },
-        ],
-        film: false,
-    })
-    .ok()
-    .map(|(s, _)| s)
-}
-
-/// The first text in quotes in `s`.
-fn quoted(s: &str) -> Option<String> {
-    for q in ['"', '\'', '`'] {
-        let mut parts = s.split(q);
-        parts.next();
-        if let Some(t) = parts.next().filter(|t| !t.trim().is_empty()) {
-            if s.matches(q).count() >= 2 {
-                return Some(t.trim().to_string());
-            }
-        }
-    }
-    None
 }

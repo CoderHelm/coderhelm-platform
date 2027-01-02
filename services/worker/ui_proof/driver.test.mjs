@@ -5,7 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import zlib from 'node:zlib';
-import { readyPort, hitsIn, scrub, bareUrl, zipTexts, maskCss, joinPath, parts, reservedEmail, timeline, onVideo, chapterFile, STILL_MS, CHAPTER_MS, siteOf, needsHost, sessionValues, keepsTrace } from './driver.mjs';
+import { readyPort, hitsIn, scrub, bareUrl, zipTexts, maskCss, joinPath, parts, reservedEmail, timeline, onVideo, chapterFile, STILL_MS, CHAPTER_MS, unreachedHost, missingWords, UNANSWERED_MS, changedAt, noFilm, MIN_FILM_MS, sessionValues, keepsTrace, heldBy } from './driver.mjs';
 
 const patterns = {
   email: String.raw`[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}`,
@@ -107,15 +107,56 @@ test('chapters are named after the checks, and nothing in a name breaks the file
   assert.ok(f.includes('START=1500\nEND=4000\ntitle=Total \\= $42\\; \\#1\n'));
 });
 
-test('only the page itself and the app\'s own hosts can make a check impossible', () => {
+test('a host the sandbox never got an answer from is told from what the page asked of it, whatever the page does with it', () => {
   const side = 'pr-7.preview.fernway.example';
-  assert.equal(siteOf('api.fernway.example:8443'), 'fernway.example');
-  assert.equal(siteOf('shop.fernway.co.uk'), 'fernway.co.uk');
-  assert.ok(needsHost('api.fernway.example', false, side));
-  assert.ok(needsHost('login.other.example', true, side));
-  assert.ok(!needsHost('cdn.counting.example', false, side));
-  assert.ok(needsHost('localhost:4000', false, 'localhost:5173'));
-  assert.ok(!needsHost('10.0.0.9', false, '10.0.0.8'));
+  const ask = (host, type, code, waited) => unreachedHost({ url: `https://${host}/x?token=1`, type, code, waited }, side);
+  const REFUSED = 'net::ERR_TUNNEL_CONNECTION_FAILED';
+  // Its pictures, an embedded form, a script: each may be what a check looks for.
+  for (const type of ['image', 'document', 'script', 'stylesheet', 'font', 'xhr']) {
+    assert.equal(ask('pictures.example', type, REFUSED), 'pictures.example', type);
+  }
+  assert.equal(ask('forms.example', 'document', 'net::ERR_NAME_NOT_RESOLVED'), 'forms.example');
+  assert.equal(ask('localhost:4000', 'fetch', 'net::ERR_CONNECTION_REFUSED'), 'localhost:4000');
+  // Not answered yet, for a while.
+  assert.equal(ask('pictures.example', 'image', '', UNANSWERED_MS), 'pictures.example');
+  assert.equal(ask('pictures.example', 'image', '', 200), '');
+  // What a page only sends draws nothing; a request the page gave up, or a
+  // refusal by the browser's own rules, says nothing on the host.
+  assert.equal(ask('counting.example', 'ping', REFUSED), '');
+  assert.equal(ask('pictures.example', 'image', 'net::ERR_ABORTED'), '');
+  assert.equal(ask('pictures.example', 'image', 'net::ERR_BLOCKED_BY_ORB'), '');
+  // The app's own host: only the proxy's refusal. A server the change broke
+  // is the change's.
+  assert.equal(ask(side, 'document', REFUSED), side);
+  assert.equal(ask(side, 'fetch', 'net::ERR_CONNECTION_REFUSED'), '');
+  assert.equal(ask(side, 'document', '', 60000), '');
+  // The reason names them.
+  assert.equal(missingWords([]), '');
+  assert.match(missingWords(['pictures.example', 'forms.example']), /asks pictures\.example, forms\.example, which the sandbox couldn't reach; add it/);
+  assert.match(missingWords(['a.example', 'b.example', 'c.example', 'd.example']), /and 1 more/);
+  assert.ok(!missingWords(['localhost:4000']).includes('add it'));
+});
+
+test('a video is kept only when there is something to see in it', () => {
+  assert.equal(noFilm(MIN_FILM_MS, 0), '');
+  assert.match(noFilm(MIN_FILM_MS - 1, 0), /less than 2 seconds/);
+  assert.match(noFilm(8000, 5000), /blank/);
+  assert.match(noFilm(0, 0), /blank/);
+  assert.equal(noFilm(8000, 500), '');
+});
+
+test('a look goes to the first place the two sides differ', () => {
+  const base = [['body', 'x'], ['body>:nth-child(1)', 'title'], ['body>:nth-child(2)', 'card'], ['body>:nth-child(2)>:nth-child(1)', 'price']];
+  const styled = base.map(([p, l]) => [p, p.endsWith('(2)') ? 'card, rounded' : l]);
+  assert.deepEqual(changedAt(styled, base), { head: 'body>:nth-child(2)', base: 'body>:nth-child(2)' });
+  // Added: the base is shown where it would be.
+  const added = [...base, ['body>:nth-child(2)>:nth-child(2)', 'note']];
+  assert.deepEqual(changedAt(added, base), { head: 'body>:nth-child(2)>:nth-child(2)', base: 'body>:nth-child(2)' });
+  // Taken out: the other way round.
+  assert.deepEqual(changedAt(base, added), { head: 'body>:nth-child(2)', base: 'body>:nth-child(2)>:nth-child(2)' });
+  // The same, or only one side to read: the whole page.
+  assert.deepEqual(changedAt(base, base), { head: '', base: '' });
+  assert.deepEqual(changedAt(base, undefined), { head: '', base: '' });
 });
 
 test('a run with a saved sign-in keeps no trace, and its session is hidden like a password', () => {
@@ -133,4 +174,17 @@ test('a run with a saved sign-in keeps no trace, and its session is hidden like 
   assert.ok(!scrub('401 for a1b2c3d4e5f6a7b8c9', values, patterns).includes('a1b2c3'));
   assert.match(hitsIn('token eyJ0.made9up.token1value', values, patterns), /secret/);
   assert.deepEqual(sessionValues(null), []);
+});
+
+test('what a check looks for is real when the code or the page holds it', () => {
+  const sc = { in_code: [true, false] };
+  const see = { do: 'expect', target: { by: 'text', text: 'Total' } };
+  assert.equal(heldBy(sc, 0, see, 0, false), 'code');
+  assert.equal(heldBy(sc, 1, see, 0, false), '', 'nobody has seen it');
+  assert.equal(heldBy({}, 0, see, 0, false), '');
+  assert.equal(heldBy(sc, 1, see, 0, true), 'page');
+  assert.equal(heldBy(sc, 1, see, 2, false), 'page', 'there, and not shown');
+  assert.equal(heldBy(sc, 1, { ...see, text: 'made up' }, 2, false), '');
+  assert.equal(heldBy(sc, 1, { ...see, state: 'hidden' }, 1, false), 'page', 'still there');
+  assert.equal(heldBy(sc, 1, { do: 'expect_url', contains: '/orders/' }, 0, false), '');
 });

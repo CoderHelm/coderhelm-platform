@@ -1091,6 +1091,8 @@ async fn preview(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> P
         return Performed::NotStarted;
     };
     let mut proved = false;
+    // A proof that is its asker's alone was shown: nothing else follows.
+    let mut shown = false;
     if matches!(
         st.stage,
         common::preview::Stage::Ready | common::preview::Stage::Checked
@@ -1135,16 +1137,26 @@ async fn preview(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> P
         let made = super::ui_proof::prove(state, github, p, &st, &pr).await;
         UI_PROVING.store(false, std::sync::atomic::Ordering::SeqCst);
         if let (Some(ui), true) = (made.st, made.fresh) {
-            proved = true;
-            super::description::rebuild_run(
-                state, github, &c.team_id, &c.run_id, &c.owner, &c.repo, c.pr,
-            )
-            .await;
+            use common::ui_proof::decision::{Decision, Description};
+            let follows = Decision::of(&ui);
+            match follows.description() {
+                Description::OwnBlock => {
+                    shown = true;
+                    super::ui_proof::show(state, github, &p, &ui).await;
+                }
+                Description::Rebuilt => {
+                    proved = true;
+                    super::description::rebuild_run(
+                        state, github, &c.team_id, &c.run_id, &c.owner, &c.repo, c.pr,
+                    )
+                    .await;
+                }
+            }
             super::ui_proof::say_kept(state, github, &p, &ui.head).await;
-            let items = common::ui_proof::present::coder_items(&ui);
+            let items = follows.coder();
             if !items.is_empty() {
                 let queued = super::resume::queue_own_review_round(
-                    state, github, &c.team_id, &c.run_id, &ui.head, &items,
+                    state, github, &c.team_id, &c.run_id, &ui.head, items,
                 )
                 .await;
                 info!(run_id = %c.run_id, pr = c.pr, items = items.len(), queued = ?matches!(queued, super::resume::OwnRound::Fixing), "PR watch: the UI proof sent work back to the coder");
@@ -1173,7 +1185,7 @@ async fn preview(state: &WorkerState, github: &GitHubClient, c: &Candidate) -> P
         )
         .await;
     }
-    if moved {
+    if moved || shown {
         Performed::Settled
     } else {
         Performed::NotStarted

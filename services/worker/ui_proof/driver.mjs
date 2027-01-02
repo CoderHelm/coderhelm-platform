@@ -101,21 +101,67 @@ export function scrub(text, held, patterns) {
   return t;
 }
 
-/** The site a host belongs to: its last two names, or three under a
- *  country's own second level (`shop.co.uk`). */
-export function siteOf(host) {
-  const name = String(host || '').toLowerCase().replace(/:\d+$/, '');
-  if (/^[\d.]+$/.test(name) || name.startsWith('[')) return name;
-  const at = name.split('.');
-  const second = at.length > 2 && at[at.length - 1].length === 2 && at[at.length - 2].length <= 3;
-  return at.slice(second ? -3 : -2).join('.');
+/** What a page draws with. A beacon or a report it only sends isn't. */
+const DRAWS = /^(document|script|stylesheet|image|media|font|xhr|fetch)$/;
+/** The browser's network codes for a host it never got an answer from: the
+ *  proxy of a limited network refused it, or nothing answered there. */
+const PROXY = /^net::ERR_(TUNNEL_CONNECTION_FAILED|PROXY_|NO_SUPPORTED_PROXIES|SOCKS_)/;
+const NO_ANSWER = /^net::ERR_(NAME_|CONNECTION_|ADDRESS_|INTERNET_DISCONNECTED|NETWORK_|TIMED_OUT|EMPTY_RESPONSE)/;
+/** How long a request may go unanswered before it counts the same, in ms. */
+export const UNANSWERED_MS = 3000;
+
+/** The host a request shows the sandbox couldn't reach, or ''. `r`: its
+ *  address, what it is for (Playwright's resource type), the browser's
+ *  network code when it failed, or how long it has gone unanswered. The app's
+ *  own host counts only when the proxy refused it: anything else it does may
+ *  be the change's doing. */
+export function unreachedHost(r, sideHost) {
+  if (!DRAWS.test(r.type)) return '';
+  let host = '';
+  try { host = new URL(r.url).host; } catch { return ''; }
+  if (PROXY.test(r.code || '')) return host;
+  return host !== sideHost && (NO_ANSWER.test(r.code || '') || (r.waited || 0) >= UNANSWERED_MS) ? host : '';
 }
 
-/** Whether a request the sandbox couldn't make is one the page under test
- *  can't do without: the page itself, or something on the app's own site.
- *  Another company's script (analytics, a chat) isn't. */
-export function needsHost(host, page, sideHost) {
-  return !!page || siteOf(host) === siteOf(sideHost);
+/** Why a check that didn't pass says nothing about the change, from the
+ *  hosts the sandbox couldn't reach; '' when it reached them all. */
+export function missingWords(hosts) {
+  const all = [...hosts];
+  if (!all.length) return '';
+  const named = `${all.slice(0, 3).join(', ')}${all.length > 3 ? ` and ${all.length - 3} more` : ''}`;
+  const away = all.some((h) => !/^(localhost|127\.|\[::1\])/.test(h));
+  return `the page asks ${named}, which the sandbox couldn't reach${away ? '; add it to the hosts the sandbox may reach' : ''}`;
+}
+
+/** Said of a check that looks for something nobody has seen. */
+export const UNREAL = 'what it looks for is neither in the code nor on the page';
+
+/** Where what check `n` of a scenario looks for was found: 'code', 'page' or
+ *  ''. `there`: the elements the page has for it; `passed`: it was seen. */
+export function heldBy(sc, n, s, there, passed) {
+  if ((sc.in_code || [])[n]) return 'code';
+  if (passed) return 'page';
+  if (s.do !== 'expect') return '';
+  return s.state === 'hidden' || (there > 0 && !s.text) ? 'page' : '';
+}
+
+/** Where two sides of a page differ, as the elements' places in it: the
+ *  first on the pull request that isn't on the base as it is there, and its
+ *  place (or the nearest around it) on the base; an element the pull request
+ *  took out the other way round. '' for a side means its whole page. Each
+ *  side: `[place, what it looks like]` in the page's order. */
+export function changedAt(head, base) {
+  const h = new Map(head || []);
+  const b = new Map(base || []);
+  if (!h.size || !b.size) return { head: '', base: '' };
+  const near = (place, all) => {
+    let p = place;
+    while (p && !all.has(p)) p = p.includes('>') ? p.slice(0, p.lastIndexOf('>')) : '';
+    return p === 'body' ? '' : p;
+  };
+  for (const [p, look] of h) if (p !== 'body' && b.get(p) !== look) return { head: p, base: near(p, b) };
+  for (const p of b.keys()) if (!h.has(p)) return { head: near(p, h), base: p };
+  return { head: '', base: '' };
 }
 
 /** What of a signed in session must never show: the values that read like a
@@ -201,9 +247,20 @@ export function zipTexts(buf) {
 /** Pictures per second of the video. */
 export const FPS = 20;
 /** The longest a still page is held, in ms: what is left of a wait. */
-export const STILL_MS = 1200;
+export const STILL_MS = 1600;
 /** The longest one chapter runs, in ms: a longer one is played faster. */
 export const CHAPTER_MS = 9000;
+
+/** A video shorter than this shows nothing a person can follow. */
+export const MIN_FILM_MS = 2000;
+
+/** Why a video isn't kept, or '': `total` ms long, `blank` of them with
+ *  nothing on the page. */
+export function noFilm(total, blank) {
+  if (blank >= total / 2) return 'the page stayed blank';
+  if (total < MIN_FILM_MS) return 'the page was up for less than 2 seconds';
+  return '';
+}
 
 /** Maps the run's clock to the video's. `times`: when anything changed
  *  (frames, pointer moves, step ends), in ms; `ends`: when each chapter
@@ -469,8 +526,11 @@ async function step(page, s, base, timeout, wrap = (u) => u, hand = QUIET) {
     case 'goto': {
       const url = joinPath(base, s.path);
       if (!url) throw new Error(`\`${s.path}\` isn't a path on the side's own host`);
-      const res = await page.goto(wrap(url), { waitUntil: 'load', timeout });
+      const end = now() + timeout;
+      const res = await page.goto(wrap(url), { waitUntil: 'domcontentloaded', timeout });
       if (res && res.status() >= 400) throw new Error(`the page answered ${res.status()}`);
+      // An image that never comes doesn't keep the page from being read.
+      await page.waitForLoadState('load', { timeout: Math.max(1, end - now()) }).catch(() => {});
       await page.waitForLoadState('networkidle', { timeout: Math.min(3000, timeout) }).catch(() => {});
       return;
     }
@@ -638,12 +698,14 @@ async function startFilm(context, page, viewport, dir) {
   return film;
 }
 
-/** Why a failed step says nothing about the change, or '': the page itself
- *  or the app's own host couldn't be reached from the sandbox, it went to
- *  another site, or it asked to sign in. Then the check couldn't be made;
- *  it didn't fail. */
-async function notTheChange(page, sc, side, blocked, sentTo) {
-  if (blocked.size) return `the page needs ${[...blocked].slice(0, 3).join(', ')}, which the sandbox couldn't reach; add it to the hosts the sandbox may reach`;
+/** Why a failed step says nothing about the change, or '': the page asks
+ *  hosts the sandbox couldn't reach, the app was still building what it
+ *  shows, it went to another site, or it asked to sign in. Then the check
+ *  couldn't be made; it didn't fail. */
+async function notTheChange(page, sc, side, net, sentTo) {
+  const missing = missingWords(net.unreached());
+  if (missing) return missing;
+  if (side.local && net.building()) return 'the app in the sandbox was still building the page';
   try {
     const at = new URL(page.url());
     if (/^https?:$/.test(at.protocol) && at.host !== new URL(side.url).host) return `the page went to ${at.host}, outside the site under test`;
@@ -660,6 +722,28 @@ async function notTheChange(page, sc, side, blocked, sentTo) {
   return '';
 }
 
+/** Follows a page's requests: which hosts never answered, and whether the
+ *  app's own host still owes the page something. */
+function watchNetwork(page, side) {
+  const host = new URL(side.url).host;
+  const open = new Map();
+  const gone = new Set();
+  page.on('request', (r) => open.set(r, now()));
+  page.on('requestfinished', (r) => open.delete(r));
+  page.on('requestfailed', (r) => {
+    open.delete(r);
+    const at = unreachedHost({ url: r.url(), type: r.resourceType(), code: (r.failure() || {}).errorText || '' }, host);
+    if (at) gone.add(at);
+  });
+  const waiting = () => [...open].map(([r, at]) => ({ url: r.url(), type: r.resourceType(), waited: now() - at }));
+  return {
+    unreached: () => new Set([...gone, ...waiting().map((r) => unreachedHost(r, host)).filter(Boolean)]),
+    building: () => waiting().some((r) => {
+      try { return new URL(r.url).host === host && /^(document|script|stylesheet)$/.test(r.type) && r.waited >= UNANSWERED_MS; } catch { return false; }
+    }),
+  };
+}
+
 /** One run of a scenario on one side at one width. */
 async function runOnce(env, sc, side, width, legEnd, rec, dir) {
   const { cfg, held, access } = env;
@@ -671,22 +755,12 @@ async function runOnce(env, sc, side, width, legEnd, rec, dir) {
   const page = await context.newPage();
   const consoleErrors = [];
   const failed = [];
-  const blocked = new Set();
-  // Other companies' hosts it couldn't reach: said beside a failure, never
-  // in its place.
-  const beside = new Set();
+  const net = watchNetwork(page, side);
   const pat = cfg.patterns;
   page.on('console', (m) => { if (m.type() === 'error' && consoleErrors.length < 20) consoleErrors.push(scrub(m.text(), held, pat).slice(0, 300)); });
   page.on('pageerror', (e) => { if (consoleErrors.length < 20) consoleErrors.push(scrub(String(e.message || e), held, pat).slice(0, 300)); });
   page.on('requestfailed', (r) => {
     const why = (r.failure() || {}).errorText || 'failed';
-    if (/ERR_TUNNEL_CONNECTION_FAILED|ERR_PROXY/.test(why) && /^(document|script|xhr|fetch)$/.test(r.resourceType())) {
-      try {
-        const host = new URL(r.url()).host;
-        const page = r.isNavigationRequest() && !r.frame().parentFrame();
-        (needsHost(host, page, new URL(side.url).host) ? blocked : beside).add(host);
-      } catch {}
-    }
     if (failed.length < 20) failed.push(scrub(`${r.method()} ${bareUrl(r.url())}: ${why}`, held, pat));
   });
   page.on('response', (r) => { if (r.status() >= 400 && failed.length < 20) failed.push(scrub(`${r.request().method()} ${bareUrl(r.url())}: ${r.status()}`, held, pat)); });
@@ -701,6 +775,8 @@ async function runOnce(env, sc, side, width, legEnd, rec, dir) {
   let stopped = '';
   // Where opening a page led when that isn't the page that was asked for.
   let sentTo = '';
+  let opened = false;
+  let missing = null;
   const wrap = (u) => withQuery(u, side, access);
   for (let i = 0; i < sc.steps.length; i++) {
     const s = sc.steps[i];
@@ -721,8 +797,10 @@ async function runOnce(env, sc, side, width, legEnd, rec, dir) {
     let err = '';
     try {
       // A goto adds the query secret to its own address only.
+      if (s.do === 'goto') opened = false;
       await step(page, s, side.url, t, wrap, hand);
       if (s.do === 'goto') {
+        opened = true;
         const at = page.url().split(/[?#]/)[0];
         const end = (u) => new URL(u, side.url).pathname.replace(/\/$/, '');
         sentTo = end(at) === end(s.path) ? '' : at;
@@ -730,10 +808,12 @@ async function runOnce(env, sc, side, width, legEnd, rec, dir) {
     } catch (e) {
       err = scrub(String(e.message || e).split('\n')[0], held, pat).slice(0, 300);
     }
-    const other = err ? await notTheChange(page, sc, side, blocked, sentTo) : '';
-    if (err && !other && beside.size) err += ` (the sandbox couldn't reach ${[...beside].slice(0, 3).join(', ')}, which the page also asks)`;
+    if (err && !missing) missing = [...net.unreached()];
+    let other = err ? scrub(await notTheChange(page, sc, side, net, sentTo), held, pat) : '';
     if (isAssert) {
-      const a = { says: s.says, passed: err ? (other ? null : false) : true, error: other || err, at: now(), end: 0, frame: '', full: '', clip: null };
+      const holds = heldBy(sc, asserts.length, s, err ? await locate(page, s.target || { by: 'text', text: '' }).count().catch(() => 0) : 1, !err);
+      if (err && !other && !holds) other = UNREAL;
+      const a = { says: s.says, held: holds, passed: err ? (other ? null : false) : true, error: other || err, at: now(), end: 0, frame: '', full: '', clip: null };
       const base = `a${asserts.length}-${width}`;
       await maskShadows(page, maskCss(cfg.masks));
       await page.evaluate(() => document.dispatchEvent(new Event('__coderhelm_look'))).catch(() => {});
@@ -742,7 +822,7 @@ async function runOnce(env, sc, side, width, legEnd, rec, dir) {
         a.clip = focusClip(box, viewport[0], viewport[1]);
         if (film) {
           // Long enough to read what was checked and its result.
-          await sleep(left(legEnd, 1100));
+          await sleep(left(legEnd, STILL_MS));
           const ring = s.do === 'expect' && !err && (s.state || 'visible') === 'visible';
           said.push({ i, from, to: now(), check: { passed: a.passed, box: ring ? box : null, at: a.at } });
         }
@@ -773,7 +853,7 @@ async function runOnce(env, sc, side, width, legEnd, rec, dir) {
     try { await context.tracing.stop({ path: join(dir, 'trace.zip') }); kept = 'trace.zip'; } catch {}
   }
   await context.close();
-  return { asserts, consoleErrors, failed, why, trace: kept, film, said, started, ended, typed, secs: (ended - started) / 1000 };
+  return { asserts, opened, unreached: missing || [], consoleErrors, failed, why, trace: kept, film, said, started, ended, typed, secs: (ended - started) / 1000 };
 }
 
 // ── the saved sign-in ─────────────────────────────────────────────────────
@@ -867,6 +947,20 @@ function studio({ w, h, bar }) {
     i.src = `data:image/jpeg;base64,${b64}`;
     await i.decode();
     img = i;
+    // One colour from edge to edge: nothing is on the page.
+    const small = document.createElement('canvas');
+    small.width = 160;
+    small.height = 100;
+    const s = small.getContext('2d', { willReadFrequently: true });
+    s.drawImage(i, 0, 0, 160, 100);
+    const px = s.getImageData(0, 0, 160, 100).data;
+    let lo = 765, hi = 0;
+    for (let k = 0; k < px.length; k += 4) {
+      const v = px[k] + px[k + 1] + px[k + 2];
+      if (v < lo) lo = v;
+      if (v > hi) hi = v;
+    }
+    return hi - lo < 24;
   };
   window.__draw = (d) => {
     const color = COLORS[d.how] || '#2563eb';
@@ -944,15 +1038,22 @@ async function makeVideo(env, run, side, words, dir) {
   const { film, said, asserts, started, ended } = run;
   const [w, h] = env.cfg.desktop;
   if (!env.ffmpeg) return { why: "the video encoder isn't installed" };
-  if (!film.frames.length) return { why: 'the page gave no picture' };
-  const inRun = (t) => Math.max(started, Math.min(ended, t));
+  const page = await env.studio(w, h);
+  const blankIn = (file) => page.evaluate((b) => window.__page(b), readFileSync(file).toString('base64'));
+  // It starts with the first picture that has something on it: the white
+  // before a page opens is no part of it.
+  while (film.frames.length && !env.late() && await blankIn(film.frames[0].file)) film.frames.shift();
+  if (!film.frames.length) return { why: noFilm(0, 0) };
+  const from = Math.max(started, Math.min(ended, film.frames[0].t));
+  const inRun = (t) => Math.max(from, Math.min(ended, t));
   const done = asserts.filter((a) => a.end);
   const map = timeline(
-    [started, ended, ...film.frames.map((f) => inRun(f.t)), ...film.hand.map((p) => p.t), ...said.flatMap((l) => [l.from, l.to]), ...done.map((a) => a.at)],
-    done.map((a) => a.end),
+    [from, ended, ...film.frames.map((f) => inRun(f.t)), ...film.hand.map((p) => inRun(p.t)), ...said.flatMap((l) => [inRun(l.from), inRun(l.to)]), ...done.map((a) => inRun(a.at))],
+    done.map((a) => inRun(a.end)),
   );
   const v = (t) => onVideo(map, t);
   const total = map[map.length - 1][1];
+  if (total < MIN_FILM_MS) return { why: noFilm(total, 0) };
   const ends = done.map((a) => v(a.end));
   if (ends.length) ends[ends.length - 1] = total;
   const mp4 = join(dir, 'video.mp4');
@@ -964,7 +1065,6 @@ async function makeVideo(env, run, side, words, dir) {
   enc.stderr.on('data', (b) => { bad = (bad + b).slice(0, 400); });
   enc.stdin.on('error', () => {});
   const closed = new Promise((ok) => { enc.on('close', ok); enc.on('error', () => ok(-1)); });
-  const page = await env.studio(w, h);
   const shots = film.frames.map((f) => ({ v: v(inRun(f.t)), file: f.file }));
   const hand = film.hand.map((p) => ({ ...p, v: v(p.t) }));
   const lines = said.map((l) => ({ ...l, to: v(l.to), hit: l.check ? v(l.check.at) : 0 }));
@@ -972,15 +1072,18 @@ async function makeVideo(env, run, side, words, dir) {
   let key = '';
   let picture = null;
   let late = false;
+  let blank = false;
+  let blanks = 0;
   for (let n = 0; n <= Math.ceil((total / 1000) * FPS); n++) {
     if (env.late()) { late = true; break; }
     const at = (n * 1000) / FPS;
     let k = Math.max(0, shown);
     while (k + 1 < shots.length && shots[k + 1].v <= at) k++;
     if (k !== shown) {
-      await page.evaluate((b) => window.__page(b), readFileSync(shots[k].file).toString('base64'));
+      blank = await blankIn(shots[k].file);
       shown = k;
     }
+    if (blank) blanks += 1000 / FPS;
     // The pointer, easing to each place it was sent.
     let x = null, y = null, ripple = -1;
     let rest = { x: w * 0.5, y: h * 0.62 };
@@ -1018,8 +1121,10 @@ async function makeVideo(env, run, side, words, dir) {
   else enc.stdin.end();
   const code = await closed;
   rmSync(meta, { force: true });
-  if (late || code !== 0) {
+  const empty = noFilm(total, blanks);
+  if (late || code !== 0 || empty) {
     rmSync(mp4, { force: true });
+    if (empty && !late) return { why: empty };
     return { why: late ? 'the time for the whole proof ran out while it was being made' : `it couldn't be encoded (${bad.split('\n')[0] || 'the encoder stopped'})` };
   }
   done.forEach((a, i) => {
@@ -1027,6 +1132,155 @@ async function makeVideo(env, run, side, words, dir) {
     a.film_at = Math.min(total, v(a.at) + 300) / 1000;
   });
   return { video: 'video.mp4', secs: total / 1000 };
+}
+
+// ── a look at the page ────────────────────────────────────────────────────
+
+/** Opens a page of a side the way `step` does and waits until it is quiet;
+ *  why it says nothing, or ''. */
+async function arrive(env, page, side, path, timeout) {
+  const net = watchNetwork(page, side);
+  try {
+    await step(page, { do: 'goto', path }, side.url, timeout, (u) => withQuery(u, side, env.access));
+  } catch (e) {
+    const why = missingWords(net.unreached()) || String(e.message || e).split('\n')[0];
+    return scrub(`the page didn't open: ${why}`, env.held, env.cfg.patterns).slice(0, 300);
+  }
+  const at = new URL(page.url());
+  const end = (u) => new URL(u, side.url).pathname.replace(/\/$/, '');
+  if (/^https?:$/.test(at.protocol) && at.host !== new URL(side.url).host) return `the page went to ${at.host}, outside the site under test`;
+  if (end(page.url()) !== end(path) && (await page.locator('input[type="password"]').first().isVisible().catch(() => false))) {
+    return 'the page asked to sign in; save a test account in Preview access';
+  }
+  return '';
+}
+
+/** Opens each page once on an app started here, unrecorded and with time to
+ *  spare: a development server builds a page when it is first asked for. What
+ *  didn't open is kept in `env.cold`. */
+async function warm(env, side, paths, session) {
+  const context = await open(env, side, env.cfg.desktop, session);
+  try {
+    for (const path of new Set(paths)) {
+      const url = joinPath(side.url, path);
+      if (!url || env.cold[side.name].has(path) || env.warmed.has(`${side.name} ${path}`)) continue;
+      const page = await context.newPage();
+      const limit = Math.max(1, left(env.end, env.cfg.warm_ms));
+      try {
+        await page.goto(url, { waitUntil: 'domcontentloaded', timeout: limit });
+        await page.waitForLoadState('load', { timeout: Math.min(limit, 15000) }).catch(() => {});
+        await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {});
+        env.warmed.add(`${side.name} ${path}`);
+      } catch {
+        env.cold[side.name].set(path, `\`${path}\` didn't open in ${Math.round(limit / 1000)} seconds in the app started in the sandbox`);
+      }
+      await page.close().catch(() => {});
+    }
+  } finally { await context.close().catch(() => {}); }
+}
+
+/** Runs in the page: every element a person sees, as its place and what it
+ *  looks like. Nothing of it is written out. */
+function placesOf() {
+  const KEEP = ['color', 'backgroundColor', 'backgroundImage', 'border', 'borderRadius', 'padding', 'margin', 'boxShadow', 'display', 'flexDirection', 'gridTemplateColumns', 'gap', 'fontFamily', 'fontSize', 'fontWeight', 'textAlign', 'opacity'];
+  const out = [];
+  const walk = (el, place) => {
+    if (out.length >= 4000 || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|LINK|META)$/.test(el.tagName)) return;
+    const r = el.getBoundingClientRect();
+    const c = getComputedStyle(el);
+    if (c.display === 'none' || c.visibility === 'hidden') return;
+    if (r.width > 0 && r.height > 0) {
+      const text = [...el.childNodes].filter((n) => n.nodeType === 3).map((n) => n.nodeValue.trim()).join(' ').slice(0, 200);
+      out.push([place, [el.tagName, text, el.getAttribute('alt') || '', ...KEEP.map((k) => c[k])].join('|')]);
+    }
+    [...el.children].forEach((k, i) => walk(k, `${place}>:nth-child(${i + 1})`));
+  };
+  walk(document.body, 'body');
+  return out;
+}
+
+/** Films one side of a look: the page opens, then is slowly scrolled to
+ *  `place`, or through the whole of it. */
+async function lookAt(env, side, path, place, sidx) {
+  const { cfg } = env;
+  const dir = join(env.media, `s${sidx}`, side.name);
+  mkdirSync(dir, { recursive: true });
+  const leg = { ran: true, why: '', assertions: [], video: '', film_secs: 0, trace: '', console_errors: [], failed_requests: [], secs: 0 };
+  const context = await open(env, side, cfg.desktop, env.sessions[side.name]);
+  try {
+    const page = await context.newPage();
+    const started = now();
+    const film = await startFilm(context, page, cfg.desktop, join(dir, 'film-raw'));
+    const why = await arrive(env, page, side, path, cfg.budget.step_ms);
+    if (why) { await film.stop(); return { ...leg, ran: false, why }; }
+    await maskShadows(page, maskCss(cfg.masks));
+    await page.evaluate(() => document.dispatchEvent(new Event('__coderhelm_look'))).catch(() => {});
+    await sleep(STILL_MS);
+    const opened = now();
+    const top = await page.evaluate((p) => {
+      const end = Math.max(0, document.documentElement.scrollHeight - innerHeight);
+      const el = p ? document.querySelector(p) : null;
+      if (!el) return end;
+      const r = el.getBoundingClientRect();
+      return Math.max(0, Math.min(end, r.top + scrollY - Math.max(40, (innerHeight - r.height) / 2)));
+    }, place).catch(() => 0);
+    const steps = Math.ceil(Math.min(7000, Math.max(600, top * 3)) / 40);
+    for (let i = 1; i <= steps && top > 0; i++) {
+      await page.evaluate((y) => scrollTo({ top: y, behavior: 'instant' }), (top * i) / steps);
+      await sleep(40);
+    }
+    const there = now();
+    await sleep(STILL_MS);
+    const ended = now();
+    await film.stop();
+    const shot = 'look.png';
+    await page.screenshot({ path: join(dir, shot) });
+    const marks = [{ says: 'The page opens', at: started, end: opened }, { says: 'What changed', at: there, end: ended }];
+    const words = [`Open \`${path}\``, place ? 'Scroll to what changed' : 'Scroll through the page'];
+    const said = [{ i: 0, from: started, to: opened, check: null }, { i: 1, from: opened, to: ended, check: null }];
+    const made = await makeVideo(env, { film, said, asserts: marks, started, ended }, side.name === 'head' ? 'This pull request' : cfg.base_ref || 'Before', words, dir);
+    const rel = (f) => `s${sidx}/${side.name}/${f}`;
+    leg.secs = (ended - started) / 1000;
+    leg.assertions = [{ says: words[1], passed: null, error: '', desktop: rel(shot), desktop_full: '', phone: '', phone_full: '', phone_passed: null, dropped: '', film_from: 0, film_at: 0 }];
+    if (made.video) {
+      leg.video = rel(made.video);
+      leg.film_secs = Math.round(made.secs * 10) / 10;
+    } else leg.why = `no video of it: ${made.why}`;
+    return leg;
+  } catch (e) {
+    return { ...leg, ran: false, why: `the browser couldn't film it (${scrub(String(e.message || e).split('\n')[0], env.held, cfg.patterns).slice(0, 160)})` };
+  } finally {
+    rmSync(join(dir, 'film-raw'), { recursive: true, force: true });
+    await context.close().catch(() => {});
+  }
+}
+
+/** The look at the page a person asked a video of, when nothing on it could
+ *  be checked: both sides opened, compared, and scrolled to where they
+ *  differ. It is no check, and nothing in it passes or fails. */
+async function look(env, known, sidx) {
+  const path = env.cfg.look.page;
+  const out = { criterion: `The look at ${path}`, sides: {} };
+  const seen = {};
+  const sides = env.cfg.sides.filter((side) => {
+    const why = side.url ? env.cold[side.name].get(path) : known[side.name].why || `the ${side.name} couldn't be reached`;
+    if (why) out.sides[side.name] = { ran: false, why, assertions: [] };
+    return !why;
+  });
+  for (const side of sides) {
+    const context = await open(env, side, env.cfg.desktop, env.sessions[side.name]);
+    try {
+      const page = await context.newPage();
+      if (!(await arrive(env, page, side, path, env.cfg.budget.step_ms))) seen[side.name] = await page.evaluate(placesOf);
+    } catch {} finally { await context.close().catch(() => {}); }
+  }
+  const at = changedAt(seen.head, seen.base);
+  for (const side of sides) {
+    out.sides[side.name] = env.late()
+      ? { ran: false, why: 'the time for the whole proof ran out before it', assertions: [] }
+      : await lookAt(env, side, path, at[side.name], sidx);
+  }
+  return out;
 }
 
 /** One scenario on one side: the desktop run with its video and trace,
@@ -1044,12 +1298,14 @@ async function runLeg(env, sc, side, sidx, totalEnd) {
     return { ...leg, ran: false, why: `the browser couldn't run it (${scrub(String(e.message || e).split('\n')[0], env.held, cfg.patterns).slice(0, 200)})` };
   }
   leg.why = d.why;
+  leg.opened = d.opened;
+  leg.unreached = d.unreached.map((h) => scrub(h, env.held, cfg.patterns));
   leg.console_errors = d.consoleErrors;
   leg.failed_requests = d.failed;
   leg.secs = d.secs;
   env.typed.push(...d.typed);
   const rel = (f) => (f ? `s${sidx}/${side.name}/${f}` : '');
-  leg.assertions = d.asserts.map((a) => ({ says: a.says, passed: a.passed, error: a.error || '', desktop: rel(a.frame), desktop_full: rel(a.full), phone: '', phone_full: '', phone_passed: null, dropped: '', film_from: 0, film_at: 0 }));
+  leg.assertions = d.asserts.map((a) => ({ says: a.says, held: a.held || '', passed: a.passed, error: a.error || '', desktop: rel(a.frame), desktop_full: rel(a.full), phone: '', phone_full: '', phone_passed: null, dropped: '', film_from: 0, film_at: 0 }));
   if (d.trace) {
     const size = statSync(join(dir, d.trace)).size;
     if (size > cfg.trace_max) {
@@ -1185,7 +1441,7 @@ async function redact(env, results) {
     if (now() >= end) return { why: 'the OCR ran out of its time before reading it, so it was not kept' };
     try { return { text: await ocr.read(file) }; } catch (e) { return { why: `the OCR couldn't read it (${String(e.message || e).slice(0, 120)})` }; }
   };
-  for (const sc of results.scenarios) {
+  for (const sc of [...results.scenarios, results.look].filter(Boolean)) {
     for (const sideName of ['head', 'base']) {
       const leg = sc.sides[sideName];
       if (!leg || !leg.ran) continue;
@@ -1256,7 +1512,7 @@ export async function main() {
   rmSync(media, { recursive: true, force: true });
   mkdirSync(media, { recursive: true });
   const t0 = now();
-  const env = { cfg, held, access, media, account, sessions: {}, sources: bundle.sources || {}, children: CHILDREN, cut: [], dropped: [], typed: [], ffmpeg: process.env.UI_PROOF_FFMPEG || ffmpegPath() };
+  const env = { cfg, held, access, media, account, sessions: {}, sources: bundle.sources || {}, children: CHILDREN, cut: [], dropped: [], typed: [], cold: { head: new Map(), base: new Map() }, warmed: new Set(), ffmpeg: process.env.UI_PROOF_FFMPEG || ffmpegPath() };
   // Everything ends inside the build's own time, and the scenarios early
   // enough for the redaction to read what they made: nothing unread leaves.
   env.last = t0 + cfg.budget.wall_ms;
@@ -1289,13 +1545,21 @@ export async function main() {
     }
     return env.drawing;
   };
+  const pages = [...cfg.scenarios.flatMap((s) => s.steps.filter((x) => x.do === 'goto').map((x) => x.path)), ...(cfg.look ? [cfg.look.page] : [])];
+  const here = (side) => results.sides[side.name].how === 'local_app';
   for (const side of cfg.sides) {
     if (!side.url || !account) continue;
+    if (here(side)) await warm(env, side, [cfg.sign_in.page], null);
     const why = await signIn(env, side);
     if (why) {
       side.url = '';
       Object.assign(results.sides[side.name], { how: 'none', why });
     }
+  }
+  // What an app started here builds on the first visit is neither filmed nor
+  // counted: the time for the scenarios starts after it.
+  for (const side of cfg.sides) {
+    if (side.url && here(side)) await warm(env, side, pages, env.sessions[side.name]);
   }
   const totalEnd = Math.min(now() + cfg.budget.total_ms, env.end);
   let totalCut = false;
@@ -1308,6 +1572,11 @@ export async function main() {
         entry.sides[side.name] = { ran: false, why: known.why || `the ${side.name} couldn't be reached`, assertions: [] };
         continue;
       }
+      const cold = env.cold[side.name].get(sc.steps[0].path);
+      if (cold) {
+        entry.sides[side.name] = { ran: false, why: cold, assertions: [] };
+        continue;
+      }
       if (now() >= totalEnd) {
         if (!totalCut) env.cut.push(`the ${Math.round(cfg.budget.total_ms / 60000)} minute budget for every scenario ran out; what came after wasn't run`);
         totalCut = true;
@@ -1318,6 +1587,8 @@ export async function main() {
     }
     results.scenarios.push(entry);
   }
+  const checked = results.scenarios.some((s) => ((s.sides.head || {}).assertions || []).some((a) => a.passed !== null));
+  if (cfg.look && !checked) results.look = await look(env, results.sides, cfg.scenarios.length);
   await env.browser.close();
   await redact(env, results);
   results.secs = (now() - t0) / 1000;
