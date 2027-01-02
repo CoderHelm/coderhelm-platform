@@ -747,7 +747,8 @@ fn what_is_private_is_masked_in_a_look(shop: &Shop, films: Option<&Made>) {
         let film = shop.reads(&made.media.join(&leg.video));
         let shot = shop.reads(&made.media.join(&leg.assertions[0].desktop));
         assert!(film.contains("Your profile"), "{film}");
-        assert!(shot.contains("A line of the page"), "{shot}");
+        // The OCR may read "A line" as one word.
+        assert!(shot.contains("line of the page"), "{shot}");
         for text in [film, shot] {
             for private in ["jane", "shopmail", "KELP", "4821"] {
                 assert!(!text.contains(private), "{private}: {text}");
