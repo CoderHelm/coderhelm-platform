@@ -335,6 +335,10 @@ async fn one_look_while(
 ) {
     use crate::replay_local;
     use std::sync::{Arc, Mutex};
+    // A process makes one proof at a time and leaves the others to their next
+    // look, so the looks here take turns.
+    static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _turn = TURN.lock().await;
     let aws = crate::fake_aws::start().await;
     let world = Arc::new(Mutex::new(Github {
         body: EDITED.into(),
@@ -489,7 +493,12 @@ fn the_setting_is_read_again_once_the_proof_is_there() {
     crate::replay_local::deep(|| async {
         let (st, world, sent, given) = one_look_while("cart-turned-off", false, Some("off")).await;
         assert!(st.off && st.criteria.is_empty(), "{st:#?}");
-        assert!(sent.is_empty(), "{sent:?}");
+        // No round for the coder. That the pull request may be ready now is
+        // asked, as nothing waits for a proof any more.
+        assert!(
+            sent.iter().all(|m| m.contains("\"type\":\"mark_ready\"")),
+            "{sent:?}"
+        );
         assert!(!world.lock().unwrap().body.contains("Failed:"));
         assert_eq!(st.made, 1);
         assert_eq!(given["take"], common::ui_proof::media::take(st.made));
