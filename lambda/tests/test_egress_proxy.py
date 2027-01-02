@@ -88,19 +88,48 @@ class PlaywrightMirrorTests(unittest.TestCase):
 class ProxyTests(unittest.TestCase):
     """A blocked host gets 403 without any connection being made."""
 
-    def test_blocked_host_is_refused(self):
-        egress.Handler.allow = ["allowed.example"]
+    def ask(self, request, allow):
+        egress.Handler.allow = allow
         srv = egress.Server(("127.0.0.1", 0), egress.Handler)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
-            port = srv.server_address[1]
-            with socket.create_connection(("127.0.0.1", port), timeout=5) as c:
-                c.sendall(b"CONNECT exfil.example:443 HTTP/1.1\r\nHost: exfil.example\r\n\r\n")
-                reply = c.recv(1024)
-            self.assertTrue(reply.startswith(b"HTTP/1.1 403"), reply)
+            with socket.create_connection(srv.server_address, timeout=5) as c:
+                c.sendall(request)
+                reply = b""
+                while chunk := c.recv(1024):
+                    reply += chunk
+            return reply
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_blocked_host_is_refused(self):
+        for line in (b"CONNECT exfil.example:443", b"GET http://exfil.example/x"):
+            reply = self.ask(line + b" HTTP/1.1\r\nHost: exfil.example\r\n\r\n", ["allowed.example"])
+            self.assertTrue(reply.startswith(b"HTTP/1.1 403"), reply)
+            self.assertIn(b"\r\nX-CoderHelm-Egress: blocked\r\n", reply)
+
+    def test_only_the_proxys_own_answers_are_marked(self):
+        # Nothing listens on the port: the proxy's own 502.
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            free = s.getsockname()[1]
+        reply = self.ask(b"GET http://127.0.0.1:%d/x HTTP/1.1\r\n\r\n" % free, ["127.0.0.1"])
+        self.assertTrue(reply.startswith(b"HTTP/1.1 502"), reply)
+        self.assertIn(b"\r\nX-CoderHelm-Egress: unreachable\r\n", reply)
+        # A site's own 403 and 502 pass through as they are.
+        for status in (b"403 Forbidden", b"502 Bad Gateway"):
+            with socket.create_server(("127.0.0.1", 0)) as site:
+                def serve():
+                    conn, _ = site.accept()
+                    with conn:
+                        conn.recv(1024)
+                        conn.sendall(b"HTTP/1.1 " + status + b"\r\nContent-Length: 0\r\n\r\n")
+                threading.Thread(target=serve, daemon=True).start()
+                line = b"GET http://127.0.0.1:%d/x HTTP/1.1\r\n\r\n" % site.getsockname()[1]
+                reply = self.ask(line, ["127.0.0.1"])
+            self.assertTrue(reply.startswith(b"HTTP/1.1 " + status), reply)
+            self.assertNotIn(b"X-CoderHelm", reply)
 
 
 if __name__ == "__main__":

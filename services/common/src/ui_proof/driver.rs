@@ -85,6 +85,8 @@ pub struct Config {
     pub warm_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub look: Option<Look>,
+    /// What this proof's media names start with ([`media::take`]).
+    pub take: String,
     pub part_chars: usize,
     /// The base branch, for the driver's own lines ("on `main`").
     pub base_ref: String,
@@ -113,6 +115,7 @@ impl Config {
             ready_ms: READY_MS,
             warm_ms: WARM_MS,
             look: None,
+            take: media::take(1),
             part_chars: PART_CHARS,
             base_ref: String::new(),
         }
@@ -180,6 +183,8 @@ fn leg_of(v: &Value) -> Leg {
         skipped: v["skipped"].as_bool().unwrap_or(false),
         opened: v["opened"].as_bool().unwrap_or(false),
         unreached: strings(&v["unreached"]),
+        waiting: strings(&v["waiting"]),
+        broke: serde_json::from_value(v["broke"].clone()).unwrap_or_default(),
         why: crate::truncate_str(&s("why"), 300).to_string(),
         assertions: v["assertions"]
             .as_array()
@@ -206,6 +211,7 @@ fn leg_of(v: &Value) -> Leg {
             .collect(),
         video: s("video"),
         film_secs: v["film_secs"].as_f64().unwrap_or(0.0) as f32,
+        no_video: crate::truncate_str(&s("no_video"), 300).to_string(),
         gif: s("gif"),
         trace: s("trace"),
         console_errors: strings(&v["console_errors"]),
@@ -370,7 +376,11 @@ pub(super) fn only_kept<'a>(
                 see(&mut a.phone_full);
             }
             see(&mut leg.trace);
+            let filmed = !leg.video.is_empty();
             see(&mut leg.video);
+            if filmed && leg.video.is_empty() {
+                leg.no_video = "its file couldn't be kept".into();
+            }
             see(&mut leg.gif);
             if leg.video.is_empty() {
                 leg.film_secs = 0.0;

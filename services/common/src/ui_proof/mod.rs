@@ -55,6 +55,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod code;
 pub mod decision;
 pub mod driver;
 pub mod expo;
@@ -66,7 +67,7 @@ pub mod screens;
 pub mod verdict;
 
 pub use decision::Decision;
-pub use verdict::{Failure, Held, Verdict};
+pub use verdict::{Broke, Failure, Held, Other, Verdict};
 
 #[cfg(test)]
 mod browser;
@@ -195,7 +196,8 @@ pub const PACKAGES: &[&str] = &["tesseract.js@7.0.0", "@tesseract.js-data/eng@1.
 /// Installed too when a scenario is filmed.
 pub const ENCODER: &str = "@ffmpeg-installer/ffmpeg@1.1.0";
 
-/// The reading's version: a state of an older one is made again.
+/// The reading's version. A result of an older one stands, read by the rules
+/// of this one; only a failure is made again ([`State::doubted`]).
 pub const READER: u32 = 3;
 
 // ── where each side runs ─────────────────────────────────────────────────
@@ -324,6 +326,10 @@ pub struct Leg {
     pub opened: bool,
     /// The hosts the page asks that the sandbox couldn't reach.
     pub unreached: Vec<String>,
+    /// What the app's own server had not answered when a check missed.
+    pub waiting: Vec<String>,
+    /// What it answered with an error of its own.
+    pub broke: Vec<Broke>,
     /// Why it didn't run, or was cut, one line.
     pub why: String,
     pub assertions: Vec<Assertion>,
@@ -331,6 +337,8 @@ pub struct Leg {
     pub video: String,
     /// The video's length in seconds.
     pub film_secs: f32,
+    /// Why there is no video of a run that was to be filmed, one line.
+    pub no_video: String,
     /// The GIF of a simulator's deciding moment; "" when there is none.
     pub gif: String,
     /// The Playwright trace (zip).
@@ -548,6 +556,10 @@ pub struct State {
     /// The day the media are deleted (`2027-01-21`); "" when none was kept.
     pub kept_until: String,
     pub reader: u32,
+    /// An older reading said it failed and didn't keep what shows it was the
+    /// change's doing ([`Failure`]), or could run nothing: it is made
+    /// again where the repository's setting makes proofs.
+    pub doubted: bool,
 }
 
 impl State {
@@ -557,6 +569,11 @@ impl State {
 
     pub fn from_json(s: &str) -> Option<State> {
         let mut st: State = serde_json::from_str(s).ok()?;
+        // One that could run nothing at all is no result to keep either.
+        let nothing_ran =
+            st.screen && st.criteria.is_empty() && !st.why.is_empty() && !st.on_simulator();
+        st.doubted |= st.reader < READER
+            && (nothing_ran || st.criteria.0.iter().any(|c| c.head.failed().is_some()));
         for c in &mut st.criteria.0 {
             verdict::only_proven(&mut c.head);
             verdict::only_proven(&mut c.base);
@@ -670,11 +687,7 @@ impl State {
     /// that made nothing (off, a limit) or never finished: those say nothing
     /// on the app.
     pub fn settled_on_simulator(&self, head: &str) -> bool {
-        self.head == head
-            && self.reader >= expo::READER
-            && !self.off
-            && !self.recording
-            && self.limit.is_empty()
+        self.head == head && !self.doubted && !self.off && !self.recording && self.limit.is_empty()
     }
 
     /// Every criterion passes on the head.
@@ -715,10 +728,13 @@ impl State {
             }
         }
         if let Some(l) = self.look.as_ref().filter(|l| !l.filmed()) {
-            let why = [&l.head.why, &l.base.why]
-                .into_iter()
-                .find(|w| !w.is_empty())
-                .cloned()
+            let (head, base) = (&l.head, &l.base);
+            let first = |of: [&String; 2]| of.into_iter().find(|w| !w.is_empty()).cloned();
+            let why = first([&head.why, &base.why])
+                .or_else(|| {
+                    first([&head.no_video, &base.no_video])
+                        .map(|w| format!("there is no video of it: {w}"))
+                })
                 .unwrap_or_else(|| "no video of it was kept".into());
             out.push((format!("A look at `{}`", l.page), why));
         }
@@ -740,11 +756,12 @@ impl State {
         }
     }
 
-    /// The proof is settled for `head`: a reading of this version made it,
-    /// or is making it now (started less than [`RECORDING_SECS`] ago).
+    /// The proof is settled for `head`: it was made, whatever reading made it
+    /// unless that one's failure is in doubt, or is being made now (started
+    /// less than [`RECORDING_SECS`] ago).
     pub fn settled(&self, head: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
         self.head == head
-            && self.reader >= READER
+            && !self.doubted
             && !(self.recording && self.cut_off(now))
             && !(self.required
                 && !self.limit.is_empty()
@@ -773,7 +790,7 @@ impl State {
 
 /// Whether the UI proof of `head` is still to be made: the head's preview
 /// reading is settled (`preview_settled`), and the proof kept (`stored`) is
-/// of another head or an older reading. A change that touches no page is
+/// of another head, or an older reading's failure. A change that touches no page is
 /// settled too: a repository that requires the proof is told so on its
 /// check. A simulator's proof stands whatever this reading's version is: a
 /// browser makes none in its place. `asked`: a person asked for a video of
@@ -1174,7 +1191,7 @@ pub fn still_good(before: &State, head: &str, asked: bool, screens: &str, video:
     !(asked && before.head == head)
         && !screens.is_empty()
         && before.screens == screens
-        && before.reader >= READER
+        && !before.doubted
         && !before.recording
         && (before.video || !video)
         && before.criteria.0.iter().any(|c| c.head.ran)

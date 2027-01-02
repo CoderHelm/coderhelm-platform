@@ -13,6 +13,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use super::code::On;
+pub use super::code::{Code, Elsewhere, Search};
 use super::{MAX_FILMS, MAX_SCENARIOS, MAX_STEPS, MIN_STEPS};
 use crate::e2e_proof::{Criterion, MapLine};
 
@@ -336,10 +338,12 @@ pub struct Scenario {
     /// One of the flows that prove the change: filmed on both sides.
     #[serde(default)]
     pub film: bool,
-    /// For each check, in order: what it looks for is in the code or the
-    /// change ([`ground`]).
+    /// For each check, in order: what it looks for is in the head's code,
+    /// and in the base's ([`ground`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub in_code: Vec<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub in_base: Vec<bool>,
 }
 
 impl Scenario {
@@ -434,100 +438,52 @@ Rules:\n\
 - The criteria and what the plan asserts are written for people: they say what to check, not what the page reads. Look for a text only when the code or the change shows the page prints it.\n\
 - If a criterion can't be shown in a browser, or nothing a person reads or clicks would tell (a color, a spacing, a rounded corner), leave it out and say why in `skipped`.";
 
-/// The code a scenario's names come from, already cut to size.
-pub struct Code<'a> {
-    /// The changed screens' whole files on the head, path and text.
-    pub screens: &'a [(String, String)],
-    pub diff: &'a str,
-}
-
-/// The names of clicked and typed in elements that the code given to the
-/// writer doesn't hold, each with its criterion's number: guessed, or put
-/// together at run time.
+/// The names of clicked and typed in elements that the head's code doesn't
+/// hold, each with its criterion's number: guessed, or put together at run
+/// time.
 pub fn unfounded(written: &[Written], code: &Code<'_>) -> Vec<(usize, String)> {
-    let plain = |t: &str| {
-        t.to_lowercase()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    let mut all = plain(code.diff);
-    for (_, t) in code.screens {
-        all.push_str(&plain(t));
-    }
+    let held = code.on(On::Head);
     let mut out: Vec<(usize, String)> = Vec::new();
     for (i, w) in written.iter().enumerate() {
         let Written::Ok(s) = w else { continue };
-        for st in &s.steps {
-            let t = match st {
-                Step::Click { target }
-                | Step::Check { target }
-                | Step::Fill { target, .. }
-                | Step::Select { target, .. } => target.text(),
-                _ => continue,
-            };
-            let said = (i + 1, t.to_string());
-            if !t.trim().is_empty() && !all.contains(&plain(t)) && !out.contains(&said) {
-                out.push(said);
+        for st in s.steps.iter().filter(|st| !st.is_assertion()) {
+            for t in super::code::texts(st) {
+                let said = (i + 1, t.to_string());
+                if !t.trim().is_empty() && !held(t) && !out.contains(&said) {
+                    out.push(said);
+                }
             }
         }
     }
     out
 }
 
-/// The words of `t` as code and page both hold them: markup, punctuation and
-/// what is put in at run time (a number) left out.
-fn bare(t: &str) -> String {
-    let mut out = String::from(" ");
-    for w in t
-        .to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty() && !w.contains(|c: char| c.is_numeric()))
-    {
-        out.push_str(w);
-        out.push(' ');
-    }
-    out
-}
-
-/// Marks, for each check, whether the code or the change holds every name
-/// and text it looks for. One that they don't may look for something that
-/// was never there, and its miss proves nothing ([`super::Failure`]).
+/// Marks, for each check and each side, whether that side's code holds every
+/// name and text it looks for. One that it doesn't may look for something
+/// that was never there, and its miss proves nothing ([`super::Failure`]).
 pub fn ground<'a>(scenarios: impl IntoIterator<Item = &'a mut Scenario>, code: &Code<'_>) {
-    let mut all = code.diff.to_string();
-    for (_, t) in code.screens {
-        all.push('\n');
-        all.push_str(t);
-    }
-    for mark in ["&apos;", "&#39;", "&rsquo;", "&quot;", "&amp;", "&nbsp;"] {
-        all = all.replace(mark, " ");
-    }
-    let held = bare(&all);
-    let holds = |t: &str| match bare(t) {
-        // Nothing but numbers and signs: as it is written.
-        b if b.trim().is_empty() => all.contains(t.trim()),
-        b => held.contains(&b),
-    };
+    let (head, base) = (code.on(On::Head), code.on(On::Base));
     for s in scenarios {
-        s.in_code = s
-            .steps
-            .iter()
-            .filter_map(|st| match st {
-                Step::Expect { target, text, .. } => Some(vec![target.text(), text.as_str()]),
-                Step::ExpectUrl { contains, .. } => Some(vec![contains.as_str()]),
-                _ => None,
-            })
-            .map(|looked| {
-                let mut named = looked.iter().filter(|t| !t.trim().is_empty()).peekable();
-                named.peek().is_some() && named.all(|t| holds(t))
-            })
-            .collect();
+        let marks = |holds: &dyn Fn(&str) -> bool| {
+            s.steps
+                .iter()
+                .filter(|st| st.is_assertion())
+                .map(|st| {
+                    let looked = super::code::texts(st);
+                    let mut named = looked.iter().filter(|t| !t.trim().is_empty()).peekable();
+                    named.peek().is_some() && named.all(|t| holds(t))
+                })
+                .collect::<Vec<bool>>()
+        };
+        let (on_head, on_base) = (marks(&head), marks(&base));
+        s.in_code = on_head;
+        s.in_base = on_base;
     }
 }
 
 /// Takes out the scenarios that look for the criterion's or the plan's own
 /// prose on the page: a text of [`PROSE_WORDS`] or more that they hold, not
-/// in quotes, and the code doesn't. It describes the change; no page prints
+/// in quotes, and the head's code doesn't. It describes the change; no page prints
 /// it, so the check could only fail.
 pub fn without_prose(
     written: Vec<Written>,
@@ -541,10 +497,7 @@ pub fn without_prose(
             .collect::<Vec<_>>()
             .join(" ")
     };
-    let mut held = plain(code.diff);
-    for (_, t) in code.screens {
-        held.push_str(&plain(t));
-    }
+    let held = code.on(On::Head);
     let quoted = |prose: &str, t: &str| {
         ['"', '\'', '`', '\u{201c}', '\u{2018}']
             .iter()
@@ -568,7 +521,7 @@ pub fn without_prose(
                     t.split(' ').count() >= PROSE_WORDS
                         && prose.contains(&t)
                         && !quoted(&prose, &t)
-                        && !held.contains(&t)
+                        && !held(&t)
                 })
             });
             if described {
@@ -778,6 +731,7 @@ pub(super) fn read_of(
                 steps,
                 film: s["film"].as_bool().unwrap_or(false),
                 in_code: Vec::new(),
+                in_base: Vec::new(),
             })
         });
         out[i] = Some(match made {

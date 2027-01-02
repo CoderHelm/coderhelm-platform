@@ -12469,6 +12469,13 @@
             ],
             "type": "string"
           },
+          "no_video": {
+            "description": "Why there is no video of a run that was to be filmed; empty when there\nis one, or none was wanted.",
+            "examples": [
+              ""
+            ],
+            "type": "string"
+          },
           "ran": {
             "description": "The scenario ran on this side.",
             "examples": [
@@ -12520,6 +12527,7 @@
           "assertions",
           "video",
           "film_secs",
+          "no_video",
           "gif",
           "trace",
           "console_errors",

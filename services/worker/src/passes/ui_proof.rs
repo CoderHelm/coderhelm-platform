@@ -426,6 +426,8 @@ pub(super) async fn end(
 /// How a repository's proofs are set.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Setting {
+    /// Its proofs are made by themselves, of either kind.
+    pub on: bool,
     /// A merge waits for the proof: required, and its kind of proof is on.
     pub required: bool,
     /// Its proofs run on a simulator.
@@ -483,8 +485,10 @@ fn setting_of(rows: &[HashMap<String, aws_sdk_dynamodb::types::AttributeValue>])
                 .is_some_and(|sk| sk.starts_with(&common::preview_access::sk("")))
         })
         .find_map(common::preview_access::PreviewAccess::from_item);
+    let on = simulator || access.as_ref().is_some_and(|a| a.proof_on());
     Setting {
-        required: access.is_some_and(|a| a.ui_proof_required && (simulator || a.proof_on())),
+        on,
+        required: on && access.is_some_and(|a| a.ui_proof_required),
         simulator,
     }
 }
@@ -882,6 +886,133 @@ async fn screens_code(
     out
 }
 
+/// The repository at one commit, read only when a text a scenario looks for
+/// isn't near the change, and then once.
+pub(super) struct Rest<'a> {
+    github: &'a GitHubClient,
+    at: (&'a str, &'a str, &'a str),
+    touched: &'a std::collections::HashSet<String>,
+    read: Option<Option<crate::clients::repo_snapshot::RepoSnapshot>>,
+}
+
+impl<'a> Rest<'a> {
+    /// `touched`: the files the change touches.
+    pub(super) fn of(
+        github: &'a GitHubClient,
+        at: (&'a str, &'a str, &'a str),
+        touched: &'a std::collections::HashSet<String>,
+    ) -> Self {
+        Rest {
+            github,
+            at,
+            touched,
+            read: None,
+        }
+    }
+
+    /// Where the rest of the repository holds what `code` doesn't. One that
+    /// can't be read holds nothing: what isn't known to be real never makes
+    /// a check fail.
+    pub(super) async fn search(
+        &mut self,
+        code: &scenario::Code<'_>,
+        written: &[Written],
+    ) -> scenario::Elsewhere {
+        let wanted = code.missing(written);
+        if wanted.is_empty() {
+            return Default::default();
+        }
+        if self.read.is_none() {
+            let (owner, repo, sha) = self.at;
+            let got = match self.github.download_tarball(owner, repo, sha).await {
+                Ok(b) => crate::clients::repo_snapshot::RepoSnapshot::from_tarball(&b),
+                Err(e) => Err(e),
+            };
+            self.read = Some(
+                got.map_err(|e| warn!(owner, repo, error = %e, "UI proof: the repository couldn't be searched"))
+                    .ok(),
+            );
+        }
+        let mut search = scenario::Search::new(wanted, self.touched);
+        if let Some(Some(all)) = &self.read {
+            all.visit(&mut |path, text| {
+                if let Some(t) = text {
+                    search.file(path, t);
+                }
+            })
+            .await;
+        }
+        search.found()
+    }
+}
+
+/// A result kept where the setting is off now: as it is, read by this
+/// version, and nothing follows from it.
+fn stands(k: &State) -> State {
+    State {
+        reader: ui::READER,
+        doubted: false,
+        required: false,
+        alone: true,
+        ..k.clone()
+    }
+}
+
+/// `st` under the setting as it is once the proof is made, which takes
+/// minutes: turned on, or required, since, what it found counts as any other
+/// proof's; turned off, nothing is left of it. Pure.
+pub(super) fn as_set_now(
+    st: State,
+    setting: Option<&common::preview_access::PreviewAccess>,
+    ask: Option<&ui::Ask>,
+) -> State {
+    if ui::allowed(setting, ask).is_none() {
+        return turned_off(st);
+    }
+    State {
+        required: setting.is_some_and(|a| a.ui_proof_required && a.proof_on()),
+        alone: ui::alone(setting, ask),
+        ..st
+    }
+}
+
+/// What is left of a proof whose setting was turned off while it was made.
+pub(super) fn turned_off(st: State) -> State {
+    State {
+        off: true,
+        required: false,
+        why: "UI proof was turned off while it was being made".into(),
+        criteria: Default::default(),
+        scenarios: Vec::new(),
+        look: None,
+        cut: Vec::new(),
+        dropped: Vec::new(),
+        ..st
+    }
+}
+
+/// Reads the setting again and puts `st` under it. One that can't be read,
+/// asked three times, is taken as it was when the proof started.
+async fn under_the_setting(
+    state: &WorkerState,
+    team_id: &str,
+    repo: &str,
+    ask: Option<&ui::Ask>,
+    st: State,
+) -> State {
+    for wait in [0, 1, 3] {
+        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+        if let Ok(a) = super::preview::load_setting(state, team_id, repo).await {
+            return as_set_now(st, a.as_ref(), ask);
+        }
+    }
+    warn!(
+        team_id,
+        repo, "UI proof: its setting couldn't be read again"
+    );
+    st
+}
+
 /// Keeps the media of a head in the install's bucket; the names kept.
 async fn keep_media(
     _go: &ui::Allowed,
@@ -1220,6 +1351,20 @@ async fn prove_wanted(
         ..Default::default()
     };
     let Some(go) = ui::allowed(setting, ask) else {
+        // What was made for this head stays, read by this version's rules:
+        // one a person asked for, and one from before it was turned off.
+        // Nothing follows from it, and nothing is made in its place.
+        if let Some(k) = kept
+            .as_ref()
+            .filter(|k| k.head == head && !k.off && !k.recording)
+            .filter(|k| k.finished(&head) || !k.asked_by.is_empty())
+        {
+            let st = stands(k);
+            if st != *k {
+                save(state, &p, &mark, &st, false).await;
+            }
+            return Made::nothing(Some(st));
+        }
         // Off spends nothing: no model, no sandbox, no storage, no request
         // to GitHub. It is kept for this head, so the watch doesn't ask
         // again; turning it on takes effect with the next push.
@@ -1420,6 +1565,13 @@ async fn prove_wanted(
         }
         May::Busy => return Made::nothing(kept),
     }
+    // From here on minutes go by: what comes of it is decided under the
+    // setting as it is at the end.
+    let (to, name, read_at, stood) = (&p, repo_full.as_str(), mark.as_str(), kept.as_ref());
+    let finish = |st: State| async move {
+        let st = under_the_setting(state, to.team_id, name, ask, st).await;
+        end(state, github, to, read_at, stood, st).await
+    };
     let url = run_url(state, p.run_id);
     say_it_starts(github, &p, kept.as_ref(), &st, &url).await;
     let diff: String = changed
@@ -1430,10 +1582,16 @@ async fn prove_wanted(
         .map(|(path, _, patch)| format!("--- {path}\n{patch}\n"))
         .collect();
     let screens = screens_code(github, (p.owner, p.repo, &head), &reach.visible).await;
-    let code = scenario::Code {
+    let before = screens_code(github, (p.owner, p.repo, &base_sha), &reach.visible).await;
+    let mut code = scenario::Code {
         screens: &screens,
+        before: &before,
         diff: common::truncate_str(&diff, MAX_DIFF),
+        patches: &diff,
+        ..Default::default()
     };
+    let touched = changed.iter().map(|(path, _, _)| path.clone()).collect();
+    let mut rest = Rest::of(github, (p.owner, p.repo, &head), &touched);
     let signed_in = sign_in.is_some() && account.is_some();
     let prompt = scenario::prompt(&criteria, &map, &routes, signed_in, &code);
     let mut usage = crate::models::TokenUsage::default();
@@ -1462,7 +1620,9 @@ async fn prove_wanted(
     }
     // A name the code doesn't hold is asked about once: a guessed button
     // would read as a broken page.
-    let guessed = scenario::unfounded(&scenario::read(&answer, &criteria).0, &code);
+    let first = scenario::read(&answer, &criteria).0;
+    code.elsewhere = rest.search(&code, &first).await;
+    let guessed = scenario::unfounded(&first, &code);
     if !guessed.is_empty() {
         let again = format!("{prompt}{}", scenario::rewrite(&guessed));
         let again = write_scenarios(
@@ -1480,6 +1640,10 @@ async fn prove_wanted(
     }
     st.tokens = usage.total_tokens();
     let (written, cuts) = scenario::read(&answer, &criteria);
+    if !guessed.is_empty() {
+        code.elsewhere = rest.search(&code, &written).await;
+    }
+    drop(rest);
     let written = scenario::without_prose(written, &criteria, &map, &code);
     st.cut.extend(cuts);
     let mut scenarios = Vec::new();
@@ -1610,13 +1774,13 @@ async fn prove_wanted(
             ..Default::default()
         };
         st.criteria = drv::proofs(&[], &drv::Results::default(), &none);
-        return end(state, github, &p, &mark, kept.as_ref(), st).await;
+        return finish(st).await;
     }
     if state.config.sandbox_bucket_name.is_empty() || state.config.sandbox_project_name.is_empty() {
         st.why = "this install has no sandbox to run a browser in".into();
         st.criteria =
             drv::proofs(&[], &drv::Results::default(), &none).not_run(&scenarios, &st.why);
-        return end(state, github, &p, &mark, kept.as_ref(), st).await;
+        return finish(st).await;
     }
     let (kind, secret) = match &access {
         Some((a, s)) if a.kind != common::preview_access::Kind::None && !s.is_empty() => {
@@ -1627,6 +1791,7 @@ async fn prove_wanted(
     let hidden = hidden_fields(state, p.team_id).await;
     let mut cfg = Config::new(scenarios.clone(), sides, &hidden, kind);
     cfg.base_ref = base_ref.clone();
+    cfg.take = ui::media::take(st.made);
     cfg.look = look.map(|page| drv::Look { page });
     cfg.sign_in = sign_in.filter(|_| account.is_some());
     let sandbox = crate::clients::sandbox::SandboxClient::new(
@@ -1675,7 +1840,7 @@ async fn prove_wanted(
         Ok(b) => b,
         Err(e) => {
             st.why = format!("the driver couldn't be packed ({e})");
-            return end(state, github, &p, &mark, kept.as_ref(), st).await;
+            return finish(st).await;
         }
     };
     let key = format!("{}-ui-proof-{}", p.run_id, head.get(..12).unwrap_or(&head));
@@ -1724,7 +1889,7 @@ async fn prove_wanted(
                 ),
             };
             st.criteria = drv::proofs(&[], &drv::Results::default(), &none);
-            return end(state, github, &p, &mark, kept.as_ref(), st).await;
+            return finish(st).await;
         }
         Err(e) => {
             st.why = format!(
@@ -1732,7 +1897,7 @@ async fn prove_wanted(
                 hide(&e.to_string())
             );
             st.criteria = drv::proofs(&[], &drv::Results::default(), &none);
-            return end(state, github, &p, &mark, kept.as_ref(), st).await;
+            return finish(st).await;
         }
     };
     let results: serde_json::Value = out
@@ -1810,7 +1975,7 @@ async fn prove_wanted(
         ),
     )
     .await;
-    end(state, github, &p, &mark, kept.as_ref(), st).await
+    finish(st).await
 }
 
 /// The driver run in the sandbox.
@@ -2123,6 +2288,135 @@ mod tests {
         // Turned on, the same look goes on to the head's CI instead.
         let (st, _, _) = one_look(row(Some("screenshots"))).await;
         assert!(st.is_none(), "on is not written down as off");
+    }
+
+    /// What one look does with a proof already `kept` where the setting is
+    /// off: what it gives back, and the calls it made.
+    async fn off_with(kept: State) -> (State, Vec<String>) {
+        let (url, calls) = recorder(serde_json::json!({})).await;
+        let state = super::fake_aws_state::state(&url);
+        let gh = GitHubClient::new("1", "test-key", 0, &reqwest::Client::new()).unwrap();
+        let p = super::super::preview::Pr {
+            team_id: "TEAM#1",
+            run_id: "run-1",
+            owner: "fernway",
+            repo: "shop",
+            number: 7,
+        };
+        let pv = PreviewState {
+            head: "abc1234def56".into(),
+            stage: common::preview::Stage::Checked,
+            ..Default::default()
+        };
+        let kept = Kept {
+            proof: State::from_json(&kept.to_json()),
+            ..Default::default()
+        };
+        let made = prove_wanted(&state, &gh, p, &pv, &serde_json::json!({}), kept).await;
+        assert!(!made.fresh, "nothing was made");
+        let calls = calls.lock().unwrap().clone();
+        (made.st.unwrap(), calls)
+    }
+
+    /// A proof a person asked for stays when the repository has UI proof off,
+    /// and so does one made before it was turned off: read by this version's
+    /// rules, never replaced by "off" and never made again.
+    #[tokio::test]
+    async fn off_keeps_what_was_made_before() {
+        let missed: ui::CriterionProof = serde_json::from_value(serde_json::json!({
+            "criterion": "The cart shows one total line",
+            "head": {"ran": true, "assertions": [{"says": "The total shows", "passed": false}]},
+        }))
+        .unwrap();
+        for (who, by, reader) in [
+            (
+                "asked for, by an older reading",
+                "ana@fernway.example",
+                ui::READER - 1,
+            ),
+            ("asked for", "ana@fernway.example", ui::READER),
+            ("the repository's own", "", ui::READER),
+        ] {
+            let before = State {
+                head: "abc1234def56".into(),
+                screen: true,
+                asked_by: by.into(),
+                criteria: vec![missed.clone()].into(),
+                made: 1,
+                reader,
+                ..Default::default()
+            };
+            let (st, calls) = off_with(before).await;
+            assert!(!st.off && st.criteria.len() == 1, "{who}: {st:?}");
+            assert_eq!((st.made, st.required), (1, false), "{who}");
+            assert_eq!(st.rows_to_show()[0].verdict, "unverified", "{who}");
+            assert!(
+                !calls.iter().any(|c| c.contains("s3") || c.contains("POST")),
+                "{calls:?}"
+            );
+            // And it is settled: the next look has nothing to do with it.
+            assert!(
+                !ui::due(&st.to_json(), "abc1234def56", true, false, false),
+                "{who}"
+            );
+        }
+        // One of another head says nothing of this one.
+        let (st, _) = off_with(State {
+            head: "0000000".into(),
+            reader: ui::READER,
+            ..Default::default()
+        })
+        .await;
+        assert!(st.off);
+    }
+
+    /// The setting is read again when the proof is there, minutes later.
+    #[test]
+    fn what_was_found_is_decided_under_the_setting_as_it_is_then() {
+        use common::preview_access::PreviewAccess;
+        let set = |level: &str, required: bool| {
+            PreviewAccess::from_item(
+                &[
+                    (
+                        "repo",
+                        aws_sdk_dynamodb::types::AttributeValue::S("fernway/shop".into()),
+                    ),
+                    (
+                        "kind",
+                        aws_sdk_dynamodb::types::AttributeValue::S("none".into()),
+                    ),
+                    (
+                        "ui_proof",
+                        aws_sdk_dynamodb::types::AttributeValue::S(level.into()),
+                    ),
+                    (
+                        "ui_proof_required",
+                        aws_sdk_dynamodb::types::AttributeValue::Bool(required),
+                    ),
+                ]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+            )
+        };
+        let (off, on, held) = (set("off", true), set("video", false), set("video", true));
+        let made = State {
+            head: "abc".into(),
+            screen: true,
+            required: true,
+            reader: ui::READER,
+            ..Default::default()
+        };
+        let ask = ui::Ask::default();
+        // Turned off meanwhile: nothing is left of it, unless it was asked for.
+        let st = as_set_now(made.clone(), off.as_ref(), None);
+        assert!(st.off && !st.required);
+        let st = as_set_now(made.clone(), off.as_ref(), Some(&ask));
+        assert!(!st.off && st.alone && !st.required);
+        // Turned on meanwhile, and no longer required.
+        let st = as_set_now(made.clone(), on.as_ref(), Some(&ask));
+        assert!(!st.off && !st.alone && !st.required);
+        assert!(as_set_now(State::default(), held.as_ref(), None).required);
     }
 
     const DENIED: &str =

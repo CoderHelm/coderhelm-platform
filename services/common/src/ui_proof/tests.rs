@@ -110,6 +110,7 @@ fn the_criteria_map_gives_the_criteria_and_the_prompt_names_each_with_its_page()
     let code = scenario::Code {
         screens: &[("src/Cart.tsx".into(), "<h1>Your cart</h1>".into())],
         diff: "+ <p>Total</p>",
+        ..Default::default()
     };
     let p = scenario::prompt(&c, &map, &["/cart".into()], true, &code);
     assert!(p.contains("<screen file=\"src/Cart.tsx\">") && p.contains("Your cart"));
@@ -246,7 +247,10 @@ fn a_scenario_that_looks_for_the_plans_prose_is_taken_out() {
         ]}]})
     };
     let after = |text: &str, diff: &str| {
-        let code = scenario::Code { screens: &[], diff };
+        let code = scenario::Code {
+            patches: diff,
+            ..Default::default()
+        };
         let (w, _) = scenario::read(&looks_for(text), &c);
         scenario::without_prose(w, &c, &map, &code).remove(0)
     };
@@ -254,6 +258,11 @@ fn a_scenario_that_looks_for_the_plans_prose_is_taken_out() {
     assert!(
         matches!(after(prose, "+ <section>"), Written::No(w) if w.contains("the plan's own words"))
     );
+    // Nor is it on the page because the change took it out.
+    assert!(matches!(
+        after(prose, "- <p>Solid card with the set radius</p>"),
+        Written::No(_)
+    ));
     // What the code prints, what the plan quotes and a short name stay.
     assert!(matches!(
         after(prose, "+ <p>Solid card with the set radius</p>"),
@@ -291,10 +300,7 @@ fn a_criterion_never_shows_its_checkbox() {
         page: Some("/cart".into()),
         visible: true,
     }];
-    let code = scenario::Code {
-        screens: &[],
-        diff: "",
-    };
+    let code = scenario::Code::default();
     assert!(scenario::prompt(&c, &[], &[], false, &code).contains("1. One total line"));
     let v = json!({"scenarios": [{"criterion": 1, "steps": [
         {"do": "goto", "path": "/cart"},
@@ -540,6 +546,7 @@ fn budgets_cut_steps_scenarios_and_name_what_they_cut() {
         steps,
         film: false,
         in_code: Vec::new(),
+        in_base: Vec::new(),
     })
     .unwrap();
     assert_eq!(s.steps.len(), MAX_STEPS);
@@ -873,11 +880,6 @@ fn it_runs_once_per_head_after_the_preview_settles_on_a_visible_change() {
     // Asked for a video: made even for a head that is settled, not twice at
     // once.
     assert!(super::due(&done.to_json(), "abc", true, true, false));
-    let old = State {
-        reader: 0,
-        ..done.clone()
-    };
-    assert!(due(&old.to_json(), "abc", true));
     // One being recorded is left alone, until it must have been cut off.
     let at = |mins: i64| State {
         recording: true,
@@ -894,25 +896,55 @@ fn a_simulators_proof_from_before_the_update_still_stands() {
     let app = State {
         head: "abc".into(),
         screen: true,
-        reader: expo::READER,
+        reader: READER - 1,
         head_side: Side {
             how: How::Simulator,
             ..Default::default()
         },
         ..Default::default()
     };
-    assert!(app.reader < READER, "made by the reading before");
     assert!(!due(&app.to_json(), "abc", true, false, false));
     assert!(due(&app.to_json(), "def", true, false, false));
-    // A browser's of that reading is made again.
-    let web = State {
-        head_side: Side {
-            how: How::Preview,
+}
+
+/// An update makes no pull request's proof again by itself, except one that
+/// was said to fail without what shows it.
+#[test]
+fn an_older_readings_result_stands_unless_it_was_a_failure() {
+    let kept = |passed: Option<bool>| {
+        let mut head = missed();
+        head.opened = false;
+        head.assertions[0].held = Held::Nowhere;
+        head.assertions[0].passed = passed;
+        State {
+            head: "abc".into(),
+            screen: true,
+            screens: "f1".into(),
+            criteria: vec![CriterionProof {
+                criterion: "One total".into(),
+                head,
+                ..Default::default()
+            }]
+            .into(),
+            reader: READER - 1,
             ..Default::default()
-        },
-        ..app
+        }
+        .to_json()
     };
-    assert!(due(&web.to_json(), "abc", true, false, false));
+    for passed in [Some(true), None] {
+        let json = kept(passed);
+        assert!(!due(&json, "abc", true, false, false), "{passed:?}");
+        let st = State::from_json(&json).unwrap();
+        assert!(still_good(&st, "def", false, "f1", false));
+    }
+    let failed = State::from_json(&kept(Some(false))).unwrap();
+    assert!(failed.doubted && Decision::of(&failed).coder().is_empty());
+    // Written back in between, it is still to be made again.
+    let again = failed.to_json();
+    assert!(due(&again, "abc", true, false, false));
+    let again = State::from_json(&again).unwrap();
+    assert!(!still_good(&again, "def", false, "f1", false));
+    assert!(!again.settled_on_simulator("abc"));
 }
 
 fn waits(red: &[&str], unfinished: &[&str]) -> Waits {
@@ -1448,7 +1480,8 @@ fn a_check_written_again_says_what_the_run_keeps() {
 fn a_repository_on_a_simulator_has_no_browsers_proof_due_whatever_is_kept() {
     let old = State {
         head: "abc".into(),
-        reader: expo::READER,
+        screen: true,
+        reader: READER - 1,
         why: "no Expo access token is saved for the repository".into(),
         ..Default::default()
     };
@@ -1497,7 +1530,7 @@ fn a_name_the_code_doesnt_hold_is_asked_about_once_and_one_flow_is_filmed() {
         let screens = vec![("src/Checkout.tsx".to_string(), text.to_string())];
         let code = scenario::Code {
             screens: &screens,
-            diff: "",
+            ..Default::default()
         };
         scenario::unfounded(&written, &code)
     };
@@ -1505,6 +1538,22 @@ fn a_name_the_code_doesnt_hold_is_asked_about_once_and_one_flow_is_filmed() {
     let g = code("Email Password <button>Buy now</button>");
     assert_eq!(g, vec![(2, "Place order".to_string())]);
     assert!(scenario::rewrite(&g).contains("criterion 2: \"Place order\""));
+    // A button the change took out is asked about; one another file holds isn't.
+    let gone = scenario::Code {
+        patches: " Email Password\n-<button>Place order</button>\n",
+        ..Default::default()
+    };
+    assert_eq!(scenario::unfounded(&written, &gone), g);
+    let missing = gone.missing(&written);
+    assert!(missing.contains(&"Place order".to_string()), "{missing:?}");
+    let changed = Default::default();
+    let mut search = scenario::Search::new(missing, &changed);
+    search.file("locales/en.json", r#"{"pay": "Place order"}"#);
+    let found = scenario::Code {
+        elsewhere: search.found(),
+        ..gone
+    };
+    assert!(scenario::unfounded(&written, &found).is_empty());
     let filmed = |w: &[Written]| {
         w.iter()
             .filter(|w| matches!(w, Written::Ok(s) if s.film))
@@ -1598,11 +1647,30 @@ fn a_failure_needs_a_page_that_opened_every_host_and_something_real_to_look_for(
     closed.opened = false;
     let mut away = missed();
     away.unreached = vec!["pictures.fernway.example".into()];
+    let mut building = missed();
+    building.waiting = vec!["GET /api/cart".into()];
+    let broke = |other| {
+        let mut leg = missed();
+        leg.broke = vec![Broke {
+            asked: "GET /api/cart".into(),
+            status: 502,
+            other,
+        }];
+        leg
+    };
+    // The change's own doing: the same request went well without it.
+    assert!(matches!(
+        of(broke(Other::Fine)).verdict(),
+        Verdict::Fails(_)
+    ));
     let mut unreal = missed();
     unreal.assertions[0].held = Held::Nowhere;
     for (leg, says) in [
         (closed, "wasn't seen to open"),
         (away, "pictures.fernway.example"),
+        (building, "still building"),
+        (broke(Other::Same), "502 to `GET /api/cart` on both sides"),
+        (broke(Other::Unknown), "nothing shows whether"),
         (unreal, "neither in the code nor on the page"),
     ] {
         let c = of(leg);
@@ -1640,14 +1708,17 @@ fn a_failure_needs_a_page_that_opened_every_host_and_something_real_to_look_for(
 
 #[test]
 fn a_check_is_grounded_when_the_code_holds_what_it_looks_for() {
+    let screens = [(
+        "src/Cart.tsx".to_string(),
+        "<h1>Your cart</h1><p>Total {money(sum)}</p><p>You can&apos;t pay yet</p>".to_string(),
+    )];
     let code = scenario::Code {
-        screens: &[(
-            "src/Cart.tsx".into(),
-            "<h1>Your cart</h1><p>Total {money(sum)}</p><p>You can&apos;t pay yet</p>".into(),
-        )],
-        diff: "+ navigate(`/orders/${id}`)\n- <b>Delivery is free</b>",
+        screens: &screens,
+        before: &screens,
+        patches: "+ navigate(`/orders/${id}`)\n- <b>Delivery is free</b>",
+        ..Default::default()
     };
-    let held = |step: Value| {
+    let sides = |step: Value| {
         let mut s = vec![scenario::Scenario {
             criterion: "One".into(),
             page: "/cart".into(),
@@ -1659,21 +1730,33 @@ fn a_check_is_grounded_when_the_code_holds_what_it_looks_for() {
             ],
             film: false,
             in_code: vec![],
+            in_base: vec![],
         }];
         scenario::ground(&mut s, &code);
-        assert_eq!(s[0].in_code.len(), 1, "one for each check");
-        s[0].in_code[0]
+        assert_eq!(
+            (s[0].in_code.len(), s[0].in_base.len()),
+            (1, 1),
+            "one for each check"
+        );
+        (s[0].in_code[0], s[0].in_base[0])
     };
+    let held = |step: Value| sides(step).0;
     let text =
         |t: &str| held(json!({"do": "expect", "target": {"by": "text", "text": t}, "says": "x"}));
-    for t in [
-        "Your cart",
-        "Total $42.00",
-        "You can't pay yet",
-        "Delivery is free",
-    ] {
+    for t in ["Your cart", "Total $42.00", "You can't pay yet"] {
         assert!(text(t), "{t}");
     }
+    // What the change took out is on the base alone, what it added on the head.
+    assert_eq!(
+        sides(
+            json!({"do": "expect", "target": {"by": "text", "text": "Delivery is free"}, "says": "x"})
+        ),
+        (false, true)
+    );
+    assert_eq!(
+        sides(json!({"do": "expect_url", "contains": "/orders/", "says": "x"})),
+        (true, false)
+    );
     for t in ["a solid card with the set radius", "Your carts", "$42.00"] {
         assert!(!text(t), "{t}");
     }
@@ -1691,4 +1774,71 @@ fn a_check_is_grounded_when_the_code_holds_what_it_looks_for() {
     assert!(!held(
         json!({"do": "expect", "target": {"by": "text", "text": "Total"}, "text": "sold out", "says": "x"})
     ));
+}
+
+/// The driver makes a look only when no criterion has a verdict, and the look
+/// is shown only then: both decide by the same cases (`driver.test.mjs` reads
+/// them too).
+#[test]
+fn the_driver_and_the_decision_agree_on_what_has_a_verdict() {
+    let cases: Value = serde_json::from_str(include_str!(
+        "../../../worker/ui_proof/fixture/verdicts.json"
+    ))
+    .unwrap();
+    for c in cases.as_array().unwrap() {
+        let results = json!({"sides": {}, "scenarios": [{"sides": {"head": c["head"], "base": {"skipped": true}}}]});
+        let mut cfg = config();
+        cfg.scenarios.truncate(1);
+        let (head, base) = driver::read(&results, &cfg).legs.remove(0);
+        let proof = CriterionProof {
+            head,
+            base,
+            ..Default::default()
+        };
+        let has = !matches!(proof.verdict(), Verdict::Unverified(_));
+        assert_eq!(json!(has), c["verdict"], "{}", c["name"]);
+    }
+}
+
+/// A video that isn't there says why, on the pull request too.
+#[test]
+fn a_missing_video_says_why() {
+    let mut st = state(false);
+    let c = st.criteria.0.iter_mut().find(|c| c.filmed()).unwrap();
+    (c.head.film_secs, c.base.film_secs) = (6.0, 0.0);
+    c.base.video.clear();
+    c.base.no_video = "it went the same way there".into();
+    let name = c.head.video.clone();
+    let said = present::block(&st, "https://app.example/r").unwrap();
+    assert!(
+        said.contains("There is no video before the change: it went the same way there."),
+        "{said}"
+    );
+    st.criteria.only_kept(None, &|n| n != name);
+    let c = st.criteria.0.iter().find(|c| !c.base.no_video.is_empty());
+    assert_eq!(c.unwrap().head.no_video, "its file couldn't be kept");
+}
+
+#[test]
+fn a_medium_is_known_by_its_proof_its_scenario_and_its_side() {
+    for ok in [
+        "m2-s0/head/video.mp4",
+        "m12-look/base/look.png",
+        "s0/head/a0-desktop.png",
+    ] {
+        assert!(media::name_ok(ok), "{ok}");
+    }
+    for no in [
+        "m-s0/head/video.mp4",
+        "mx-s0/head/video.mp4",
+        "m2-/head/video.mp4",
+        "m2-s/head/video.mp4",
+        "m2-s0/other/video.mp4",
+        "m2-s0/head/../video.mp4",
+        "m2-s0/head/run.sh",
+    ] {
+        assert!(!media::name_ok(no), "{no}");
+    }
+    // Two proofs of one head never share a name.
+    assert_ne!(media::take(1), media::take(2));
 }

@@ -10,7 +10,8 @@
 // long page with a picture and a form from other hosts, and its delivery note
 // is a rounded card in `new` and `broken`; Place order works only in `new`.
 // Like a development server, they build the cart and the checkout for twelve
-// seconds when each is first asked for. The version comes
+// seconds when each is first asked for. Their other pages (`PAGES`) each have
+// one thing a sandbox or a browser gets in the way of. The version comes
 // from VARIANT, else ./variant.txt. It listens on a free port and prints it
 // the way dev servers do, so the driver reads the port from that line.
 import { createServer } from 'node:http';
@@ -55,6 +56,35 @@ const signIn = (step) => page('Sign in', `<h1>Sign in</h1><form method="post" ac
 ${step === 1 ? '<label for="user">Work email</label><input id="user" name="user" type="text"><button type="submit">Continue</button>'
     : '<label for="pw">Your password</label><input id="pw" name="pw" type="password"><button type="submit">Continue</button>'}</form>`);
 
+// Pages only `old`, `new` and `broken` have. Each text a check looks for is
+// put there by a script, once it has what it asked for.
+const says = (id) => `const say = (t) => { document.querySelector('#${id}').textContent = t; };`;
+const PAGES = {
+  // Nothing missing, nothing slow.
+  '/about': () => page('About', '<h1>About the shop</h1><a href="/guide" id="go">See the guide</a><p id="guide"></p><script>'
+    // A click that asks for the next page's data, built when it is first asked for.
+    + `${says('guide')}document.querySelector('#go').addEventListener('click', (e) => { e.preventDefault(); history.pushState({}, '', '/guide'); fetch('/data/guide.json').then((r) => r.json()).then(() => say('How to brew tea')); });</script>`),
+  '/guide': () => page('The guide', '<h1>The guide</h1>'),
+  // Hosts asked over plain http: a fetch, a picture, a frame.
+  '/stock': () => page('Stock', `<h1>Stock</h1><p id="s"></p><img alt="A shelf" src="http://shelf.fernway.example/a.png"><iframe title="Map" src="http://map.fernway.example/"></iframe><script>${says('s')}fetch('http://stock.fernway.example/today').then(() => say('In stock today'));</script>`),
+  // Its backend isn't there, with or without the change.
+  '/delivery': () => page('Delivery', `<h1>Delivery</h1><p id="s"></p><script>${says('s')}fetch('/api/delivery').then((r) => r.ok && say('Arrives tomorrow'));</script>`),
+  // `broken` breaks what answered before.
+  '/gifts': () => page('Gifts', `<h1>Gifts</h1><p id="s"></p><script>${says('s')}fetch('/api/gifts').then((r) => r.ok && say('Wrapped for free'));</script>`),
+  // A socket and an event stream of other hosts.
+  '/live': () => page('Live', `<h1>Live</h1><p id="s"></p><script>${says('s')}new WebSocket('wss://live.fernway.example/prices').onmessage = () => say('Prices are live'); new EventSource('https://news.fernway.example/').onmessage = () => say('Prices are live');</script>`),
+  // Three ways to be asked who is there: by name on another page, on the very
+  // page that was asked for, and by leaving it after a while.
+  '/welcome': () => page('Welcome', '<h1>Sign in to your account</h1><p hidden>Your address book</p><form><label for="who">Work email</label><input id="who" type="text"><button type="submit">Continue</button></form>'),
+  '/orders': () => page('Your orders', `<h1>Your orders</h1><div id="s"></div><script>const first = { name: 'Teapot, sent on Monday' };setTimeout(() => { document.querySelector('#s').innerHTML = '<label for="pw">Password</label><input id="pw" type="password"><button>Go on</button>'; }, 2500);</script>`),
+  // A page of the shop with passwords of its own, whose button does nothing.
+  '/password': () => page('Your password', `<h1>Change your password</h1><form><label for="now">Current password</label><input id="now" type="password"><label for="next">New password</label><input id="next" type="password" autocomplete="new-password"><button type="button">Save</button></form>${variant === 'saved' ? '<p>Your password is changed</p>' : ''}`),
+  '/returns': () => page('Returns', `<h1>Returns</h1>${'<p>How to send it back</p>'.repeat(60)}<script>setTimeout(() => { location.href = '/welcome'; }, 3000);</script>`),
+  // What is private: in the text, in a field, in a part that comes later and
+  // has a style of its own, and a secret in a marked block.
+  '/profile': () => page('Profile', `<h1>Your profile</h1><p>Written to jane.doe@shopmail.io</p><label for="f">Contact</label><input id="f" value="jane.doe@shopmail.io"><p data-private>${process.env.SHOP_SECRET || 'KELP4821MOSS'}</p>${'<p>A line of the page</p>'.repeat(50)}<div id="late"></div><script>setTimeout(() => { document.querySelector('#late').attachShadow({ mode: 'open' }).innerHTML = '<p data-private>KELP4821MOSS</p>'; }, 2500);</script>`),
+};
+
 const built = new Map();
 const server = createServer(async (req, res) => {
   const path = new URL(req.url, 'http://x').pathname;
@@ -62,6 +92,18 @@ const server = createServer(async (req, res) => {
     if (!built.has(path)) built.set(path, new Promise((ok) => setTimeout(ok, 12000)));
     await built.get(path);
   }
+  if (FULL && path === '/data/guide.json') {
+    if (!built.has(path)) built.set(path, new Promise((ok) => setTimeout(ok, 14000)));
+    await built.get(path);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    return res.end('{}');
+  }
+  if (FULL && path.startsWith('/api/')) {
+    const code = path === '/api/delivery' ? 502 : path === '/api/gifts' && variant === 'broken' ? 500 : 200;
+    res.writeHead(code, { 'content-type': 'application/json' });
+    return res.end('{}');
+  }
+  if (FULL && path === '/account') { res.writeHead(302, { location: '/welcome' }); return res.end(); }
   const cookie = req.headers.cookie || '';
   const send = (code, html, headers = {}) => {
     const who = variant === 'members' && cookie.includes('in=yes') ? '<p>Signed in as tester@shopmail.io</p>' : '';
@@ -84,6 +126,7 @@ const server = createServer(async (req, res) => {
   if (variant === 'busy' && path.startsWith('/orders/') && !req.url.includes('ready')) {
     return send(200, page('Placing your order', `<style>i{display:block;width:60px;height:60px;border:8px solid #ddd;border-top-color:#0b5;border-radius:50%;animation:t 1s linear infinite}@keyframes t{to{transform:rotate(1turn)}}</style><h1>Placing your order</h1><i></i><script>setTimeout(()=>{location.href='/orders/1001?ready'},7000)</script>`));
   }
+  if (FULL && PAGES[path]) return send(200, PAGES[path]());
   if (path === '/' || path === '/cart') return send(200, cart());
   if (path === '/checkout') return send(200, checkout());
   if (path.startsWith('/orders/')) return send(200, page('Order placed', '<h1>Order placed</h1><p>Thank you. Your order number is 1001.</p>'));

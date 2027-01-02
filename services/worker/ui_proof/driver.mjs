@@ -33,7 +33,7 @@
 
 import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync, readdirSync, rmSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
-import { join, dirname } from 'node:path';
+import { join, dirname, relative } from 'node:path';
 import { createRequire } from 'node:module';
 import zlib from 'node:zlib';
 
@@ -102,25 +102,126 @@ export function scrub(text, held, patterns) {
 }
 
 /** What a page draws with. A beacon or a report it only sends isn't. */
-const DRAWS = /^(document|script|stylesheet|image|media|font|xhr|fetch)$/;
+const DRAWS = /^(document|script|stylesheet|image|media|font|xhr|fetch|eventsource|websocket)$/;
+/** What the sandbox's proxy puts on an answer that is its own refusal and no
+ *  site's (`egress_proxy.py`). */
+const REFUSAL = 'x-coderhelm-egress';
 /** The browser's network codes for a host it never got an answer from: the
  *  proxy of a limited network refused it, or nothing answered there. */
 const PROXY = /^net::ERR_(TUNNEL_CONNECTION_FAILED|PROXY_|NO_SUPPORTED_PROXIES|SOCKS_)/;
 const NO_ANSWER = /^net::ERR_(NAME_|CONNECTION_|ADDRESS_|INTERNET_DISCONNECTED|NETWORK_|TIMED_OUT|EMPTY_RESPONSE)/;
 /** How long a request may go unanswered before it counts the same, in ms. */
 export const UNANSWERED_MS = 3000;
+/** What the browser says of the proxy's refusal when it hides the answer
+ *  from the page: one it may not read, or may not draw. */
+const HIDDEN = /^net::ERR_(FAILED|BLOCKED_BY_ORB)$/;
 
 /** The host a request shows the sandbox couldn't reach, or ''. `r`: its
  *  address, what it is for (Playwright's resource type), the browser's
- *  network code when it failed, or how long it has gone unanswered. The app's
- *  own host counts only when the proxy refused it: anything else it does may
- *  be the change's doing. */
+ *  network code when it failed, or how long it has gone unanswered;
+ *  `refused`: the answer is the proxy's own; `proxied`: a plain http request
+ *  that went through the proxy, whose refusal looks like a site's answer. The
+ *  app's own host counts only when the proxy refused it: anything else it
+ *  does may be the change's doing. */
 export function unreachedHost(r, sideHost) {
   if (!DRAWS.test(r.type)) return '';
   let host = '';
   try { host = new URL(r.url).host; } catch { return ''; }
-  if (PROXY.test(r.code || '')) return host;
-  return host !== sideHost && (NO_ANSWER.test(r.code || '') || (r.waited || 0) >= UNANSWERED_MS) ? host : '';
+  const code = (/net::ERR_[A-Z_]+/.exec(r.code || '') || [''])[0];
+  if (r.refused || PROXY.test(code)) return host;
+  if (host === sideHost) return '';
+  return NO_ANSWER.test(code) || (r.waited || 0) >= UNANSWERED_MS || (r.proxied && HIDDEN.test(code)) ? host : '';
+}
+
+/** A request as it is compared and named: `GET /api/carts/:id`. What is made
+ *  up at run time (an id, a number) is left out of its path. */
+export function askedOf(method, url) {
+  let path = '';
+  try { path = new URL(url).pathname; } catch { return ''; }
+  const parts = path.split('/').map((s) => (/^(\d+|[0-9a-f]{8}-[0-9a-f-]{27}|(?=.*\d)[0-9a-z_-]{16,})$/i.test(s) ? ':id' : s));
+  return `${method} ${parts.join('/')}`.slice(0, 160);
+}
+
+/** Tells each error of a side's own server by what the other side's answered
+ *  to the same request at the same step: `same` (an error too), `fine`, or
+ *  `unknown`. `answers`: `step request` and its status. */
+export function compareBroke(broke, answers) {
+  return broke.map((b) => {
+    const there = answers ? answers.get(`${b.step} ${b.asked}`) : undefined;
+    return { ...b, other: there === undefined ? 'unknown' : there >= 500 ? 'same' : 'fine' };
+  });
+}
+
+/** Why a check that missed proves nothing about the change, or '': the same
+ *  evidence as `common::ui_proof::Failure::of` asks for, in its order. */
+export function unproven(leg, a) {
+  if (!leg.opened) return "the page wasn't seen to open";
+  if ((leg.unreached || []).length) return missingWords(leg.unreached);
+  if ((leg.waiting || []).length) return `the app had not answered \`${leg.waiting[0]}\` yet, so it was still building the page`;
+  const b = (leg.broke || []).find((x) => x.other !== 'fine');
+  if (b) return `the app's own server answered ${b.status} to \`${b.asked}\`${b.other === 'same' ? " on both sides, so the change isn't what broke it" : ', and nothing shows whether it did so before the change'}`;
+  return a.held ? '' : UNREAL;
+}
+
+/** Whether a criterion has a verdict from its run on the pull request: it
+ *  failed with its evidence, or every check passed. The same as
+ *  `common::ui_proof`'s, held together by fixture/verdicts.json. */
+export function hasVerdict(leg) {
+  const all = (leg && leg.ran && leg.assertions) || [];
+  const missed = all.find((a) => a.passed === false);
+  if (missed) return !unproven(leg, missed);
+  return all.length > 0 && all.every((a) => a.passed === true);
+}
+
+const SIGN_IN_PATH = /(^|[/_-])(sign-?in|log-?[io]n|auth|oauth2?|sso)([/_-]|$)/i;
+
+/** A button that says it signs in, one that could be anything's, and one of
+ *  another way in ("Continue with ..."). Any other says what it does, and
+ *  that is no sign-in: "Place order", "Create account", "Save". */
+const SIGNS_IN = /\b(sign|log)[ -]?(in|on)\b|\blogin\b/i;
+const ANYTHING = /^\W*(continue|next|go( on)?|submit|enter|ok(ay)?|proceed|unlock|confirm)?\W*$/i;
+const OTHER_WAY = /\b(continue|sign ?in|log ?in) (with|using)\b/i;
+const ASIDE = /\b(show|hide|forgot|forgotten|reset|cancel|back|close|dismiss|help)\b/i;
+
+/** What the fields on a page say it is: 'sign_in'; 'app', a page of the app
+ *  with a password of its own (it makes an account, changes a password, asks
+ *  for more); 'own_act', its button does something else; 'unsure'; or 'none'.
+ *  `seen`: what [`fieldsShown`] read. */
+export function formKind(seen) {
+  const titled = SIGNS_IN.test(seen.title) || SIGNS_IN.test(seen.heading);
+  const kinds = seen.groups.filter((g) => g.passwords || g.names).map((g) => {
+    if (g.fresh || g.passwords > 1 || g.others) return 'app';
+    const says = g.says.filter((t) => !ASIDE.test(t));
+    if (says.some((t) => SIGNS_IN.test(t))) return 'sign_in';
+    // What a button in another language does isn't known.
+    const does = says.some((t) => !ANYTHING.test(t) && !OTHER_WAY.test(t));
+    if (does && (!seen.lang || /^en\b/i.test(seen.lang))) return 'own_act';
+    if (titled || says.some((t) => OTHER_WAY.test(t))) return 'sign_in';
+    return g.passwords ? 'unsure' : 'none';
+  });
+  // A sign-in beside the page's own form is an offer, unless the page is
+  // named after it.
+  if (kinds.includes('app') && !titled) return 'app';
+  for (const k of ['sign_in', 'unsure', 'app', 'own_act']) if (kinds.includes(k)) return k;
+  return titled && seen.ways ? 'sign_in' : 'none';
+}
+
+/** Whether a page asks to sign in: 'yes', 'unsure' or 'no'. The one rule for
+ *  a scenario and for a look: unsure, a scenario's check couldn't be made and
+ *  a look isn't kept. `asked`: the path that was to open; `at`: where the page
+ *  is; `sent`: opening it led somewhere else, and it is still there; `status`:
+ *  what the page itself was answered with; `form`: [`formKind`]; `settled`:
+ *  an earlier check of the same scenario passed at this very place; `own`: the
+ *  scenario signs in by itself. */
+export function asksToSignIn({ asked, at, sent = false, status = 0, form = 'none', settled = false, own = false }) {
+  if (settled) return 'no';
+  const auth = at !== asked && SIGN_IN_PATH.test(at);
+  if (own && !sent && !auth) return 'no';
+  if (status === 401 || status === 403 || auth) return 'yes';
+  // A sign-in page that was asked for is the page under test.
+  if (!sent && at === asked && SIGN_IN_PATH.test(asked)) return 'no';
+  if (form === 'own_act') return sent ? 'unsure' : 'no';
+  return form === 'sign_in' ? 'yes' : form === 'unsure' ? 'unsure' : 'no';
 }
 
 /** Why a check that didn't pass says nothing about the change, from the
@@ -136,11 +237,13 @@ export function missingWords(hosts) {
 /** Said of a check that looks for something nobody has seen. */
 export const UNREAL = 'what it looks for is neither in the code nor on the page';
 
-/** Where what check `n` of a scenario looks for was found: 'code', 'page' or
- *  ''. `there`: the elements the page has for it; `passed`: it was seen. */
-export function heldBy(sc, n, s, there, passed) {
-  if ((sc.in_code || [])[n]) return 'code';
-  if (passed) return 'page';
+/** Where what check `n` of a scenario looks for was found: 'code' (the code
+ *  of the side it ran on), 'page' or ''. `there`: the elements the page has
+ *  for it; `passed`: it was seen; `head`: for the base, the checks' results
+ *  on the pull request, where what was seen is real. */
+export function heldBy(sc, n, s, there, passed, head = null) {
+  if (((head ? sc.in_base : sc.in_code) || [])[n]) return 'code';
+  if (passed || (head && head[n] && head[n].passed === true)) return 'page';
   if (s.do !== 'expect') return '';
   return s.state === 'hidden' || (there > 0 && !s.text) ? 'page' : '';
 }
@@ -396,23 +499,29 @@ function markPrivate({ email, phone, reserved }) {
   walk(document);
 }
 
-/** Puts the mask style into every open shadow root too, where the page's
- *  own style doesn't reach. */
-async function maskShadows(page, css) {
-  await page.evaluate((c) => {
-    const walk = (root) => {
-      for (const el of root.querySelectorAll('*')) {
-        if (el.shadowRoot && !el.shadowRoot.getElementById('__coderhelm_mask')) {
-          const st = document.createElement('style');
-          st.id = '__coderhelm_mask';
-          st.textContent = c;
-          el.shadowRoot.appendChild(st);
-          walk(el.shadowRoot);
-        }
+/** Runs in the page: puts the mask style into every open shadow root too,
+ *  where the page's own style doesn't reach, and has the fields looked at
+ *  again. */
+function maskIn(css) {
+  const walk = (root) => {
+    for (const el of root.querySelectorAll('*')) {
+      if (!el.shadowRoot) continue;
+      if (!el.shadowRoot.getElementById('__coderhelm_mask')) {
+        const st = document.createElement('style');
+        st.id = '__coderhelm_mask';
+        st.textContent = css;
+        el.shadowRoot.appendChild(st);
       }
-    };
-    walk(document);
-  }, css).catch(() => {});
+      walk(el.shadowRoot);
+    }
+  };
+  walk(document);
+  document.dispatchEvent(new Event('__coderhelm_look'));
+}
+
+/** Paints over what is private as the page is now: before every picture. */
+async function hide(page, masks) {
+  await page.evaluate(maskIn, maskCss(masks)).catch(() => {});
 }
 
 /** A side in a person's words: this pull request, or the base branch by name. */
@@ -671,6 +780,18 @@ async function open(env, side, viewport, session) {
     };
     document.addEventListener('DOMContentLoaded', put);
     try { put(); } catch {}
+    // A part with a style of its own has the masks from the moment it is
+    // made, a closed one too, and whatever is written into it later.
+    try {
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(css);
+      const attach = Element.prototype.attachShadow;
+      Element.prototype.attachShadow = function attachShadow(how) {
+        const root = attach.call(this, how);
+        root.adoptedStyleSheets = [...root.adoptedStyleSheets, sheet];
+        return root;
+      };
+    } catch {}
   }, maskCss(cfg.masks));
   await context.addInitScript(markPrivate, cfg.patterns);
   await guard(context, side, access);
@@ -679,7 +800,7 @@ async function open(env, side, viewport, session) {
 
 /** The page's own pictures while a scenario runs, each with its time, and
  *  where the pointer went. */
-async function startFilm(context, page, viewport, dir) {
+async function startFilm(context, page, viewport, dir, masks) {
   mkdirSync(dir, { recursive: true });
   const cdp = await context.newCDPSession(page);
   const film = { frames: [], hand: [], travel: 420, key: 45 };
@@ -693,59 +814,226 @@ async function startFilm(context, page, viewport, dir) {
   });
   film.move = (x, y) => film.hand.push({ t: now(), x, y, what: 'move' });
   film.press = (x, y) => film.hand.push({ t: now(), x, y, what: 'press' });
-  film.stop = () => cdp.send('Page.stopScreencast').catch(() => {});
+  // What is private is painted over all along: a part of the page that comes
+  // later gets its masks before the next picture.
+  let on = true;
+  // Sent past the trace, which would keep a copy of the page for each.
+  const paint = `(${maskIn})(${JSON.stringify(maskCss(masks))})`;
+  const keep = (async () => {
+    while (on && !page.isClosed()) {
+      await cdp.send('Runtime.evaluate', { expression: paint }).catch(() => {});
+      await sleep(50);
+    }
+  })();
+  film.stop = async () => {
+    on = false;
+    await cdp.send('Page.stopScreencast').catch(() => {});
+    await keep;
+  };
   await cdp.send('Page.startScreencast', { format: 'jpeg', quality: 92, maxWidth: viewport[0], maxHeight: viewport[1], everyNthFrame: 1 });
   return film;
+}
+
+/** Runs in a frame: the fields a person sees for a name or a password, form by
+ *  form, with the other fields and the buttons beside them. */
+function fieldsShown() {
+  const WHO = /\b(user ?(name|id)?|e-?mail|login|account|phone|member(ship)? (number|id))\b/i;
+  const all = (root, sel) => {
+    const out = [...root.querySelectorAll(sel)];
+    for (const el of root.querySelectorAll('*')) if (el.shadowRoot) out.push(...all(el.shadowRoot, sel));
+    return out;
+  };
+  const shows = (el) => {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden';
+  };
+  const text = (el) => (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().slice(0, 200);
+  const groups = new Map();
+  const group = (el) => {
+    const key = el.form || el.closest('form,dialog,[role="dialog"]') || el.getRootNode();
+    if (!groups.has(key)) groups.set(key, { passwords: 0, fresh: false, names: 0, others: 0, says: [] });
+    return groups.get(key);
+  };
+  for (const f of all(document, 'input,select,textarea').filter(shows)) {
+    const type = (f.getAttribute('type') || 'text').toLowerCase();
+    if (/^(hidden|submit|button|image|reset|search|checkbox|radio)$/.test(type)) continue;
+    const g = group(f);
+    const is = [f.name, f.id, f.placeholder, f.getAttribute('aria-label') || '', ...[...(f.labels || [])].map(text)].join(' ').replace(/[_-]/g, ' ');
+    if (type === 'password') {
+      g.passwords += 1;
+      if (/new-password/.test(f.autocomplete || '')) g.fresh = true;
+    } else if (/^(text|email|tel)$/.test(type) && (type === 'email' || /\b(username|webauthn)\b/.test(f.autocomplete || '') || WHO.test(is))) g.names += 1;
+    else g.others += 1;
+  }
+  const buttons = all(document, 'button,[role="button"],input[type="submit"],input[type="button"],input[type="image"]').filter(shows);
+  // A "Log in" at the top of every page is no form's button.
+  for (const b of buttons) if (b.form || !b.closest('header,nav,footer')) group(b).says.push(text(b));
+  const ways = all(document, 'a,button,[role="button"]').some((b) => shows(b) && /\b(continue|sign ?in|log ?in) (with|using)\b/i.test(text(b)));
+  return {
+    title: document.title,
+    heading: all(document, 'h1,[role="heading"][aria-level="1"]').filter(shows).map(text).join(' '),
+    lang: document.documentElement.lang || '',
+    groups: [...groups.values()],
+    ways,
+    size: innerWidth * innerHeight,
+  };
+}
+
+const SIGN_IN = {
+  yes: 'the page asked to sign in; save a test account in Preview access',
+  unsure: 'the page seems to have asked to sign in; save a test account in Preview access',
+  no: '',
+};
+
+/** What the page's fields say it is; null while it can't be read (the page is
+ *  on its way to another). A small frame in it isn't the page. */
+async function formOn(page) {
+  const main = page.mainFrame();
+  const all = await Promise.all(page.frames().map(async (f) => ({ main: f === main, seen: await f.evaluate(fieldsShown).catch(() => null) })));
+  const own = all.find((f) => f.main);
+  if (!own || !own.seen) return null;
+  const kinds = all.filter((f) => f.main || (f.seen && f.seen.size * 4 >= own.seen.size)).map((f) => formKind(f.seen));
+  return ['sign_in', 'unsure', 'app', 'own_act'].find((k) => kinds.includes(k)) || 'none';
+}
+
+/** Why the page isn't the one that was asked for, or '': it went to another
+ *  site, or it asks to sign in. `asked`: the path that was to open; `more`:
+ *  what a scenario knows beside it ([`asksToSignIn`]). Null when the page
+ *  keeps going on to another one. */
+async function strayed(page, side, net, asked, more = null) {
+  const end = (u) => new URL(u, side.url).pathname.replace(/\/$/, '') || '/';
+  for (let i = 0; i < 3; i++) {
+    const form = await formOn(page);
+    let at;
+    try { at = new URL(page.url()); } catch { return 'the page has no address'; }
+    if (/^https?:$/.test(at.protocol) && at.host !== new URL(side.url).host) return `the page went to ${at.host}, outside the site under test`;
+    if (form) {
+      const to = end(joinPath(side.url, asked) || asked);
+      const here = end(at.href);
+      const facts = { sent: here !== to, ...(more ? more(here) : {}) };
+      return SIGN_IN[asksToSignIn({ asked: to, at: here, status: net.status(), form, ...facts })];
+    }
+    await page.waitForLoadState('domcontentloaded', { timeout: 3000 }).catch(() => {});
+  }
+  return null;
 }
 
 /** Why a failed step says nothing about the change, or '': the page asks
  *  hosts the sandbox couldn't reach, the app was still building what it
  *  shows, it went to another site, or it asked to sign in. Then the check
- *  couldn't be made; it didn't fail. */
-async function notTheChange(page, sc, side, net, sentTo) {
+ *  couldn't be made; it didn't fail. `went`: the path opened last, where that
+ *  led when it isn't there, and where a check passed last. */
+async function notTheChange(page, sc, side, net, went) {
   const missing = missingWords(net.unreached());
   if (missing) return missing;
-  if (side.local && net.building()) return 'the app in the sandbox was still building the page';
-  try {
-    const at = new URL(page.url());
-    if (/^https?:$/.test(at.protocol) && at.host !== new URL(side.url).host) return `the page went to ${at.host}, outside the site under test`;
-  } catch {}
-  const fills = sc.steps.some((s) => s.do === 'fill' && /pass/i.test(JSON.stringify(s.target)));
-  // A flow that types a password of its own still counts as asked to sign in
-  // when opening its page led somewhere else and it is still there.
-  const sent = sentTo !== '' && page.url().split(/[?#]/)[0] === sentTo;
-  // Some ask for the name first and the password on the next page.
-  const named = sent && /(^|[/_-])(sign-?in|log-?in|auth|sso)([/_-]|$)/i.test(new URL(sentTo).pathname);
-  if (named || ((!fills || sent) && (await page.locator('input[type="password"]').first().isVisible().catch(() => false)))) {
-    return 'the page asked to sign in; save a test account in Preview access';
-  }
-  return '';
+  const waiting = net.waiting();
+  if (waiting.length) return unproven({ opened: true, waiting }, {});
+  const own = sc.steps.some((s) => s.do === 'fill' && /pass|user|e-?mail|log.?in|sign.?in/i.test(JSON.stringify(s.target)));
+  const why = await strayed(page, side, net, went.asked, (here) => ({ sent: here === went.sentTo, settled: here === went.passedAt, own }));
+  return why === null ? 'the page kept going on to another one' : why;
 }
 
-/** Follows a page's requests: which hosts never answered, and whether the
- *  app's own host still owes the page something. */
-function watchNetwork(page, side) {
-  const host = new URL(side.url).host;
+/** Follows what a page asks of the network: which hosts never answered, what
+ *  the app's own host still owes it, and what that one answered with an error
+ *  of its own. Requests the page makes, its event streams and its sockets. */
+export async function watchNetwork(context, page, side) {
+  const own = new URL(side.url);
   const open = new Map();
   const gone = new Set();
-  page.on('request', (r) => open.set(r, now()));
+  const sockets = new Map();
+  // What the app's own host answered: by step and request, and each
+  // request's last answer.
+  const answers = new Map();
+  const last = new Map();
+  let step = 0;
+  // What the page itself was answered with.
+  let status = 0;
+  const hostOf = (u) => { try { return new URL(u).host; } catch { return ''; } };
+  // The browser's proxy is the sandbox's (`main`), and the app started here
+  // isn't asked through it.
+  const through = (u) => /^http:/.test(u) && !!(process.env.HTTPS_PROXY || process.env.https_proxy) && !(side.local && hostOf(u) === own.host);
+  const proxied = (u) => own.protocol === 'http:' && through(u);
+  const miss = (r) => { const at = unreachedHost(r, own.host); if (at) gone.add(at); };
+  const answer = (asked, status, at) => {
+    answers.set(`${at} ${asked}`, status);
+    last.set(asked, { asked, status, step: at });
+  };
+  page.on('request', (r) => {
+    const asked = askedOf(r.method(), r.url());
+    open.set(r, { at: now(), step, url: r.url(), type: r.resourceType(), asked, heard: false, again: last.has(asked) });
+  });
   page.on('requestfinished', (r) => open.delete(r));
   page.on('requestfailed', (r) => {
     open.delete(r);
-    const at = unreachedHost({ url: r.url(), type: r.resourceType(), code: (r.failure() || {}).errorText || '' }, host);
-    if (at) gone.add(at);
+    miss({ url: r.url(), type: r.resourceType(), code: (r.failure() || {}).errorText || '', proxied: proxied(r.url()) });
   });
-  const waiting = () => [...open].map(([r, at]) => ({ url: r.url(), type: r.resourceType(), waited: now() - at }));
+  page.on('response', (r) => {
+    const q = open.get(r.request());
+    const type = r.request().resourceType();
+    const headers = r.headers();
+    if (type === 'document' && r.request().frame() === page.mainFrame()) status = r.status();
+    // Only a plain http answer can be the proxy's: https goes through it
+    // closed, so there the mark would be the site's own.
+    if (headers[REFUSAL] && through(r.url())) miss({ url: r.url(), type, refused: true });
+    if (q) {
+      q.heard = true;
+      if (/text\/event-stream/i.test(headers['content-type'] || '')) q.stream = true;
+      if (DRAWS.test(type) && hostOf(r.url()) === own.host) answer(q.asked, r.status(), q.step);
+    }
+  });
+  // Playwright tells of a socket only once its handshake is sent, and one the
+  // proxy turns away never sends it.
+  const listen = async (target) => {
+    const cdp = await context.newCDPSession(target);
+    cdp.on('Network.webSocketCreated', (e) => sockets.set(e.requestId, { url: e.url, at: now(), step }));
+    cdp.on('Network.webSocketHandshakeResponseReceived', (e) => {
+      const s = sockets.get(e.requestId);
+      sockets.delete(e.requestId);
+      if (s && hostOf(s.url) === own.host) answer(askedOf('WS', s.url), e.response.status, s.step);
+    });
+    cdp.on('Network.webSocketFrameError', (e) => {
+      const s = sockets.get(e.requestId);
+      if (!s) return;
+      const status = Number((/response code: (\d{3})/.exec(e.errorMessage || '') || [])[1]);
+      if (status && hostOf(s.url) === own.host) answer(askedOf('WS', s.url), status, s.step);
+      else miss({ url: s.url, type: 'websocket', code: e.errorMessage });
+    });
+    cdp.on('Network.webSocketClosed', (e) => sockets.delete(e.requestId));
+    await cdp.send('Network.enable');
+  };
+  await listen(page);
+  // Another site's frame is a target of its own; any other throws here.
+  page.on('framenavigated', (f) => { if (f !== page.mainFrame()) listen(f).catch(() => {}); });
   return {
-    unreached: () => new Set([...gone, ...waiting().map((r) => unreachedHost(r, host)).filter(Boolean)]),
-    building: () => waiting().some((r) => {
-      try { return new URL(r.url).host === host && /^(document|script|stylesheet)$/.test(r.type) && r.waited >= UNANSWERED_MS; } catch { return false; }
-    }),
+    answers,
+    step: (i) => { step = i; },
+    status: () => status,
+    unreached: () => {
+      const waits = [...[...open.values()].filter((q) => !q.heard), ...[...sockets.values()].map((s) => ({ ...s, type: 'websocket' }))];
+      return new Set([...gone, ...waits.map((q) => unreachedHost({ url: q.url, type: q.type, waited: now() - q.at }, own.host)).filter(Boolean)]);
+    },
+    // One the app answered before is asked again and again by a page that
+    // looks for news: it counts only once it is late.
+    waiting: () => [...open.values()]
+      .filter((q) => DRAWS.test(q.type) && q.type !== 'eventsource' && !q.stream && hostOf(q.url) === own.host)
+      .filter((q) => !q.again || now() - q.at >= UNANSWERED_MS)
+      .map((q) => q.asked),
+    broke: () => [...last.values()].filter((a) => a.status >= 500),
   };
 }
 
-/** One run of a scenario on one side at one width. */
-async function runOnce(env, sc, side, width, legEnd, rec, dir) {
+/** Waits until the app's own host owes the page nothing for a moment. */
+async function settle(net, ms) {
+  const end = now() + ms;
+  for (let calm = 0; calm < 3 && now() < end;) {
+    calm = net.waiting().length ? 0 : calm + 1;
+    await sleep(250);
+  }
+}
+
+/** One run of a scenario on one side at one width. `head`: for the base, the
+ *  checks' results on the pull request. */
+async function runOnce(env, sc, side, width, { legEnd, totalEnd, head }, rec, dir) {
   const { cfg, held, access } = env;
   const session = env.sessions[side.name];
   const trace = keepsTrace(rec, session);
@@ -755,7 +1043,7 @@ async function runOnce(env, sc, side, width, legEnd, rec, dir) {
   const page = await context.newPage();
   const consoleErrors = [];
   const failed = [];
-  const net = watchNetwork(page, side);
+  const net = await watchNetwork(context, page, side);
   const pat = cfg.patterns;
   page.on('console', (m) => { if (m.type() === 'error' && consoleErrors.length < 20) consoleErrors.push(scrub(m.text(), held, pat).slice(0, 300)); });
   page.on('pageerror', (e) => { if (consoleErrors.length < 20) consoleErrors.push(scrub(String(e.message || e), held, pat).slice(0, 300)); });
@@ -764,7 +1052,7 @@ async function runOnce(env, sc, side, width, legEnd, rec, dir) {
     if (failed.length < 20) failed.push(scrub(`${r.method()} ${bareUrl(r.url())}: ${why}`, held, pat));
   });
   page.on('response', (r) => { if (r.status() >= 400 && failed.length < 20) failed.push(scrub(`${r.request().method()} ${bareUrl(r.url())}: ${r.status()}`, held, pat)); });
-  const film = rec && sc.film ? await startFilm(context, page, viewport, join(dir, 'film-raw')) : null;
+  const film = rec && sc.film ? await startFilm(context, page, viewport, join(dir, 'film-raw'), cfg.masks) : null;
   const hand = film || QUIET;
   const started = now();
   const asserts = [];
@@ -774,9 +1062,13 @@ async function runOnce(env, sc, side, width, legEnd, rec, dir) {
   let why = '';
   let stopped = '';
   // Where opening a page led when that isn't the page that was asked for.
-  let sentTo = '';
+  const went = { asked: '/', sentTo: '', passedAt: '' };
+  const pathOf = (u) => new URL(u, side.url).pathname.replace(/\/$/, '') || '/';
   let opened = false;
-  let missing = null;
+  // What was missing when the first step failed.
+  let lacks = null;
+  // The app's own server gets one longer wait, inside the whole's time.
+  let waited = false;
   const wrap = (u) => withQuery(u, side, access);
   for (let i = 0; i < sc.steps.length; i++) {
     const s = sc.steps[i];
@@ -794,29 +1086,43 @@ async function runOnce(env, sc, side, width, legEnd, rec, dir) {
     }
     if (await matchesMask(page, s, cfg.masks)) typed.push(s.value);
     const from = now();
-    let err = '';
-    try {
-      // A goto adds the query secret to its own address only.
-      if (s.do === 'goto') opened = false;
-      await step(page, s, side.url, t, wrap, hand);
-      if (s.do === 'goto') {
-        opened = true;
-        const at = page.url().split(/[?#]/)[0];
-        const end = (u) => new URL(u, side.url).pathname.replace(/\/$/, '');
-        sentTo = end(at) === end(s.path) ? '' : at;
+    // What is asked while a check waits is still the last step's doing.
+    if (!isAssert) net.step(i);
+    const go = async (time) => {
+      try {
+        // A goto adds the query secret to its own address only.
+        if (s.do === 'goto') opened = false;
+        await step(page, s, side.url, time, wrap, hand);
+        if (s.do === 'goto') {
+          opened = true;
+          const at = pathOf(page.url());
+          Object.assign(went, { asked: s.path, sentTo: at === pathOf(joinPath(side.url, s.path)) ? '' : at, passedAt: '' });
+        }
+        return '';
+      } catch (e) {
+        return scrub(String(e.message || e).split('\n')[0], held, pat).slice(0, 300);
       }
-    } catch (e) {
-      err = scrub(String(e.message || e).split('\n')[0], held, pat).slice(0, 300);
+    };
+    let err = await go(t);
+    if (err && !waited && net.waiting().length) {
+      // A development server builds what a click asks for, and a limit that
+      // ends before it is done says nothing: it is waited for, then the step
+      // is tried again.
+      waited = true;
+      await settle(net, Math.min(side.local ? cfg.warm_ms : 2 * cfg.budget.step_ms, left(totalEnd, cfg.warm_ms)));
+      legEnd = Math.min(totalEnd, legEnd + (now() - from));
+      const more = left(legEnd, cfg.budget.step_ms);
+      if (more > 0) err = await go(more);
     }
-    if (err && !missing) missing = [...net.unreached()];
-    let other = err ? scrub(await notTheChange(page, sc, side, net, sentTo), held, pat) : '';
+    if (err && !lacks) lacks = { unreached: [...net.unreached()], waiting: net.waiting(), broke: net.broke() };
+    let other = err ? scrub(await notTheChange(page, sc, side, net, went), held, pat) : '';
     if (isAssert) {
-      const holds = heldBy(sc, asserts.length, s, err ? await locate(page, s.target || { by: 'text', text: '' }).count().catch(() => 0) : 1, !err);
+      if (!err) { try { went.passedAt = pathOf(page.url()); } catch {} }
+      const holds = heldBy(sc, asserts.length, s, err ? await locate(page, s.target || { by: 'text', text: '' }).count().catch(() => 0) : 1, !err, side.name === 'base' ? head || [] : null);
       if (err && !other && !holds) other = UNREAL;
       const a = { says: s.says, held: holds, passed: err ? (other ? null : false) : true, error: other || err, at: now(), end: 0, frame: '', full: '', clip: null };
       const base = `a${asserts.length}-${width}`;
-      await maskShadows(page, maskCss(cfg.masks));
-      await page.evaluate(() => document.dispatchEvent(new Event('__coderhelm_look'))).catch(() => {});
+      await hide(page, cfg.masks);
       try {
         const box = await focusOf(page, s);
         a.clip = focusClip(box, viewport[0], viewport[1]);
@@ -853,7 +1159,7 @@ async function runOnce(env, sc, side, width, legEnd, rec, dir) {
     try { await context.tracing.stop({ path: join(dir, 'trace.zip') }); kept = 'trace.zip'; } catch {}
   }
   await context.close();
-  return { asserts, opened, unreached: missing || [], consoleErrors, failed, why, trace: kept, film, said, started, ended, typed, secs: (ended - started) / 1000 };
+  return { asserts, opened, lacks: lacks || { unreached: [], waiting: [], broke: [] }, answers: net.answers, legEnd, consoleErrors, failed, why, trace: kept, film, said, started, ended, typed, secs: (ended - started) / 1000 };
 }
 
 // ── the saved sign-in ─────────────────────────────────────────────────────
@@ -1138,21 +1444,21 @@ async function makeVideo(env, run, side, words, dir) {
 
 /** Opens a page of a side the way `step` does and waits until it is quiet;
  *  why it says nothing, or ''. */
-async function arrive(env, page, side, path, timeout) {
-  const net = watchNetwork(page, side);
+async function arrive(page, side, net, path, timeout, env) {
   try {
     await step(page, { do: 'goto', path }, side.url, timeout, (u) => withQuery(u, side, env.access));
   } catch (e) {
     const why = missingWords(net.unreached()) || String(e.message || e).split('\n')[0];
     return scrub(`the page didn't open: ${why}`, env.held, env.cfg.patterns).slice(0, 300);
   }
-  const at = new URL(page.url());
-  const end = (u) => new URL(u, side.url).pathname.replace(/\/$/, '');
-  if (/^https?:$/.test(at.protocol) && at.host !== new URL(side.url).host) return `the page went to ${at.host}, outside the site under test`;
-  if (end(page.url()) !== end(path) && (await page.locator('input[type="password"]').first().isVisible().catch(() => false))) {
-    return 'the page asked to sign in; save a test account in Preview access';
-  }
-  return '';
+  return stayed(page, side, net, path);
+}
+
+/** The same for a page that is only looked at: one that can't be told is
+ *  none to look at. */
+async function stayed(page, side, net, path) {
+  const why = await strayed(page, side, net, path);
+  return why === null ? 'the page kept going on to another one' : why;
 }
 
 /** Opens each page once on an app started here, unrecorded and with time to
@@ -1162,21 +1468,72 @@ async function warm(env, side, paths, session) {
   const context = await open(env, side, env.cfg.desktop, session);
   try {
     for (const path of new Set(paths)) {
-      const url = joinPath(side.url, path);
-      if (!url || env.cold[side.name].has(path) || env.warmed.has(`${side.name} ${path}`)) continue;
-      const page = await context.newPage();
+      if (!joinPath(side.url, path) || env.cold[side.name].has(path)) continue;
       const limit = Math.max(1, left(env.end, env.cfg.warm_ms));
-      try {
-        await page.goto(url, { waitUntil: 'domcontentloaded', timeout: limit });
-        await page.waitForLoadState('load', { timeout: Math.min(limit, 15000) }).catch(() => {});
-        await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {});
-        env.warmed.add(`${side.name} ${path}`);
-      } catch {
+      if (!(await build(env, context, side, path, limit))) {
         env.cold[side.name].set(path, `\`${path}\` didn't open in ${Math.round(limit / 1000)} seconds in the app started in the sandbox`);
       }
-      await page.close().catch(() => {});
     }
   } finally { await context.close().catch(() => {}); }
+}
+
+/** Opens a page once, and `then` looks at it; whether it opened. */
+async function build(env, context, side, path, limit, then = null) {
+  const key = `${side.name} ${path}`;
+  if (env.warmed.has(key) && !then) return true;
+  const page = await context.newPage();
+  try {
+    await page.goto(joinPath(side.url, path), { waitUntil: 'domcontentloaded', timeout: limit });
+    await page.waitForLoadState('load', { timeout: Math.min(limit, 15000) }).catch(() => {});
+    await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {});
+    env.warmed.add(key);
+    if (then) await then(page);
+    return true;
+  } catch { return false; } finally { await page.close().catch(() => {}); }
+}
+
+/** Where an element leads when it is clicked: its link's address, or its
+ *  form's. */
+function leadsTo(el) {
+  const a = el.closest('a[href]');
+  if (a) return a.href;
+  const b = el.closest('button,input');
+  return b && b.form && /^(submit|image)$/.test(b.type) ? b.form.action : '';
+}
+
+/** The path of an address on the side's own host that can be opened ahead of
+ *  the click, or '': never one that signs out. */
+export function aheadOf(address, base) {
+  try {
+    const at = new URL(address, base);
+    const own = new URL(base);
+    const root = own.pathname.replace(/\/$/, '');
+    if (at.host !== own.host || !at.pathname.startsWith(root) || /(log|sign)-?(out|off)/i.test(at.pathname)) return '';
+    return at.pathname.slice(root.length) || '/';
+  } catch { return ''; }
+}
+
+/** Builds the pages a scenario reaches by a click, where their path can be
+ *  read: the link's or the form's on the page before, and the address a check
+ *  names. One that doesn't open is left: the run waits for it again. */
+async function warmThrough(env, side, sc, session) {
+  const TIME = 30000;
+  const context = await open(env, side, env.cfg.desktop, session);
+  const some = () => left(env.end, TIME) === TIME && env.end - now() > env.cfg.budget.total_ms / 2;
+  try {
+    let at = '';
+    for (const s of sc.steps) {
+      if (s.do === 'goto') at = s.path;
+      if (s.do === 'expect_url' && s.contains.startsWith('/') && some()) await build(env, context, side, s.contains, TIME);
+      if (s.do !== 'click' || !at || !some()) continue;
+      let next = '';
+      await build(env, context, side, at, TIME, async (page) => {
+        const l = locate(page, s.target).first();
+        if (await l.count()) next = aheadOf(await l.evaluate(leadsTo), side.url);
+      });
+      if (next && next !== at && await build(env, context, side, next, TIME)) at = next;
+    }
+  } catch {} finally { await context.close().catch(() => {}); }
 }
 
 /** Runs in the page: every element a person sees, as its place and what it
@@ -1199,23 +1556,39 @@ function placesOf() {
   return out;
 }
 
+/** Where the media of one scenario, or of the look, on one side go, and the
+ *  names they are known by. */
+function spot(env, what, side) {
+  const at = `${env.cfg.take || ''}${what}/${side.name}`;
+  const dir = join(env.media, at);
+  mkdirSync(dir, { recursive: true });
+  return { dir, rel: (f) => (f ? `${at}/${f}` : '') };
+}
+
 /** Films one side of a look: the page opens, then is slowly scrolled to
  *  `place`, or through the whole of it. */
-async function lookAt(env, side, path, place, sidx) {
+async function lookAt(env, side, path, place) {
   const { cfg } = env;
-  const dir = join(env.media, `s${sidx}`, side.name);
-  mkdirSync(dir, { recursive: true });
+  const { dir, rel } = spot(env, 'look', side);
   const leg = { ran: true, why: '', assertions: [], video: '', film_secs: 0, trace: '', console_errors: [], failed_requests: [], secs: 0 };
   const context = await open(env, side, cfg.desktop, env.sessions[side.name]);
+  let film = null;
+  // Nothing of a page that turns out to ask who is there is kept.
+  const none = (why) => {
+    rmSync(dir, { recursive: true, force: true });
+    return { ...leg, ran: false, why };
+  };
   try {
     const page = await context.newPage();
     const started = now();
-    const film = await startFilm(context, page, cfg.desktop, join(dir, 'film-raw'));
-    const why = await arrive(env, page, side, path, cfg.budget.step_ms);
-    if (why) { await film.stop(); return { ...leg, ran: false, why }; }
-    await maskShadows(page, maskCss(cfg.masks));
-    await page.evaluate(() => document.dispatchEvent(new Event('__coderhelm_look'))).catch(() => {});
+    const net = await watchNetwork(context, page, side);
+    film = await startFilm(context, page, cfg.desktop, join(dir, 'film-raw'), cfg.masks);
+    let why = await arrive(page, side, net, path, cfg.budget.step_ms, env);
+    if (why) return none(why);
     await sleep(STILL_MS);
+    // A page may ask only once its own code has run.
+    why = await stayed(page, side, net, path);
+    if (why) return none(why);
     const opened = now();
     const top = await page.evaluate((p) => {
       const end = Math.max(0, document.documentElement.scrollHeight - innerHeight);
@@ -1227,29 +1600,35 @@ async function lookAt(env, side, path, place, sidx) {
     const steps = Math.ceil(Math.min(7000, Math.max(600, top * 3)) / 40);
     for (let i = 1; i <= steps && top > 0; i++) {
       await page.evaluate((y) => scrollTo({ top: y, behavior: 'instant' }), (top * i) / steps);
+      await hide(page, cfg.masks);
       await sleep(40);
     }
+    why = await stayed(page, side, net, path);
+    if (why) return none(why);
     const there = now();
     await sleep(STILL_MS);
     const ended = now();
     await film.stop();
     const shot = 'look.png';
+    await hide(page, cfg.masks);
     await page.screenshot({ path: join(dir, shot) });
+    why = await stayed(page, side, net, path);
+    if (why) return none(why);
     const marks = [{ says: 'The page opens', at: started, end: opened }, { says: 'What changed', at: there, end: ended }];
     const words = [`Open \`${path}\``, place ? 'Scroll to what changed' : 'Scroll through the page'];
     const said = [{ i: 0, from: started, to: opened, check: null }, { i: 1, from: opened, to: ended, check: null }];
     const made = await makeVideo(env, { film, said, asserts: marks, started, ended }, side.name === 'head' ? 'This pull request' : cfg.base_ref || 'Before', words, dir);
-    const rel = (f) => `s${sidx}/${side.name}/${f}`;
     leg.secs = (ended - started) / 1000;
     leg.assertions = [{ says: words[1], passed: null, error: '', desktop: rel(shot), desktop_full: '', phone: '', phone_full: '', phone_passed: null, dropped: '', film_from: 0, film_at: 0 }];
     if (made.video) {
       leg.video = rel(made.video);
       leg.film_secs = Math.round(made.secs * 10) / 10;
-    } else leg.why = `no video of it: ${made.why}`;
+    } else leg.no_video = made.why;
     return leg;
   } catch (e) {
-    return { ...leg, ran: false, why: `the browser couldn't film it (${scrub(String(e.message || e).split('\n')[0], env.held, cfg.patterns).slice(0, 160)})` };
+    return none(`the browser couldn't film it (${scrub(String(e.message || e).split('\n')[0], env.held, cfg.patterns).slice(0, 160)})`);
   } finally {
+    if (film) await film.stop();
     rmSync(join(dir, 'film-raw'), { recursive: true, force: true });
     await context.close().catch(() => {});
   }
@@ -1258,7 +1637,7 @@ async function lookAt(env, side, path, place, sidx) {
 /** The look at the page a person asked a video of, when nothing on it could
  *  be checked: both sides opened, compared, and scrolled to where they
  *  differ. It is no check, and nothing in it passes or fails. */
-async function look(env, known, sidx) {
+async function look(env, known) {
   const path = env.cfg.look.page;
   const out = { criterion: `The look at ${path}`, sides: {} };
   const seen = {};
@@ -1271,40 +1650,45 @@ async function look(env, known, sidx) {
     const context = await open(env, side, env.cfg.desktop, env.sessions[side.name]);
     try {
       const page = await context.newPage();
-      if (!(await arrive(env, page, side, path, env.cfg.budget.step_ms))) seen[side.name] = await page.evaluate(placesOf);
+      const net = await watchNetwork(context, page, side);
+      if (!(await arrive(page, side, net, path, env.cfg.budget.step_ms, env))) seen[side.name] = await page.evaluate(placesOf);
     } catch {} finally { await context.close().catch(() => {}); }
   }
   const at = changedAt(seen.head, seen.base);
   for (const side of sides) {
     out.sides[side.name] = env.late()
       ? { ran: false, why: 'the time for the whole proof ran out before it', assertions: [] }
-      : await lookAt(env, side, path, at[side.name], sidx);
+      : await lookAt(env, side, path, at[side.name]);
   }
   return out;
 }
 
-/** One scenario on one side: the desktop run with its video and trace,
- *  then the phone-width run for its frames, both inside the side's budget. */
-async function runLeg(env, sc, side, sidx, totalEnd) {
+/** One scenario on one side: the desktop run with its trace, then the
+ *  phone-width run for its frames, both inside the side's budget. `head`:
+ *  for the base, the pull request's. Its result, the run itself, and how its
+ *  video is made once both sides ran and what failed is known to be proven. */
+async function runLeg(env, sc, side, sidx, totalEnd, head) {
   const { cfg } = env;
-  const dir = join(env.media, `s${sidx}`, side.name);
-  mkdirSync(dir, { recursive: true });
-  const legEnd = Math.min(now() + cfg.budget.side_ms, totalEnd);
+  const { dir, rel } = spot(env, `s${sidx}`, side);
+  const time = { legEnd: Math.min(now() + cfg.budget.side_ms, totalEnd), totalEnd, head: head && head.run ? head.run.asserts : [] };
   const leg = { ran: true, why: '', assertions: [], video: '', film_secs: 0, trace: '', console_errors: [], failed_requests: [], secs: 0 };
   let d;
   try {
-    d = await runOnce(env, sc, side, 'desktop', legEnd, true, dir);
+    d = await runOnce(env, sc, side, 'desktop', time, true, dir);
   } catch (e) {
-    return { ...leg, ran: false, why: `the browser couldn't run it (${scrub(String(e.message || e).split('\n')[0], env.held, cfg.patterns).slice(0, 200)})` };
+    return { leg: { ...leg, ran: false, why: `the browser couldn't run it (${scrub(String(e.message || e).split('\n')[0], env.held, cfg.patterns).slice(0, 200)})` } };
   }
+  const legEnd = d.legEnd;
   leg.why = d.why;
   leg.opened = d.opened;
-  leg.unreached = d.unreached.map((h) => scrub(h, env.held, cfg.patterns));
+  const clean = (t) => scrub(t, env.held, cfg.patterns);
+  leg.unreached = d.lacks.unreached.map(clean);
+  leg.waiting = d.lacks.waiting.slice(0, 10).map(clean);
+  leg.broke = d.lacks.broke.slice(0, 20);
   leg.console_errors = d.consoleErrors;
   leg.failed_requests = d.failed;
   leg.secs = d.secs;
   env.typed.push(...d.typed);
-  const rel = (f) => (f ? `s${sidx}/${side.name}/${f}` : '');
   leg.assertions = d.asserts.map((a) => ({ says: a.says, held: a.held || '', passed: a.passed, error: a.error || '', desktop: rel(a.frame), desktop_full: rel(a.full), phone: '', phone_full: '', phone_passed: null, dropped: '', film_from: 0, film_at: 0 }));
   if (d.trace) {
     const size = statSync(join(dir, d.trace)).size;
@@ -1313,26 +1697,12 @@ async function runLeg(env, sc, side, sidx, totalEnd) {
       env.cut.push(`the trace of "${sc.criterion}" on ${sideWords(cfg, side.name)} was ${Math.round(size / 1048576)} MB, over the ${Math.round(cfg.trace_max / 1048576)} MB kept`);
     } else leg.trace = rel(d.trace);
   }
-  // The same flow passing on the base shows nothing the head's video doesn't.
-  if (d.film && side.name === 'base' && !d.asserts.some((a) => a.passed === false)) {
-    rmSync(join(dir, 'film-raw'), { recursive: true, force: true });
-  } else if (d.film) {
-    let made;
-    try {
-      made = await makeVideo(env, d, side.name === 'head' ? 'This pull request' : cfg.base_ref || 'Before', (cfg.words || [])[sidx] || [], dir);
-    } catch (e) { made = { why: `it couldn't be made (${scrub(String(e.message || e).split('\n')[0], env.held, cfg.patterns).slice(0, 160)})` }; }
-    rmSync(join(dir, 'film-raw'), { recursive: true, force: true });
-    if (made.video) {
-      const tenth = (n) => Math.round((n || 0) * 10) / 10;
-      leg.video = rel(made.video);
-      leg.film_secs = tenth(made.secs);
-      d.asserts.forEach((a, i) => { leg.assertions[i].film_from = tenth(a.film_from); leg.assertions[i].film_at = tenth(a.film_at); });
-    } else env.cut.push(`no video of "${sc.criterion}" on ${sideWords(cfg, side.name)}: ${made.why}`);
-  }
   // The phone-width frames, in what is left of the side's budget.
   if (left(legEnd, cfg.budget.side_ms) > 2000) {
     try {
-      const p = await runOnce(env, sc, side, 'phone', legEnd, false, dir);
+      const p = await runOnce(env, sc, side, 'phone', { ...time, legEnd }, false, dir);
+      // What its server broke on is compared on the desktop run only.
+      for (const a of p.asserts) if (a.passed === false && p.lacks.broke.length) a.passed = null;
       p.asserts.forEach((a, i) => {
         if (leg.assertions[i]) {
           leg.assertions[i].phone = rel(a.frame);
@@ -1347,7 +1717,48 @@ async function runLeg(env, sc, side, sidx, totalEnd) {
   } else if (leg.assertions.length) {
     env.cut.push(`no phone frames of "${sc.criterion}" on ${sideWords(cfg, side.name)}: the ${Math.round(cfg.budget.side_ms / 1000)} second budget for the side ran out`);
   }
-  return leg;
+  const film = async () => {
+    if (sc.film && !d.film) leg.no_video = "the browser's pictures couldn't be recorded";
+    // The same flow passing on the base shows nothing the head's video doesn't.
+    if (d.film && side.name === 'base' && d.asserts.length && d.asserts.every((a) => a.passed === true)) {
+      leg.no_video = 'it went the same way there as on the pull request, whose video shows it';
+      rmSync(join(dir, 'film-raw'), { recursive: true, force: true });
+    } else if (d.film) {
+      let made;
+      try {
+        made = await makeVideo(env, d, side.name === 'head' ? 'This pull request' : cfg.base_ref || 'Before', (cfg.words || [])[sidx] || [], dir);
+      } catch (e) { made = { why: `it couldn't be made (${scrub(String(e.message || e).split('\n')[0], env.held, cfg.patterns).slice(0, 160)})` }; }
+      rmSync(join(dir, 'film-raw'), { recursive: true, force: true });
+      if (made.video) {
+        const tenth = (n) => Math.round((n || 0) * 10) / 10;
+        leg.video = rel(made.video);
+        leg.film_secs = tenth(made.secs);
+        d.asserts.forEach((a, i) => { leg.assertions[i].film_from = tenth(a.film_from); leg.assertions[i].film_at = tenth(a.film_at); });
+      } else leg.no_video = made.why;
+      if (!made.video) env.cut.push(`no video of "${sc.criterion}" on ${sideWords(cfg, side.name)}: ${made.why}`);
+    }
+  };
+  return { leg, run: d, film };
+}
+
+/** Settles what both sides' runs found: an error of the app's own server is
+ *  told by what the other side's answered, and a check without its evidence
+ *  isn't a failure, in the result and in the video. */
+function judge(both) {
+  for (const [one, other] of [[both.head, both.base], [both.base, both.head]]) {
+    if (!one || !one.run) continue;
+    const { leg, run } = one;
+    leg.broke = compareBroke(leg.broke, other && other.run ? other.run.answers : null);
+    leg.assertions.forEach((a, i) => {
+      const why = a.passed === false ? unproven(leg, a) : '';
+      if (!why) return;
+      Object.assign(a, { passed: null, error: why });
+      if (a.phone_passed === false) a.phone_passed = null;
+      run.asserts[i].passed = null;
+      for (const l of run.said) if (l.check && l.check.at === run.asserts[i].at) l.check.passed = null;
+      leg.why = leg.why || why;
+    });
+  }
 }
 
 // ── the app started here ──────────────────────────────────────────────────
@@ -1474,6 +1885,7 @@ async function redact(env, results) {
           drop(leg.video, `the video of ${where}`, hit);
           leg.video = '';
           leg.film_secs = 0;
+          leg.no_video = hit;
           for (const a of leg.assertions) { a.film_from = 0; a.film_at = 0; }
         }
       }
@@ -1490,6 +1902,38 @@ async function redact(env, results) {
     }
   }
   if (ocr.stop) await ocr.stop().catch(() => {});
+}
+
+/** Every medium the results still name once they were read for what is
+ *  private. */
+export function namedMedia(results) {
+  const out = new Set();
+  for (const sc of [...(results.scenarios || []), results.look].filter(Boolean)) {
+    for (const leg of Object.values(sc.sides || {})) {
+      for (const a of leg.assertions || []) for (const w of ['desktop', 'desktop_full', 'phone', 'phone_full']) out.add(a[w]);
+      for (const w of ['video', 'gif', 'trace']) out.add(leg[w]);
+    }
+  }
+  out.delete('');
+  out.delete(undefined);
+  return out;
+}
+
+/** Hands the media out of the sandbox: what the results name, and nothing
+ *  else. What was dropped, never read or left behind by a run that stopped
+ *  is deleted here. */
+export function handOut(media, results, size, out) {
+  const named = namedMedia(results);
+  for (const f of readdirSync(media, { recursive: true, withFileTypes: true })) {
+    const at = join(f.parentPath || f.path, f.name);
+    if (!f.isDirectory() && !named.has(relative(media, at))) rmSync(at, { force: true });
+  }
+  const files = [...named].filter((f) => existsSync(join(media, f)));
+  if (!files.length) return;
+  const tar = spawnSync('tar', ['czf', '-', '-C', media, '--', ...files], { maxBuffer: 512 * 1024 * 1024 });
+  if (tar.status === 0) {
+    parts(tar.stdout.toString('base64'), size).forEach((p, i) => writeFileSync(join(out, `media.b64.${String(i).padStart(3, '0')}`), p));
+  }
 }
 
 // ── the run ───────────────────────────────────────────────────────────────
@@ -1559,20 +2003,23 @@ export async function main() {
   // What an app started here builds on the first visit is neither filmed nor
   // counted: the time for the scenarios starts after it.
   for (const side of cfg.sides) {
-    if (side.url && here(side)) await warm(env, side, pages, env.sessions[side.name]);
+    if (!side.url || !here(side)) continue;
+    await warm(env, side, pages, env.sessions[side.name]);
+    for (const sc of cfg.scenarios) await warmThrough(env, side, sc, env.sessions[side.name]);
   }
   const totalEnd = Math.min(now() + cfg.budget.total_ms, env.end);
   let totalCut = false;
   for (let i = 0; i < cfg.scenarios.length; i++) {
     const sc = cfg.scenarios[i];
     const entry = { criterion: sc.criterion, sides: {} };
+    const both = {};
     for (const side of cfg.sides) {
       const known = results.sides[side.name];
       if (!side.url) {
         entry.sides[side.name] = { ran: false, why: known.why || `the ${side.name} couldn't be reached`, assertions: [] };
         continue;
       }
-      const cold = env.cold[side.name].get(sc.steps[0].path);
+      const cold = sc.steps.map((s) => s.do === 'goto' && env.cold[side.name].get(s.path)).find(Boolean);
       if (cold) {
         entry.sides[side.name] = { ran: false, why: cold, assertions: [] };
         continue;
@@ -1583,24 +2030,20 @@ export async function main() {
         entry.sides[side.name] = { ran: false, why: `the ${Math.round(cfg.budget.total_ms / 60000)} minute budget ran out before it`, assertions: [] };
         continue;
       }
-      entry.sides[side.name] = await runLeg(env, sc, side, i, totalEnd);
+      both[side.name] = await runLeg(env, sc, side, i, totalEnd, both.head);
+      entry.sides[side.name] = both[side.name].leg;
     }
+    judge(both);
+    for (const one of Object.values(both)) if (one.film) await one.film();
     results.scenarios.push(entry);
   }
-  const checked = results.scenarios.some((s) => ((s.sides.head || {}).assertions || []).some((a) => a.passed !== null));
-  if (cfg.look && !checked) results.look = await look(env, results.sides, cfg.scenarios.length);
+  const checked = results.scenarios.some((s) => hasVerdict(s.sides.head));
+  if (cfg.look && !checked) results.look = await look(env, results.sides);
   await env.browser.close();
   await redact(env, results);
   results.secs = (now() - t0) / 1000;
-  // The film's raw pictures never leave: only the encoded, checked video.
-  for (const d of readdirSync(media, { recursive: true })) {
-    if (String(d).includes('film-raw')) rmSync(join(media, String(d)), { recursive: true, force: true });
-  }
   writeFileSync(join(out, 'results.json'), JSON.stringify(results));
-  const tar = spawnSync('tar', ['czf', '-', '-C', media, '.'], { maxBuffer: 512 * 1024 * 1024 });
-  if (tar.status === 0) {
-    parts(tar.stdout.toString('base64'), cfg.part_chars).forEach((p, i) => writeFileSync(join(out, `media.b64.${String(i).padStart(3, '0')}`), p));
-  }
+  handOut(media, results, cfg.part_chars, out);
 }
 
 if (process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).href) {

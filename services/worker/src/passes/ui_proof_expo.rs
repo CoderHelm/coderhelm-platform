@@ -614,11 +614,31 @@ pub async fn run(state: &WorkerState, msg: &ExpoProofMessage) {
     if missing && try_again(state, &c, &head, until, msg).await {
         return;
     }
+    // It took minutes: what follows is decided under the setting as it is now.
+    let st = under_the_setting(state, &c.team_id, &repo, st).await;
     let made = super::ui_proof::end(state, &github, &run, &c.ui_head, kept.as_ref(), st).await;
     if let (Some(st), true) = (made.st, made.fresh) {
         report(state, &github, &c, &st).await;
     }
     release(state, &c, until, missing.then(|| missing_mark(&head))).await;
+}
+
+/// Reads the repository's setting again and puts `st` under it, as the web's
+/// is (`ui_proof::as_set_now`). Not read, it is taken as it was.
+async fn under_the_setting(state: &WorkerState, team_id: &str, repo: &str, st: State) -> State {
+    let (Ok(now), Ok(access)) = (
+        record(state, team_id, repo).await,
+        super::preview::load_setting(state, team_id, repo).await,
+    ) else {
+        return st;
+    };
+    if !now.is_some_and(|(e, _)| e.when != expo::When::Off) {
+        return super::ui_proof::turned_off(st);
+    }
+    State {
+        required: access.is_some_and(|a| a.ui_proof_required),
+        ..st
+    }
 }
 
 /// Says why nothing runs on a person's pull request, and holds it there
@@ -867,10 +887,15 @@ async fn prove(
             Written::No(why) => none.push((criterion.text.clone(), String::new(), why)),
         }
     }
-    let code = common::ui_proof::scenario::Code {
-        screens: &[],
-        diff: &diff,
+    let mut code = common::ui_proof::scenario::Code {
+        patches: &diff,
+        ..Default::default()
     };
+    let touched = changed.iter().map(|(p, _, _)| p.clone()).collect();
+    let looked: Vec<Written> = scenarios.iter().cloned().map(Written::Ok).collect();
+    code.elsewhere = super::ui_proof::Rest::of(github, (&c.owner, &c.repo, &head), &touched)
+        .search(&code, &looked)
+        .await;
     common::ui_proof::scenario::ground(&mut scenarios, &code);
     st.criteria = drv::proofs(&[], &drv::Results::default(), &none);
     if scenarios.is_empty() {

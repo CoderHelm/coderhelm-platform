@@ -232,7 +232,7 @@ fn film_line(st: &State, run_url: &str) -> String {
         Some(l) => vec![(l, l.head.film_secs, l.base.film_secs)],
         None => st.films(),
     };
-    let (Some((_, head, base)), Some(url)) = (films.first(), https(run_url)) else {
+    let (Some((c, head, base)), Some(url)) = (films.first(), https(run_url)) else {
         return String::new();
     };
     let what = match (films.len(), *head > 0.0, *base > 0.0) {
@@ -245,7 +245,20 @@ fn film_line(st: &State, run_url: &str) -> String {
         (1, false, _) => format!("Watch it before the change ({})", length(*base)),
         _ => format!("Watch the {} videos", films.len()),
     };
-    format!("**[{what}]({url}#ui-proof)**. It opens in CoderHelm, for people who can see this run.")
+    // One side alone says why the other has none.
+    let missing = match (*head > 0.0, *base > 0.0) {
+        (true, false) => ("before the change", &c.base.no_video),
+        (false, true) => ("of this pull request", &c.head.no_video),
+        _ => ("", &c.head.no_video),
+    };
+    let missing = match missing {
+        (side, why) if films.len() == 1 && !side.is_empty() && !why.is_empty() => format!(
+            " There is no video {side}: {}.",
+            crate::pr_body::one_line(why).trim_end_matches('.')
+        ),
+        _ => String::new(),
+    };
+    format!("**[{what}]({url}#ui-proof)**. It opens in CoderHelm, for people who can see this run.{missing}")
 }
 
 /// What a look at the page is, in the block and the check: never a word on

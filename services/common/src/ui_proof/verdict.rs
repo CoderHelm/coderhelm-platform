@@ -6,10 +6,13 @@
 //!
 //! - the page opened ([`Leg::opened`]);
 //! - everything the page draws with was reached ([`Leg::unreached`]);
+//! - the app's own server had answered ([`Leg::waiting`]), and no answer of
+//!   it said that it broke, unless the same one is well without the change
+//!   ([`Leg::broke`]);
 //! - the check looks for something real: a name or a text the code or the
 //!   page holds ([`Held`]).
 //!
-//! Without all three the criterion couldn't be checked, and says why.
+//! Without all of it the criterion couldn't be checked, and says why.
 //!
 //! ```compile_fail,E0451
 //! use common::ui_proof::{Failure, Held};
@@ -20,6 +23,32 @@ use serde::{Deserialize, Serialize};
 
 use super::{CriterionProof, Leg};
 
+/// A request the app's own server answered with an error of its own (500 and
+/// up). A server the sandbox doesn't have, asked through the app, answers
+/// the same way, so it is the change's doing only when the other side's app
+/// answered the same request well at the same step.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Broke {
+    /// `GET /api/cart`.
+    pub asked: String,
+    pub status: u16,
+    pub other: Other,
+}
+
+/// What the other side's app answered to the same request at the same step.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Other {
+    /// Not known: it wasn't asked there, or that side wasn't run.
+    #[default]
+    Unknown,
+    /// An error too.
+    Same,
+    /// It answered well.
+    Fine,
+}
+
 /// Where what a check looks for was found, whether the check passed or not.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -27,9 +56,11 @@ pub enum Held {
     /// Nowhere: the check may look for something that was never there.
     #[default]
     Nowhere,
-    /// In the code or the change ([`super::scenario::ground`]).
+    /// In the code of the side it ran on ([`super::scenario::ground`]).
     Code,
-    /// On the page itself, when the check ran.
+    /// On the page itself, when the check ran; for the base, on the pull
+    /// request's page too: what was seen there is real, and its absence
+    /// before the change is what the base is run for.
     Page,
 }
 
@@ -53,6 +84,18 @@ impl Failure {
             format!(
                 "the page asks {}, which the sandbox couldn't reach; add it to the hosts the sandbox may reach",
                 super::listed(&leg.unreached)
+            )
+        } else if let Some(asked) = leg.waiting.first() {
+            format!("the app had not answered `{asked}` yet, so it was still building the page")
+        } else if let Some(b) = leg.broke.iter().find(|b| b.other != Other::Fine) {
+            format!(
+                "the app's own server answered {} to `{}`{}",
+                b.status,
+                b.asked,
+                match b.other {
+                    Other::Same => " on both sides, so the change isn't what broke it",
+                    _ => ", and nothing shows whether it did so before the change",
+                }
             )
         } else if a.held == Held::Nowhere {
             "what it looks for is neither in the code nor on the page".to_string()

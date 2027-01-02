@@ -32,6 +32,10 @@ import urllib.parse
 import urllib.request
 
 LISTEN = ("127.0.0.1", 3128)
+# On every answer that is the proxy's own and no site's. A browser shows a
+# refusal of a plain http request like any answer: the UI proof's driver
+# tells it by this (`REFUSAL` in services/worker/ui_proof/driver.mjs).
+MARK = "X-CoderHelm-Egress"
 BUFFER = 65536
 
 # Playwright's browser downloads, served by the proxy itself.
@@ -175,6 +179,15 @@ def serve_mirror(conn, path):
     return False
 
 
+def refuse(status, why, text):
+    """The proxy's own answer, marked as such."""
+    body = (text + "\n").encode("latin-1")
+    return (
+        "HTTP/1.1 %s\r\n%s: %s\r\nContent-Type: text/plain\r\n"
+        "Content-Length: %d\r\nConnection: close\r\n\r\n" % (status, MARK, why, len(body))
+    ).encode("latin-1") + body
+
+
 def read_head(conn):
     data = b""
     while b"\r\n\r\n" not in data and len(data) < BUFFER:
@@ -227,15 +240,12 @@ class Handler(socketserver.BaseRequestHandler):
         method, host, port = t
         if not host_allowed(self.allow, host):
             print("CODERHELM_EGRESS_BLOCKED " + host, file=sys.stderr, flush=True)
-            conn.sendall(
-                b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\n"
-                b"Blocked by the team's sandbox network allowlist.\n"
-            )
+            conn.sendall(refuse("403 Forbidden", "blocked", "Blocked by the team's sandbox network allowlist."))
             return
         try:
             up = socket.create_connection((host, port), timeout=30)
         except OSError:
-            conn.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+            conn.sendall(refuse("502 Bad Gateway", "unreachable", "The sandbox couldn't reach the host."))
             return
         with up:
             if method == "CONNECT":

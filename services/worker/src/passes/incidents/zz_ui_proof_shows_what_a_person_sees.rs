@@ -208,26 +208,274 @@ fn a_video_asked_for_where_it_is_off_starts_no_work() {
     assert_eq!(follows.description(), Description::OwnBlock);
     assert!(follows.coder().is_empty());
     assert_eq!(Decision::of(&proof(false)).coder().len(), 1);
-    // So it is for whatever comes of the ask, a change with no screen too:
-    // it is marked before anything is read.
-    let made = include_str!("../ui_proof.rs");
-    let marked = made.find("alone: ui::alone(setting, ask),").unwrap();
-    assert!(marked < made.find("if !reach.any() {").unwrap());
-    // The watch: its block and its check. The description isn't built again
-    // (that records open items and may send them to the coder), and the ready
-    // decision isn't asked again.
-    let watch = include_str!("../pr_watch.rs");
-    let from = watch.find("Description::OwnBlock => {").unwrap();
-    let arm = &watch[from..from + watch[from..].find("Description::Rebuilt").unwrap()];
-    assert!(arm.contains("ui_proof::show("));
-    for no in [
-        "rebuild_run",
-        "queue_own_review_round",
-        "proved",
-        "request_for",
-    ] {
-        assert!(!arm.contains(no), "{no}");
+}
+
+/// The made-up shop's pull request on GitHub, as the watch finds it.
+struct Github {
+    /// The description, with a person's own words.
+    body: String,
+    checks: Vec<serde_json::Value>,
+    /// Every call that isn't a read.
+    wrote: Vec<String>,
+}
+
+const TEAM: &str = "TEAM#fernway";
+const RUN: &str = "01KTESTUIPROOFASKED0000000";
+const HEAD: &str = "abc1234def5678900000000000000000000000ab";
+const MAIN: &str = "1111111111111111111111111111111111111111";
+const SCREEN: &str = "app/cart/page.tsx";
+/// A person wrote this after CoderHelm built the description of an older head.
+const EDITED: &str = "Ready for a look on Friday.\n\nI tried the cart by hand.\n\n<!-- coderhelm:built-for 2222222222222222 -->";
+
+fn on_github(w: &mut Github, method: &str, path: &str, sent: &[u8]) -> (u16, serde_json::Value) {
+    let p = path.split_once('?').map_or(path, |(p, _)| p);
+    if p.ends_with("/access_tokens") {
+        return (
+            201,
+            json!({"token": "t", "expires_at": "2099-01-01T00:00:00Z"}),
+        );
     }
+    let sent: serde_json::Value = serde_json::from_slice(sent).unwrap_or_default();
+    if method != "GET" {
+        w.wrote.push(format!("{method} {p} {sent}"));
+    }
+    let rest = p
+        .trim_start_matches('/')
+        .splitn(4, '/')
+        .nth(3)
+        .unwrap_or("");
+    let rest: Vec<&str> = rest.split('/').collect();
+    let file = |t: &str| {
+        use base64::Engine;
+        let b = base64::engine::general_purpose::STANDARD.encode(t);
+        (
+            200,
+            json!({"type": "file", "encoding": "base64", "content": b, "sha": "f1", "size": t.len()}),
+        )
+    };
+    match (method, rest.as_slice()) {
+        ("PATCH", ["pulls", "7"]) => {
+            if let Some(b) = sent["body"].as_str() {
+                w.body = b.to_string();
+            }
+            (200, json!({}))
+        }
+        ("GET", ["pulls", "7"]) => (
+            200,
+            json!({"number": 7, "title": "One total line", "state": "open", "merged": false,
+                   "draft": false, "mergeable": true, "mergeable_state": "clean", "body": w.body,
+                   "commits": 1, "changed_files": 1, "user": {"login": "coderhelm[bot]"},
+                   "head": {"sha": HEAD, "ref": "cart-total"}, "base": {"sha": MAIN, "ref": "main"}}),
+        ),
+        ("GET", ["git", "ref", ..]) => (200, json!({"object": {"sha": MAIN}})),
+        ("GET", ["compare", ..]) => (
+            200,
+            json!({"status": "ahead", "merge_base_commit": {"sha": MAIN}, "commits": [],
+                   "files": [{"filename": SCREEN, "status": "modified",
+                              "patch": "@@ -3 +3 @@\n-<p>Subtotal</p>\n+<p>Total $42.00</p>"}]}),
+        ),
+        ("GET", ["contents", "app", "cart", "page.tsx"]) => file(
+            "export default () => <main>\n<h1>Your cart</h1>\n<p>Total $42.00</p>\n<button>Place order</button>\n{done && <h1>Order placed</h1>}\n</main>\n",
+        ),
+        ("GET", ["git", "trees", ..]) => (
+            200,
+            json!({"truncated": false, "tree": [{"path": SCREEN, "mode": crate::clients::git_mode::FILE, "type": "blob", "sha": "f1"}]}),
+        ),
+        ("GET", ["commits", _, "check-runs"]) => {
+            (200, json!({"total_count": w.checks.len(), "check_runs": w.checks}))
+        }
+        ("POST", ["check-runs"]) => {
+            let mut made = sent.clone();
+            made["id"] = json!(w.checks.len() + 1);
+            w.checks.push(made.clone());
+            (201, made)
+        }
+        ("PATCH", ["check-runs", _]) => {
+            for (k, v) in sent.as_object().into_iter().flatten() {
+                w.checks[0][k] = v.clone();
+            }
+            (200, w.checks[0].clone())
+        }
+        _ => (404, json!({"message": "Not Found"})),
+    }
+}
+
+/// One look of the watch at that pull request, its preview up, with a proof
+/// due: what a person asked for where the setting is `off`, or the
+/// repository's own. The sandbox finds the order button broken. What the run
+/// keeps of the proof, GitHub after it, and the messages sent.
+async fn one_look(
+    repo: &'static str,
+    off: bool,
+) -> (State, std::sync::Arc<std::sync::Mutex<Github>>, Vec<String>) {
+    use crate::replay_local;
+    use std::sync::{Arc, Mutex};
+    let aws = crate::fake_aws::start().await;
+    let world = Arc::new(Mutex::new(Github {
+        body: EDITED.into(),
+        checks: vec![],
+        wrote: vec![],
+    }));
+    let there = world.clone();
+    let http = replay_local::github(Arc::new(move |method: &str, path: &str, sent: &[u8]| {
+        on_github(&mut there.lock().unwrap(), method, path, sent)
+    }))
+    .await;
+    let state = crate::fake_aws_state::state_with(&aws.url, http, &replay_local::self_signed().0);
+    let key = format!("replay-{repo}");
+    replay_local::serve_model(
+        &key,
+        Arc::new(|_: &serde_json::Value| replay_local::streamed(&answer().to_string())),
+    )
+    .await;
+    aws.store.put(
+        "settings",
+        &[
+            ("pk", json!(TEAM)),
+            ("sk", json!("SETTINGS#MODEL_PROVIDER")),
+            ("api_key", json!(key)),
+        ],
+    );
+    let full = format!("fernway/{repo}");
+    aws.store.put(
+        "settings",
+        &[
+            ("pk", json!(TEAM)),
+            ("sk", json!(common::preview_access::sk(&full))),
+            ("repo", json!(full)),
+            ("kind", json!("none")),
+            ("ui_proof", json!(if off { "off" } else { "video" })),
+        ],
+    );
+    let preview = common::preview::State {
+        head: HEAD.into(),
+        stage: common::preview::Stage::Checked,
+        url: "https://pr-7.preview.fernway.example".into(),
+        looked_at: chrono::Utc::now().to_rfc3339(),
+        reader: common::preview::READER,
+        ..Default::default()
+    };
+    let mut row = vec![
+        ("team_id", json!(TEAM)),
+        ("run_id", json!(RUN)),
+        ("status", json!("completed")),
+        ("repo", json!(full)),
+        ("title", json!("One total line")),
+        (
+            "ticket_body",
+            json!("## Acceptance criteria\n- The cart shows one total line\n- Place order opens the order page\n"),
+        ),
+        ("pr_number", json!(7)),
+        ("ticket_id", json!("SHOP-7")),
+        ("ticket_source", json!("github")),
+        ("issue_number", json!(7)),
+        ("branch", json!("cart-total")),
+        ("installation_id", json!(7)),
+        ("base_branch", json!("main")),
+        ("created_at", json!("2026-06-02T09:00:00Z")),
+        ("updated_at", json!(chrono::Utc::now().to_rfc3339())),
+        (common::preview::FIELD, json!(preview.to_json())),
+    ];
+    let ask = json!({"by": "ana@fernway.example", "at": "2026-06-02T10:00:00Z"}).to_string();
+    if off {
+        row.push((common::ui_proof::ASK_FIELD, json!(ask)));
+    }
+    aws.store.put("runs", &row);
+    // The sandbox hands out what the driver wrote.
+    let store = Arc::downgrade(&aws.store);
+    aws.store.run_builds(move |_| {
+        let packed =
+            crate::passes::skill_run::pack(&[("results.json".into(), results().to_string())]);
+        let key = format!("{RUN}-ui-proof-{}", &HEAD[..12]);
+        let (_, _, out) = crate::clients::sandbox::script_keys(&key);
+        store
+            .upgrade()
+            .unwrap()
+            .put_object("sandbox", &out, packed.unwrap());
+        (
+            0,
+            "===CODERHELM_SCRIPT_START===\nCODERHELM_SCRIPT_END exit=0".into(),
+        )
+    });
+    let read = || async {
+        let got = state
+            .dynamo
+            .get_item()
+            .table_name("runs")
+            .key("team_id", crate::passes::attr_s(TEAM))
+            .key("run_id", crate::passes::attr_s(RUN))
+            .send()
+            .await
+            .unwrap();
+        got.item.unwrap()
+    };
+    let c = crate::passes::pr_watch::candidate_of(&read().await).expect("a run to look at");
+    let github = crate::clients::github::GitHubClient::new(
+        &state.secrets.github_app_id,
+        &state.secrets.github_private_key,
+        7,
+        &state.http,
+    )
+    .unwrap();
+    Box::pin(crate::passes::pr_watch::look(&state, &github, &c)).await;
+    let now = read().await;
+    let st = now
+        .get(common::ui_proof::FIELD)
+        .and_then(|v| v.as_s().ok())
+        .and_then(|s| State::from_json(s))
+        .unwrap_or_else(|| panic!("no proof kept: {:#?}", world.lock().unwrap().wrote));
+    assert!(!now.contains_key(common::ui_proof::ASK_FIELD), "answered");
+    assert_eq!(
+        aws.store.builds().len(),
+        1,
+        "one sandbox build, the proof's"
+    );
+    (st, world, aws.store.sent())
+}
+
+/// The whole way, on a pull request whose description a person edited and no
+/// look has built again since: the asker gets the result, and the person's
+/// words, the open items and the coder are left alone.
+#[test]
+fn an_ask_where_it_is_off_changes_nothing_but_its_own_result() {
+    crate::replay_local::deep(|| async {
+        let (st, world, sent) = one_look("cart-asked", true).await;
+        assert_eq!(st.rows_to_show()[1].verdict, "fails", "{st:#?}");
+        assert!(st.alone && !st.required);
+        let w = world.lock().unwrap();
+        assert!(w
+            .body
+            .starts_with("Ready for a look on Friday.\n\nI tried the cart by hand."));
+        assert!(w.body.contains(common::ui_proof::HEADING), "{}", w.body);
+        assert!(w.body.contains("built-for 2222222222222222"), "{}", w.body);
+        assert!(sent.is_empty(), "nothing is queued: {sent:?}");
+        for call in &w.wrote {
+            assert!(
+                call.contains("/check-runs")
+                    || call.starts_with("PATCH /repos/fernway/cart-asked/pulls/7 "),
+                "{call}"
+            );
+        }
+        let edits = w.wrote.iter().filter(|c| c.contains("/pulls/7 ")).count();
+        assert_eq!(edits, 1, "{:#?}", w.wrote);
+    });
+}
+
+/// The same finding where the repository has it on: built again, and sent to
+/// the coder.
+#[test]
+fn the_same_finding_where_it_is_on_goes_to_the_coder() {
+    crate::replay_local::deep(|| async {
+        let (st, world, sent) = one_look("cart-on", false).await;
+        assert_eq!(st.rows_to_show()[1].verdict, "fails", "{st:#?}");
+        assert!(!st.alone);
+        let w = world.lock().unwrap();
+        assert!(!w.body.contains("built-for 2222222222222222"), "{}", w.body);
+        assert!(
+            sent.iter().any(|m| m.contains("\"type\":\"resume\"")),
+            "{sent:?}"
+        );
+    });
 }
 
 #[test]

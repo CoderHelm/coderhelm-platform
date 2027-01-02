@@ -5,7 +5,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import zlib from 'node:zlib';
-import { readyPort, hitsIn, scrub, bareUrl, zipTexts, maskCss, joinPath, parts, reservedEmail, timeline, onVideo, chapterFile, STILL_MS, CHAPTER_MS, unreachedHost, missingWords, UNANSWERED_MS, changedAt, noFilm, MIN_FILM_MS, sessionValues, keepsTrace, heldBy } from './driver.mjs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { readyPort, hitsIn, scrub, bareUrl, zipTexts, maskCss, joinPath, parts, reservedEmail, timeline, onVideo, chapterFile, STILL_MS, CHAPTER_MS, unreachedHost, missingWords, UNANSWERED_MS, changedAt, noFilm, MIN_FILM_MS, sessionValues, keepsTrace, heldBy, askedOf, compareBroke, unproven, hasVerdict, asksToSignIn, formKind, aheadOf, handOut, watchNetwork } from './driver.mjs';
 
 const patterns = {
   email: String.raw`[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}`,
@@ -137,6 +142,185 @@ test('a host the sandbox never got an answer from is told from what the page ask
   assert.ok(!missingWords(['localhost:4000']).includes('add it'));
 });
 
+test("the proxy's own refusal of a plain http host is told from a site's answer", () => {
+  const side = 'localhost:5173';
+  const ask = (host, more) => unreachedHost({ url: `http://${host}/x`, type: 'fetch', ...more }, side);
+  // Marked by the proxy, or hidden from the page by the browser.
+  assert.equal(ask('stock.example', { refused: true }), 'stock.example');
+  for (const code of ['net::ERR_FAILED', 'net::ERR_BLOCKED_BY_ORB']) {
+    assert.equal(ask('stock.example', { code, proxied: true }), 'stock.example', code);
+    assert.equal(ask('stock.example', { code }), '', 'no proxy is in between');
+    assert.equal(ask(side, { code, proxied: true }), '', "the app's own answer");
+  }
+  // A 403 or 502 of the site's own has no mark, and isn't said here at all.
+  assert.equal(ask('stock.example', {}), '');
+  // A socket and an event stream are what a page draws with too. Chrome
+  // wraps the code of a socket in words.
+  const refused = 'Error in connection establishment: net::ERR_TUNNEL_CONNECTION_FAILED';
+  assert.equal(unreachedHost({ url: 'wss://live.example/a', type: 'websocket', code: refused }, side), 'live.example');
+  assert.equal(unreachedHost({ url: 'wss://live.example/a', type: 'websocket', waited: UNANSWERED_MS }, side), 'live.example');
+  assert.equal(unreachedHost({ url: 'https://news.example/a', type: 'eventsource', code: 'net::ERR_TUNNEL_CONNECTION_FAILED' }, side), 'news.example');
+});
+
+test("an error of the app's own server is the change's only when the other side answered well", () => {
+  assert.equal(askedOf('GET', 'http://localhost:5173/api/carts/48213/lines?token=a'), 'GET /api/carts/:id/lines');
+  assert.equal(askedOf('GET', 'http://localhost:5173/o/7d9f2c4e-1a2b-4c3d-8e9f-0a1b2c3d4e5f'), 'GET /o/:id');
+  const broke = [{ asked: 'GET /api/cart', status: 500, step: 2 }];
+  const told = (answers) => compareBroke(broke, answers && new Map(answers))[0].other;
+  assert.equal(told([['2 GET /api/cart', 200]]), 'fine');
+  assert.equal(told([['2 GET /api/cart', 404]]), 'fine');
+  assert.equal(told([['2 GET /api/cart', 502]]), 'same');
+  assert.equal(told([['1 GET /api/cart', 200]]), 'unknown', 'at another step');
+  assert.equal(told(null), 'unknown', 'the other side was not run');
+  const missed = { passed: false, held: 'code' };
+  const leg = (more) => ({ ran: true, opened: true, assertions: [missed], ...more });
+  assert.equal(unproven(leg({ broke: [{ asked: 'GET /a', status: 500, other: 'fine' }] }), missed), '');
+  assert.match(unproven(leg({ broke: [{ asked: 'GET /a', status: 502, other: 'same' }] }), missed), /502 to `GET \/a` on both sides/);
+  assert.match(unproven(leg({ waiting: ['GET /data.json'] }), missed), /still building/);
+});
+
+test('what a page asks is followed as it happens: refusals, sockets, errors and answers still owed', async () => {
+  const was = process.env.HTTPS_PROXY;
+  process.env.HTTPS_PROXY = 'http://127.0.0.1:3128';
+  try {
+    const page = Object.assign(new EventEmitter(), { mainFrame: () => null });
+    const cdp = Object.assign(new EventEmitter(), { send: async () => {} });
+    const own = 'http://localhost:5173';
+    const net = await watchNetwork({ newCDPSession: async () => cdp }, page, { url: own, local: true });
+    const ask = (url, type = 'fetch', code = '') => {
+      const r = { url: () => url, resourceType: () => type, method: () => 'GET', failure: () => ({ errorText: code }) };
+      page.emit('request', r);
+      return r;
+    };
+    const answer = (r, status, headers = {}) => page.emit('response', { request: () => r, url: r.url, headers: () => headers, status: () => status });
+    // A mark counts only on a host asked through the proxy.
+    answer(ask('http://stock.example/a'), 403, { 'x-coderhelm-egress': 'blocked' });
+    answer(ask('http://plain.example/a'), 403);
+    answer(ask('https://closed.example/a'), 403, { 'x-coderhelm-egress': 'blocked' });
+    answer(ask(`${own}/made-up`), 403, { 'x-coderhelm-egress': 'blocked' });
+    page.emit('requestfailed', ask('http://shelf.example/a.png', 'image', 'net::ERR_BLOCKED_BY_ORB'));
+    cdp.emit('Network.webSocketCreated', { requestId: '1', url: 'wss://live.example/a' });
+    cdp.emit('Network.webSocketFrameError', { requestId: '1', errorMessage: 'Error in connection establishment: net::ERR_TUNNEL_CONNECTION_FAILED' });
+    assert.deepEqual([...net.unreached()].sort(), ['live.example', 'shelf.example', 'stock.example']);
+    // The app's own host: an error by step and request, its socket's too.
+    net.step(2);
+    const cart = ask(`${own}/api/cart?x=1`);
+    page.emit('requestfinished', ask(`${own}/style.css`, 'stylesheet'));
+    answer(cart, 502);
+    page.emit('requestfinished', cart);
+    cdp.emit('Network.webSocketCreated', { requestId: '2', url: 'ws://localhost:5173/live' });
+    cdp.emit('Network.webSocketFrameError', { requestId: '2', errorMessage: 'Error during WebSocket handshake: Unexpected response code: 500' });
+    assert.deepEqual(net.broke().map((b) => [b.asked, b.status, b.step]), [['GET /api/cart', 502, 2], ['WS /live', 500, 2]]);
+    assert.equal(net.answers.get('2 GET /api/cart'), 502);
+    // Owed: a request with no answer. Not owed: an event stream, and one the
+    // page asks again and again.
+    const before = net.waiting().length;
+    const slow = ask(`${own}/data/guide.json`);
+    ask(`${own}/events`, 'eventsource');
+    ask(`${own}/api/cart`);
+    assert.deepEqual(net.waiting().slice(before), ['GET /data/guide.json']);
+    answer(slow, 200);
+    page.emit('requestfinished', slow);
+    assert.equal(net.waiting().length, before);
+  } finally {
+    if (was === undefined) delete process.env.HTTPS_PROXY; else process.env.HTTPS_PROXY = was;
+  }
+});
+
+test('the driver and the decision agree on what has a verdict', () => {
+  const cases = JSON.parse(readFileSync(new URL('./fixture/verdicts.json', import.meta.url), 'utf8'));
+  for (const c of cases) assert.equal(hasVerdict(c.head), c.verdict, c.name);
+});
+
+test('what the fields on a page say it is', () => {
+  const g = (more) => ({ passwords: 0, fresh: false, names: 0, others: 0, says: [], ...more });
+  const kind = (groups, more) => formKind({ title: 'Fernway', heading: '', lang: 'en', ways: false, groups, ...more });
+  const signIn = { heading: 'Sign in to your account' };
+  // A sign-in: in one step, by name first, by password after it, in a box
+  // over another page, or through somebody else.
+  assert.equal(kind([g({ names: 1, passwords: 1, says: ['Show password', 'Log in', 'Forgot password?'] })]), 'sign_in');
+  assert.equal(kind([g({ names: 1, says: ['Continue'] })], signIn), 'sign_in');
+  assert.equal(kind([g({ passwords: 1, says: ['Next'] })], signIn), 'sign_in');
+  assert.equal(kind([g({ names: 1, says: ['Continue with Oakmail'] })]), 'sign_in');
+  assert.equal(kind([], { ...signIn, ways: true }), 'sign_in');
+  // One password and nothing that says what it is for.
+  assert.equal(kind([g({ passwords: 1, says: ['Go on'] })]), 'unsure');
+  assert.equal(kind([g({ passwords: 1 })]), 'unsure');
+  assert.equal(kind([g({ names: 1, passwords: 1, says: ['Anmelden'] })], { lang: 'de' }), 'unsure');
+  // Pages of the app that have a password: a checkout that makes an account,
+  // a registration, a changed password, and a sign-in offered beside them.
+  assert.equal(kind([g({ names: 1, passwords: 1, others: 1, says: ['Place order'] })]), 'app');
+  assert.equal(kind([g({ names: 1, passwords: 1, says: ['Place order'] })]), 'own_act');
+  assert.equal(kind([g({ names: 1, passwords: 1, says: ['Create account'] })]), 'own_act');
+  assert.equal(kind([g({ names: 1, passwords: 1, fresh: true, says: ['Continue'] })]), 'app');
+  assert.equal(kind([g({ passwords: 3, says: ['Save'] })]), 'app');
+  assert.equal(kind([g({ names: 1, passwords: 1, says: ['Log in'] }), g({ names: 1, passwords: 1, others: 4, says: ['Pay'] })]), 'app');
+  // No sign-in at all.
+  assert.equal(kind([g({ names: 1, says: ['Subscribe'] })]), 'own_act');
+  assert.equal(kind([g({ names: 1, says: ['Continue'] })]), 'none');
+  assert.equal(kind([]), 'none');
+});
+
+test('one rule says whether a page asks to sign in, for a scenario and for a look', () => {
+  const ask = (more) => asksToSignIn({ asked: '/cart', at: '/cart', ...more });
+  assert.equal(ask({}), 'no');
+  // Drawn on the page that was asked for, and after going elsewhere.
+  assert.equal(ask({ form: 'sign_in' }), 'yes');
+  assert.equal(ask({ form: 'unsure' }), 'unsure');
+  assert.equal(ask({ at: '/welcome', sent: true, form: 'sign_in' }), 'yes');
+  assert.equal(ask({ at: '/auth/login', sent: true }), 'yes', 'nothing drawn yet');
+  assert.equal(ask({ status: 401 }), 'yes');
+  assert.equal(ask({ status: 403 }), 'yes');
+  // The app's own pages with a password.
+  assert.equal(ask({ form: 'app' }), 'no');
+  assert.equal(ask({ form: 'own_act' }), 'no');
+  assert.equal(ask({ at: '/hello', sent: true, form: 'own_act' }), 'unsure', 'sent there, and it says something else');
+  assert.equal(ask({ at: '/cart/summary', sent: true }), 'no');
+  // Where a check of the scenario passed, it is the page, until it moves.
+  assert.equal(ask({ form: 'sign_in', settled: true }), 'no');
+  assert.equal(ask({ at: '/login', form: 'sign_in' }), 'yes');
+  // A sign-in page that was asked for is the page under test.
+  assert.equal(ask({ asked: '/login', at: '/login', form: 'sign_in' }), 'no');
+  assert.equal(ask({ asked: '/login', at: '/welcome', sent: true, form: 'sign_in' }), 'yes');
+  // A scenario that signs in by itself is asked only where it was sent.
+  assert.equal(ask({ form: 'sign_in', own: true }), 'no');
+  assert.equal(ask({ at: '/welcome', form: 'sign_in', own: true, sent: true }), 'yes');
+});
+
+test('a page is opened ahead of a click only on the same site, and never one that signs out', () => {
+  const at = (to, base = 'http://localhost:5173') => aheadOf(to, base);
+  assert.equal(at('http://localhost:5173/guide?x=1'), '/guide');
+  assert.equal(at('https://other.example/guide'), '');
+  assert.equal(at('http://localhost:5173/account/sign-out'), '');
+  assert.equal(at('http://localhost:5173/logout'), '');
+  assert.equal(at('https://host.example/pr-12/cart', 'https://host.example/pr-12/'), '/cart');
+  assert.equal(at('https://host.example/other', 'https://host.example/pr-12/'), '');
+  assert.equal(at('mailto:a@b.example'), '');
+});
+
+test('only media the results name leave the sandbox', () => {
+  const root = mkdtempSync(join(tmpdir(), 'hand-out-'));
+  try {
+    const media = join(root, 'media');
+    const put = (f) => { mkdirSync(join(media, f, '..'), { recursive: true }); writeFileSync(join(media, f), f); };
+    // A look's own film beside a scenario's, a frame that was never read, and
+    // what a run that stopped left behind.
+    const keep = ['m2-look/head/video.mp4', 'm2-s0/head/a0-desktop.png', 'm2-s0/head/video.mp4'];
+    [...keep, 'm2-s0/head/a1-desktop.png', 'm2-s0/base/film-raw/00001.jpg'].forEach(put);
+    const a = { desktop: keep[1], desktop_full: '', phone: '', phone_full: '' };
+    const results = {
+      scenarios: [{ sides: { head: { ran: true, assertions: [a], video: keep[2], trace: 'm2-s0/head/gone.zip' }, base: { ran: false } } }],
+      look: { sides: { head: { ran: true, assertions: [], video: keep[0] } } },
+    };
+    handOut(media, results, 1000000, root);
+    const tar = readdirSync(root).filter((f) => f.startsWith('media.b64.')).sort().map((f) => readFileSync(join(root, f), 'utf8')).join('');
+    const listed = spawnSync('tar', ['tzf', '-'], { input: Buffer.from(tar, 'base64') }).stdout.toString().trim().split('\n');
+    assert.deepEqual(listed.sort(), keep);
+    const left = readdirSync(media, { recursive: true }).filter((f) => /\.\w+$/.test(f)).sort();
+    assert.deepEqual(left, keep);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('a video is kept only when there is something to see in it', () => {
   assert.equal(noFilm(MIN_FILM_MS, 0), '');
   assert.match(noFilm(MIN_FILM_MS - 1, 0), /less than 2 seconds/);
@@ -187,4 +371,10 @@ test('what a check looks for is real when the code or the page holds it', () => 
   assert.equal(heldBy(sc, 1, { ...see, text: 'made up' }, 2, false), '');
   assert.equal(heldBy(sc, 1, { ...see, state: 'hidden' }, 1, false), 'page', 'still there');
   assert.equal(heldBy(sc, 1, { do: 'expect_url', contains: '/orders/' }, 0, false), '');
+  // The base has its own code, and what was seen on the pull request is real.
+  const two = { in_code: [true, false], in_base: [false, true] };
+  assert.equal(heldBy(two, 0, see, 0, false, []), '', "on the head's code alone");
+  assert.equal(heldBy(two, 1, see, 0, false, []), 'code');
+  assert.equal(heldBy(two, 0, see, 0, false, [{ passed: true }]), 'page');
+  assert.equal(heldBy(two, 0, see, 0, false, [{ passed: null }]), '');
 });

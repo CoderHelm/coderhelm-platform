@@ -75,8 +75,6 @@ pub const MAX_MINUTES: u32 = 8;
 
 /// Scenarios run per head at most: the minutes bound them too.
 pub const MAX_SCENARIOS: usize = 6;
-/// The oldest reading whose proofs still stand.
-pub const READER: u32 = 2;
 
 const MAX_SETUP: usize = 20;
 const MAX_NOTES: usize = 4000;
@@ -512,7 +510,10 @@ pub fn prompt(
     diff: &str,
     e: &ExpoProof,
 ) -> String {
-    let code = scenario::Code { screens: &[], diff };
+    let code = scenario::Code {
+        diff,
+        ..Default::default()
+    };
     let web = scenario::prompt_of(MAX_SCENARIOS, criteria, map, &[], false, &code);
     if e.notes.trim().is_empty() {
         return web;
@@ -968,6 +969,7 @@ mod tests {
             ],
             film: false,
             in_code: Vec::new(),
+            in_base: Vec::new(),
         };
         let cfg = config(&e, vec![sc.clone()], "main");
         let leg = |passed: bool| {
@@ -1078,6 +1080,7 @@ mod tests {
             steps: vec![Step::Goto { path: "/".into() }],
             film: false,
             in_code: Vec::new(),
+            in_base: Vec::new(),
         };
         let cfg = config(&e, vec![sc.clone()], "main");
         let sha = "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567";
@@ -1156,12 +1159,12 @@ mod tests {
     }
 
     /// A reading of the web that made nothing never stands for the app's
-    /// proof, and one this proof made before the web's reading moved on does.
+    /// proof.
     #[test]
     fn a_head_is_settled_by_its_own_proof_never_by_the_webs_switch() {
         let made = State {
             head: "abc".into(),
-            reader: READER,
+            reader: super::super::READER,
             ..Default::default()
         };
         assert!(made.settled_on_simulator("abc") && !made.settled_on_simulator("def"));

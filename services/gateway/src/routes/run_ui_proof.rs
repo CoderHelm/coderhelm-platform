@@ -83,6 +83,10 @@ pub struct RunUiProofLeg {
     /// The video's length in seconds.
     #[schema(example = 14.0)]
     pub film_secs: f32,
+    /// Why there is no video of a run that was to be filmed; empty when there
+    /// is one, or none was wanted.
+    #[schema(example = "")]
+    pub no_video: String,
     /// The GIF of a simulator's deciding moment; empty when there is none.
     #[schema(example = "")]
     pub gif: String,
@@ -293,6 +297,7 @@ fn leg(st: &ui::State, l: &ui::Leg) -> RunUiProofLeg {
             .collect(),
         video: name(&l.video),
         film_secs: l.film_secs,
+        no_video: l.no_video.clone(),
         gif: name(&l.gif),
         trace: name(&l.trace),
         console_errors: l.console_errors.clone(),

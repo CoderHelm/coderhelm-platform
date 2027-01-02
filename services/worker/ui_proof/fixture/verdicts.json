@@ -1,0 +1,16 @@
+[
+  {"name": "every check passed", "head": {"ran": true, "opened": true, "assertions": [{"says": "The total shows", "held": "code", "passed": true}, {"says": "The total shows", "held": "code", "passed": true}]}, "verdict": true},
+  {"name": "one passed, and the rest couldn't be checked", "head": {"ran": true, "opened": true, "assertions": [{"says": "The total shows", "held": "code", "passed": true}, {"says": "The total shows", "held": "code", "passed": null}]}, "verdict": false},
+  {"name": "one failed with its evidence, and the rest weren't run", "head": {"ran": true, "opened": true, "assertions": [{"says": "The total shows", "held": "code", "passed": true}, {"says": "The total shows", "held": "code", "passed": false}, {"says": "The total shows", "held": "code", "passed": null}]}, "verdict": true},
+  {"name": "nothing could be checked", "head": {"ran": true, "opened": true, "assertions": [{"says": "The total shows", "held": "code", "passed": null}]}, "verdict": false},
+  {"name": "nothing was asked", "head": {"ran": true, "opened": true, "assertions": []}, "verdict": false},
+  {"name": "it didn't run", "head": {"ran": false, "opened": true, "assertions": [{"says": "The total shows", "held": "code", "passed": true}]}, "verdict": false},
+  {"name": "the page wasn't seen to open", "head": {"ran": true, "opened": false, "assertions": [{"says": "The total shows", "held": "code", "passed": false}]}, "verdict": false},
+  {"name": "a host couldn't be reached", "head": {"ran": true, "opened": true, "assertions": [{"says": "The total shows", "held": "code", "passed": false}], "unreached": ["pictures.example"]}, "verdict": false},
+  {"name": "the app was still building", "head": {"ran": true, "opened": true, "assertions": [{"says": "The total shows", "held": "code", "passed": false}], "waiting": ["GET /data.json"]}, "verdict": false},
+  {"name": "its server broke, and nothing is known of it before", "head": {"ran": true, "opened": true, "assertions": [{"says": "The total shows", "held": "code", "passed": false}], "broke": [{"asked": "GET /api/cart", "status": 502, "other": "unknown"}]}, "verdict": false},
+  {"name": "its server breaks on both sides", "head": {"ran": true, "opened": true, "assertions": [{"says": "The total shows", "held": "code", "passed": false}], "broke": [{"asked": "GET /api/cart", "status": 502, "other": "same"}]}, "verdict": false},
+  {"name": "its server breaks with the change only", "head": {"ran": true, "opened": true, "assertions": [{"says": "The total shows", "held": "code", "passed": false}], "broke": [{"asked": "GET /api/cart", "status": 502, "other": "fine"}]}, "verdict": true},
+  {"name": "what it looks for is nowhere", "head": {"ran": true, "opened": true, "assertions": [{"says": "The total shows", "held": "", "passed": false}]}, "verdict": false},
+  {"name": "what it looks for is on the page", "head": {"ran": true, "opened": true, "assertions": [{"says": "The total shows", "held": "page", "passed": false}]}, "verdict": true}
+]
