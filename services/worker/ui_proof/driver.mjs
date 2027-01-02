@@ -1885,7 +1885,8 @@ async function lookAt(env, side, path, place) {
     }, place).catch(() => 0);
     const steps = Math.ceil(Math.min(7000, Math.max(600, top * 3)) / 40);
     for (let i = 1; i <= steps && top > 0; i++) {
-      await page.evaluate((y) => scrollTo({ top: y, behavior: 'instant' }), (top * i) / steps);
+      // A page that goes on to another meanwhile is told of below.
+      await page.evaluate((y) => scrollTo({ top: y, behavior: 'instant' }), (top * i) / steps).catch(() => {});
       await hide(page, cfg.masks);
       await sleep(40);
     }
